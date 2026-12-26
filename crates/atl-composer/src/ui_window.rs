@@ -95,7 +95,10 @@ fn set_overlay_shown(task: i32, window: &PlatformWindow, show: bool) {
     OVERLAYS.with_borrow_mut(|o| {
         let state = o.entry(task).or_default();
         if show {
-            state.show(|| spawn_refresh(task), usage::read_self);
+            state.show(
+                || spawn_refresh(task),
+                || (usage::read_self(), overlay::gl_driver()),
+            );
         } else {
             state.hide();
         }
@@ -118,17 +121,18 @@ fn paint_overlay(task: i32, window: &PlatformWindow) {
     }
 }
 
-/// The refresh thread of a shown overlay: each window period it reads the process's usage (usage.rs, off the display thread), then asks the display thread to record it and repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
+/// The refresh thread of a shown overlay: each window period it reads the process's usage (usage.rs) and the GL driver's report, off the display thread, then asks the display thread to record it and repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
 fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_nanos(PERIOD_NS))
         {
             let reading = usage::read_self();
+            let gl = overlay::gl_driver();
             with_window(task, move |window| {
                 OVERLAYS.with_borrow_mut(|o| {
                     if let Some(state) = o.get_mut(&task).filter(|s| s.visible()) {
-                        state.sample(reading.as_ref());
+                        state.sample(reading.as_ref(), gl);
                     }
                 });
                 paint_overlay(task, window);

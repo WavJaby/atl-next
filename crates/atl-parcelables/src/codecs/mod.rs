@@ -80,6 +80,7 @@ pub mod android {
             pub mod CompatibilityInfo;
             pub mod Configuration;
         }
+        pub mod SyncAdapterType;
         pub mod SyncRequest;
     }
     pub mod credentials {

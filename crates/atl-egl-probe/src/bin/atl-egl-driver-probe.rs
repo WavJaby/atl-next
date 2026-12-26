@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-egl-driver-probe: renders through the GLES driver (`libEGL_atl.so`, crate atl-egl-driver) into an ANativeWindow and checks every pixel of every queued buffer, orientation included.
 //! Loads the driver as AOSP's Loader.cpp does (`initialize_api`: each egl* by dlsym, else the driver's eglGetProcAddress; each gl* the same, and the driver must export no gl* name) and calls it as libEGL's fronts would after their own window setup.
+//! The driver's report (atl-egl-host report.rs) is read before the load (not loaded), after eglInitialize (no context yet) and after the run (printed as `report:` lines).
 //! The window is this probe's: [`EDGE`]-square RGBA_8888 gralloc buffers (gralloc's GBM backend, LINEAR, pre-filled with [`POISON`]) behind window.h's hooks, recording the transform and fence of each queue.
 //! Per frame, as hwui draws: bind framebuffer 0 and read the binding back (must read 0), invalidate GL_COLOR (an error on an FBO unless the driver maps it), then [`FILLS`] as scissored clears in GL coordinates; swap. [`FRAMES`] frames, so the swap's dequeue-and-rebind is exercised.
 //! The probe sets [`APP_TRANSFORM`] on its window first, as an app's `ANativeWindow_setBuffersTransform` does. Judge: every buffer is queued with exactly that transform, and read through our own mapping as stored it equals the frame's fills top-down: buffer row r = GL row EDGE-1-r. The window starts unconnected: the driver must connect it before the first dequeue (BufferQueue refuses a dequeue with no connected API) and give the connection back after the last queue (format 0, then disconnect, egl_object.cpp's order).
@@ -22,6 +23,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use atl_egl_driver::abi::egl as e;
 use atl_egl_driver::abi::gles as g;
 use atl_egl_driver::abi::window as w;
+use atl_egl_host::report::{self, Lookup};
 use atl_gralloc::descriptor::Descriptor;
 use atl_gralloc::format::{DRM_FORMAT_ABGR8888, RGBA_8888};
 use atl_gralloc::handle::{NUM_FDS, NUM_INTS, Params};
@@ -85,7 +87,9 @@ fn out(line: &str) {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    match run(&args) {
+    let result = run(&args);
+    report_lines(&args.driver);
+    match result {
         Ok(()) => {
             out("PASS");
             ExitCode::SUCCESS
@@ -94,6 +98,25 @@ fn main() -> ExitCode {
             out(&format!("FAIL {err:#}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The driver's report after the run, failed or not, as its lines: the harness compares them with the ones the driver logged.
+fn report_lines(driver: &Path) {
+    let Lookup::Report(r) = report::read(driver) else {
+        return;
+    };
+    let readback = r.readback().map(|p| p.to_string());
+    for line in [
+        r.window_tier_line(),
+        r.buffer_tier_line(),
+        r.renderer_line(),
+        readback,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out(&format!("report: {line}"));
     }
 }
 
@@ -487,6 +510,9 @@ impl Loaded {
         // SAFETY: eglGetProcAddress has the header's signature (exports.rs checks it).
         let gpa = *unsafe { lib.get::<e::eglGetProcAddress>(b"eglGetProcAddress\0") }
             .context("driver lacks eglGetProcAddress")?;
+        // kept mapped past this handle: the report is read after the run
+        // SAFETY: the library just loaded, one more reference.
+        std::mem::forget(unsafe { libloading::Library::new(path) }?);
         Ok(Self { _lib: lib, gpa })
     }
 
@@ -528,6 +554,11 @@ fn run(args: &Args) -> Result<()> {
         unsafe { std::env::set_var(k, v) };
         out(&format!("render env {k}={v}"));
     }
+    ensure!(
+        matches!(report::read(&args.driver), Lookup::NotLoaded),
+        "report before the driver is loaded"
+    );
+    out("report: not loaded");
     let drv = Loaded::load(&args.driver)?;
     for name in [c"glBindFramebuffer", c"glGetIntegerv", c"glClear"] {
         // Loader.cpp dlsyms gl* first: an exported gl* name would bind before eglGetProcAddress and bypass the FBO-0 wrappers
@@ -606,6 +637,11 @@ fn run(args: &Args) -> Result<()> {
             initialize(dpy, &mut major, &mut minor) != 0,
             egl_fail("eglInitialize")
         );
+        ensure!(
+            matches!(report::read(&args.driver), Lookup::Report(r) if r.device().is_some() && r.renderer().is_none()),
+            "report of the initialised driver: want a device and no renderer"
+        );
+        out("report: no context yet");
         ensure!(bind_api(EGL_OPENGL_ES_API) != 0, egl_fail("eglBindAPI"));
         // hwui's EglManager config: RGBA8888, stencil 8, window + pbuffer, ES2
         let want = [

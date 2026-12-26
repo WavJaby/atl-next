@@ -16,7 +16,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
  1 file changed, 15 insertions(+)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index d3cf81b0e5bd5ee37bfeefdc06e7299087bd43ed..61b7c0bd5dd1522983f21e7a6d14a4c4273482e8 100644
+index d44772d249cd575d74a5b52c9a68b3c7312ecb60..116685411832cae8fd0f216a48d06fc91bbfa81c 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
 @@ -6835,6 +6835,21 @@ static abi_long do_prctl(CPUArchState *env, abi_long option, abi_long arg2,

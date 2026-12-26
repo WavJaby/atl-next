@@ -22,6 +22,9 @@
 //! - [`Kind::SigningCapabilities`], once: writeInt n, then n times writeInt of Signature.getFlags (SigningDetails.CertCapabilities), one per past signing certificate of the package, oldest first; n = 0 without a
 //!   key rotation. Signature.writeToParcel writes the certificate alone, so the PackageInfo (which apps read too) cannot carry them.
 //!
+//! - [`Kind::SyncAdapters`], one per `<sync-adapter>` the installer read (SyncAdaptersCache, per package service with the android.content.SyncAdapter action and a readable meta-data resource): writeString of the
+//!   service's class name, then the SyncAdapterType parcel (writeToParcel, no presence flag). Unreadable ones are skipped as AOSP skips them.
+//!
 //! The frame layer only splits; atl-services decodes the parcels (`installed`).
 
 use std::fmt;
@@ -41,10 +44,11 @@ pub enum Kind {
     LauncherIcon = 9,
     SeeThroughActivities = 10,
     SigningCapabilities = 11,
+    SyncAdapters = 12,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 11] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Package,
         Kind::ActivityIntents,
         Kind::ReceiverIntents,
@@ -56,6 +60,7 @@ impl Kind {
         Kind::LauncherIcon,
         Kind::SeeThroughActivities,
         Kind::SigningCapabilities,
+        Kind::SyncAdapters,
     ];
 
     fn from_u32(v: u32) -> Option<Kind> {
@@ -215,11 +220,11 @@ mod tests {
     #[test]
     fn unknown_kind_is_refused_by_name() {
         let mut data = two_frames();
-        // 12: the first kind past SigningCapabilities (11)
-        data[0..4].copy_from_slice(&12u32.to_le_bytes());
+        // 13: the first kind past SyncAdapters (12)
+        data[0..4].copy_from_slice(&13u32.to_le_bytes());
         assert_eq!(
             frames(&data),
-            Err(FrameError::UnknownKind { at: 0, kind: 12 })
+            Err(FrameError::UnknownKind { at: 0, kind: 13 })
         );
     }
 }

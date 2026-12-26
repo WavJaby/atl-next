@@ -2,6 +2,7 @@
 //! `xtask test egl-driver`: the GLES driver over the host's system EGL (crate atl-egl-driver, `libEGL_atl.so`) rendering into an ANativeWindow, every pixel checked, orientation included (atl-egl-driver-probe's module doc has the scenario and the judge).
 //! Runs on this host's own EGL: llvmpipe on WSL, the GPU of gralloc's node on a desktop. No native build and no build dir: the driver and the probe are plain cargo outputs (in --out).
 //! Two runs, one per orientation tier (driver.rs `Orientation`): the driver as built for this host (its probe picks the tier, logged), then built with feature `tier-blit` (the baseline, forced through the probe's input). Both must pass.
+//! The driver's report (its export, printed by the probe) must equal the lines it logged, and the readback and force_import breaks must change it.
 //! Breaks, each must fail: `fbo0` on both (framebuffer entries from the host, not the driver: framebuffer 0 is not the window); on a FlipY run `flip-y` (the surface FBO's flip-y undone: the frame stored upside down); on a Blit run the driver break `no_blit_flip` (the swap's copy not inverted); once, the driver break `no_device_check` (a buffer whose handle names another DRM device is imported).
 //! Destination tier (driver.rs `Destination`): those runs must log `buffer tier import` (this host's renderer imports gralloc's buffers). With `--render-env` (a renderer that cannot import, chosen environment-side) two more runs, host and blit builds, must log `buffer tier readback` and pass every pixel; breaks `no_readback` (each) and `force_import` (once) must fail.
 //! On another host: copy `<out>/<host|blit>/egl/libEGL_atl.so` and the probe (`<out>/cargo/release/atl-egl-driver-probe`) and run `atl-egl-driver-probe --driver libEGL_atl.so [--break flip-y|fbo0]`; the probe links no workspace library dynamically.
@@ -75,16 +76,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     .find_map(|l| l.strip_prefix(prefix).map(str::to_owned))
             };
             let mut tier = line(TIER_LINE).unwrap_or_else(|| "none logged".to_owned());
+            let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+            report_lines_agree(o.status.success(), &stdout, &stderr)?;
             for prefix in [BUFFER_TIER_LINE, RENDERER_LINE] {
                 if let Some(v) = line(prefix) {
                     tier.push_str(&format!("; {prefix}{v}"));
                 }
             }
-            Ok((
-                o.status.success(),
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-                tier,
-            ))
+            Ok((o.status.success(), stdout, tier))
         };
     let go = |driver: &Path, brk: Option<&str>| run_probe(driver, brk, false);
     let control = |name: &str, (passed, text, _): (bool, String, String), mark: &str| {
@@ -145,19 +144,29 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 "egl-driver: FAILED ({sub} build): want buffer tier readback under {:?}, got {tier}",
                 args.render_env
             );
+            // the report carries the tier's read cost, and the skipped read shows in it
+            let cost = |text: &str| reported(text, READBACK_LINE).map(str::to_owned);
+            ensure!(
+                cost(&text).is_some_and(|l| !l.ends_with(NO_READ)),
+                "egl-driver: FAILED ({sub} build): the report has no read cost: {:?}",
+                cost(&text)
+            );
             let broken = stage(&format!("{sub}-no-readback"), forced, Some("no_readback"))?;
-            control(
-                "no_readback",
-                run_probe(&broken, None, true)?,
-                ORIENTATION_RED,
-            )?;
+            let run = run_probe(&broken, None, true)?;
+            ensure!(
+                cost(&run.1).is_some_and(|l| l.ends_with(NO_READ)),
+                "egl-driver: FAILED control: break no_readback left the report's read cost {:?}",
+                cost(&run.1)
+            );
+            control("no_readback", run, ORIENTATION_RED)?;
         }
         let broken = stage("readback-force-import", None, Some("force_import"))?;
-        control(
-            "force_import",
-            run_probe(&broken, None, true)?,
-            FORCED_IMPORT_RED,
-        )?;
+        let run = run_probe(&broken, None, true)?;
+        ensure!(
+            reported(&run.1, "buffer tier ").is_some_and(|l| l.starts_with("buffer tier import")),
+            "egl-driver: FAILED control: break force_import did not change the report's buffer tier"
+        );
+        control("force_import", run, FORCED_IMPORT_RED)?;
     }
     let readback = if args.render_env.is_empty() {
         ""
@@ -178,6 +187,39 @@ fn driver_features(tier: Option<&str>, brk: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// The line starting `prefix` in the report the probe printed (atl-egl-driver-probe `report_lines`).
+fn reported<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("egl-driver: report: "))
+        .find(|l| l.starts_with(prefix))
+}
+
+/// The driver's report against the lines it logged: one record, so each is the same text (the last readback line), in both or in neither; a passed run has its two tiers and its renderer.
+fn report_lines_agree(passed: bool, stdout: &str, stderr: &str) -> Result<()> {
+    for (prefix, wanted) in [
+        ("window tier ", true),
+        ("buffer tier ", true),
+        ("device ", true),
+        (READBACK_LINE, false),
+    ] {
+        let logged = stderr
+            .lines()
+            .filter_map(|l| l.strip_prefix("libEGL_atl: "))
+            .rfind(|l| l.starts_with(prefix));
+        let report = reported(stdout, prefix);
+        ensure!(
+            logged == report && !(passed && wanted && report.is_none()),
+            "egl-driver: FAILED report: the driver logged {logged:?}, its report says {report:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The readback tier's cost line (atl-egl-host report.rs `ReadbackPeriod`), after `libEGL_atl: `.
+const READBACK_LINE: &str = "readback_frames=";
+/// How it ends when nothing was read.
+const NO_READ: &str = "read_us=0/0";
 /// The driver's one stderr line naming the tier that ran (driver.rs `Driver::load`).
 const TIER_LINE: &str = "libEGL_atl: window tier ";
 /// The driver's line naming the destination tier its first-buffer probe chose (surface.rs `probe_destination`).

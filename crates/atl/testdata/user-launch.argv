@@ -4,8 +4,8 @@
 true
 --esc-back
 true
---exit-with-last-app
-true
+--idle-exit
+0
 --network-as-wifi
 true
 --follow-desktop-theme

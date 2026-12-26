@@ -315,11 +315,8 @@ fn atl_run_plans_the_product_launch() {
     let (atld, argv) = run::plan(
         &root,
         &data,
-        None,
-        &target,
-        Landlock::Required,
-        TiltKeys::Auto,
-        OverlayMode::Off,
+        &run::StartSettings::default(),
+        run::Launch::Run(&target),
     )
     .unwrap();
     assert_eq!(atld, root.join(Input::Atld.rel()));
@@ -327,7 +324,7 @@ fn atl_run_plans_the_product_launch() {
     for (flag, want) in [
         ("--mouse-touch", "true"),
         ("--esc-back", "true"),
-        ("--exit-with-last-app", "true"),
+        ("--idle-exit", "0"),
         ("--network-as-wifi", "true"),
         ("--follow-desktop-theme", "true"),
         ("--tilt-keys", "auto"),
@@ -340,16 +337,27 @@ fn atl_run_plans_the_product_launch() {
         assert_eq!(values(&argv, flag), [want], "{flag}");
     }
     assert!(values(&argv, "--package").is_empty());
+    // `atl start`: nothing launched, ATL stays
+    let (_, argv) = run::plan(
+        &root,
+        &data,
+        &run::StartSettings::default(),
+        run::Launch::Background(atl_data_root::holder::IdleExit::Never),
+    )
+    .unwrap();
+    let argv = strings(argv);
+    assert_eq!(values(&argv, "--idle-exit"), ["never"]);
+    assert!(values(&argv, "--launch").is_empty());
     // `atl run --tilt-keys on|off` reaches atld as its own value
     for mode in [TiltKeys::On, TiltKeys::Off] {
         let (_, argv) = run::plan(
             &root,
             &data,
-            None,
-            &target,
-            Landlock::Required,
-            mode,
-            OverlayMode::Off,
+            &run::StartSettings {
+                tilt_keys: mode,
+                ..run::StartSettings::default()
+            },
+            run::Launch::Run(&target),
         )
         .unwrap();
         assert_eq!(values(&strings(argv), "--tilt-keys"), [mode.to_string()]);
@@ -359,11 +367,11 @@ fn atl_run_plans_the_product_launch() {
         let (_, argv) = run::plan(
             &root,
             &data,
-            None,
-            &target,
-            Landlock::Required,
-            TiltKeys::Auto,
-            mode,
+            &run::StartSettings {
+                debug_overlay: mode,
+                ..run::StartSettings::default()
+            },
+            run::Launch::Run(&target),
         )
         .unwrap();
         assert_eq!(
@@ -382,11 +390,8 @@ fn atl_run_plans_the_product_launch() {
         run::plan(
             &root,
             &data,
-            None,
-            &target,
-            Landlock::Required,
-            TiltKeys::Auto,
-            OverlayMode::Off,
+            &run::StartSettings::default(),
+            run::Launch::Run(&target)
         )
         .unwrap_err()
     );
@@ -396,11 +401,8 @@ fn atl_run_plans_the_product_launch() {
     let (_, argv) = run::plan(
         &root,
         &scratch("run-data-class"),
-        None,
-        &second,
-        Landlock::Required,
-        TiltKeys::Auto,
-        OverlayMode::Off,
+        &run::StartSettings::default(),
+        run::Launch::Run(&second),
     )
     .unwrap();
     assert_eq!(
@@ -434,11 +436,11 @@ fn the_landlock_setting_reaches_atld_through_the_one_composer() {
             run::plan(
                 &root,
                 &data,
-                None,
-                &target,
-                mode,
-                TiltKeys::Auto,
-                OverlayMode::Off,
+                &run::StartSettings {
+                    landlock: mode,
+                    ..run::StartSettings::default()
+                },
+                run::Launch::Run(&target),
             )
             .unwrap()
             .1,

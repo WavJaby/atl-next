@@ -2,7 +2,7 @@
 //! `cargo xtask test dist --host <h>`: the install tree `cargo xtask dist` writes holds what a copy to another machine needs and nothing of this one (plan remote-install RI2a).
 //! [`verify`] reads the written tree back and fails on any of: a file holding a path of this machine (the home directory, the workspace, the checkout), an absolute run path or one not `$ORIGIN`-relative, a `GLIBC_` newer than arches.toml `glibc_floor`, an ELF that still has `.symtab` or `.debug_*`, a link that is absolute (but `atl::ABSOLUTE_LINKS`), leaves the tree or dangles, a NEEDED soname that neither the tree nor the build machine's system libraries provide, and any difference between the tree and its `install.manifest` (files, digests, sizes, modes, links, `need` and `glibc` rows).
 //! A cross row's tree (`riscv64`, `riscv64-gc`) is also held to its row: the manifest names the row's arch and isa, every ELF outside [`FILES_DIR`] is RISC-V, every riscv64 ELF anywhere (the guest files too) claims only the row's ISA (isa-tiers.toml lets a tier module's product claim more), and a needed soname is judged against the riscv64 sysroot's libraries. Its runtime half is skipped: riscv64 code cannot run here.
-//! `--break unstripped|abs-link|leak|isa` damages the written tree the one way each check exists for: the gate must go red naming the damage.
+//! `--break unstripped|abs-link|leak|isa` damages the written tree the one way each check exists for: the gate must go red naming the damage. `--break idle-exit` is the runtime half's: a running atld is not told to stay.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -47,6 +47,8 @@ enum Break {
     Leak,
     /// One host riscv64 ELF whose `Tag_RISCV_arch` claims V (cross hosts only).
     Isa,
+    /// Runtime half: the atld started by `atl run` gets no `atl start`, so its window's close ends it.
+    IdleExit,
 }
 
 /// What [`verify`] judges a tree by.
@@ -167,7 +169,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
         );
         // a deliberately damaged tree is judged by the read-back alone
-        if args.r#break.is_some() {
+        if args.r#break.is_some_and(|b| b != Break::IdleExit) {
             return Ok(ExitCode::SUCCESS);
         }
         if cross {
@@ -177,7 +179,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             );
             return Ok(ExitCode::SUCCESS);
         }
-        let verdict = dist_run::run(root, &built)?;
+        let verdict = dist_run::run(root, &built, args.r#break == Some(Break::IdleExit))?;
         if verdict.ok {
             println!("dist: runtime ok {}", verdict.line);
             return Ok(ExitCode::SUCCESS);
@@ -215,6 +217,7 @@ fn damage(built: &Built, brk: Break) -> Result<()> {
             let path = built.dest.join("lib/atl/break-leak.txt");
             std::fs::write(path, built.rt.out.display().to_string())?;
         }
+        Break::IdleExit => {}
         Break::Isa => {
             let mut files = Vec::new();
             files_below(&built.dest, &built.dest, &mut files)?;
