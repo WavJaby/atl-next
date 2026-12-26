@@ -122,11 +122,16 @@ fn paint_overlay(task: i32, window: &PlatformWindow) {
 }
 
 /// The refresh thread of a shown overlay: each window period it reads the process's usage (usage.rs) and the GL driver's report, off the display thread, then asks the display thread to record it and repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
+/// It also asks for the sensors once per period, through [`spawn_sensor_asks`].
 fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        let sensors = spawn_sensor_asks(task);
+        let _ = sensors.try_send(());
         while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_nanos(PERIOD_NS))
         {
+            // full: the last ask is still unanswered, its row goes `n/a` by age
+            let _ = sensors.try_send(());
             let reading = usage::read_self();
             let gl = overlay::gl_driver();
             with_window(task, move |window| {
@@ -136,6 +141,25 @@ fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
                     }
                 });
                 paint_overlay(task, window);
+            });
+        }
+    });
+    tx
+}
+
+/// A thread making one SENSOR_STATUS call per message: the call blocks without a timeout, so it is off the refresh thread, whose other rows must not wait for the services. The next refresh paints the answer.
+fn spawn_sensor_asks(task: i32) -> mpsc::SyncSender<()> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    std::thread::spawn(move || {
+        while rx.recv().is_ok() {
+            let answer = crate::start::sensor_status();
+            let tilt_deg = overlay::tilt_deg();
+            with_window(task, move |_| {
+                OVERLAYS.with_borrow_mut(|o| {
+                    if let Some(state) = o.get_mut(&task).filter(|s| s.visible()) {
+                        state.record_sensors(answer, tilt_deg, Instant::now());
+                    }
+                });
             });
         }
     });

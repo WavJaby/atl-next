@@ -33,6 +33,8 @@ pub const GET_DISPLAY: u32 = 8;
 /// The transaction a UI-mode app process sends to answer the UI agent's EXPORT_TASK: the Task's number (i32), then the xdg-foreign handle of that Task's window (nullable String16; null: the desktop gave none, the window is not mapped, or it is gone).
 /// The caller's pid must be the Task's host process (tasks.rs). Reply: a status only. The services then open the Task in each process that shows it for the host (OPEN_TASK, the handle as its parent), or with none: an unparented window, counted.
 pub const TASK_HANDLE: u32 = 9;
+/// The transaction a compositor's debug overlay sends once per refresh while shown: no arguments. Reply: the services' sensors as [`encode_sensor_status`] writes them (String16). Any caller: what an app reads through SensorManager, plus the rate and period of the session's use.
+pub const SENSOR_STATUS: u32 = 10;
 /// The system property holding the headless pointer script (atld `--headless-pointer`, parsed by atl-composer `input::parse_script`), delivered to the app with its other environment. Unset: no input thread; the window handoff still works.
 pub const POINTER_PROPERTY: &str = "ro.atl.headless.pointer";
 /// The system property selecting an app process's UI mode (atld `--ui`): `gtk` presents the compositor's scenes into a GTK window of the process, on its main thread (atl-app-launcher lib.rs `start_ui`, atl-composer). Unset: headless.
@@ -41,6 +43,32 @@ pub const UI_PROPERTY: &str = "ro.atl.ui";
 pub const DESKTOP_INPUT_PROPERTY: &str = "ro.atl.desktop-input";
 /// The system property holding the debug overlay setting ([`OverlayMode`]), read by atl-composer's overlay. Unset: off.
 pub const OVERLAY_PROPERTY: &str = "ro.atl.overlay";
+
+/// One listed sensor of the session's sensor service, as SENSOR_STATUS answers it: all apps together.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SensorStatus {
+    pub name: String,
+    /// [`AccelerometerSource::Real`] (a host device) or [`AccelerometerSource::Keys`] (injected).
+    pub source: AccelerometerSource,
+    /// How a host device is read; None while it is off, and for an injected one.
+    pub tier: Option<String>,
+    /// Fresh samples the source delivered per second, last closed window; None while off or before the first closes.
+    pub rate_per_s: Option<u64>,
+    /// The shortest period asked of it; None while off.
+    pub asked_period_ns: Option<i64>,
+    /// Connections that enabled it.
+    pub clients: u32,
+}
+
+/// SENSOR_STATUS's reply: a JSON array.
+pub fn encode_sensor_status(sensors: &[SensorStatus]) -> Result<String, String> {
+    serde_json::to_string(sensors).map_err(|e| e.to_string())
+}
+
+/// [`encode_sensor_status`]'s form.
+pub fn decode_sensor_status(s: &str) -> Result<Vec<SensorStatus>, String> {
+    serde_json::from_str(s).map_err(|e| format!("sensor status: {e}"))
+}
 
 /// Content resolved from the launch activity's theme. Both colors are Android color ints (ARGB).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,7 +293,8 @@ impl std::fmt::Display for OverlayMode {
 }
 
 /// Which accelerometer the apps of a run get ([`TiltKeys::source`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AccelerometerSource {
     /// The host's own accelerometers, as AOSP lists them.
     Real,
@@ -322,6 +351,37 @@ mod tests {
         for bad in ["true", "false", "", "Auto"] {
             assert!(bad.parse::<TiltKeys>().is_err(), "{bad:?}");
         }
+    }
+
+    /// SENSOR_STATUS's reply: the wire text of one device in use and one injected sensor off, written out by hand, and back.
+    #[test]
+    fn sensor_status_encodes_and_decodes() {
+        let sensors = vec![
+            SensorStatus {
+                name: "accel \"3d\"".to_owned(),
+                source: AccelerometerSource::Real,
+                tier: Some("buffered".to_owned()),
+                rate_per_s: Some(10),
+                asked_period_ns: Some(100_000_000),
+                clients: 2,
+            },
+            SensorStatus {
+                name: "injected".to_owned(),
+                source: AccelerometerSource::Keys,
+                tier: None,
+                rate_per_s: None,
+                asked_period_ns: None,
+                clients: 0,
+            },
+        ];
+        let wire = concat!(
+            r#"[{"name":"accel \"3d\"","source":"real","tier":"buffered","rate_per_s":10,"asked_period_ns":100000000,"clients":2},"#,
+            r#"{"name":"injected","source":"keys","tier":null,"rate_per_s":null,"asked_period_ns":null,"clients":0}]"#,
+        );
+        assert_eq!(encode_sensor_status(&sensors).as_deref(), Ok(wire));
+        assert_eq!(decode_sensor_status(wire), Ok(sensors));
+        assert_eq!(decode_sensor_status("[]"), Ok(Vec::new()));
+        assert!(decode_sensor_status("").is_err());
     }
 
     /// The overlay setting's words round trip, default off; the old booleans are refused.

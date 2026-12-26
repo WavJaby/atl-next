@@ -10,8 +10,10 @@
 //! the Left plateau x = +g sin(max) before the Right plateau x = -g sin(max), no |x| beyond it, level last (the focus loss), the services' injection-on line and their count of the refused probe. Breaks: `off` (`--tilt-keys off`: nothing listed),
 //! `focus` (services `--no-sensor-focus-check`: the probe reaches the app). Each must fail.
 //! Stage `tilt-real`: stage tilt with `--tilt-keys on` and the iio stage's devices present (one listed: the display one). Pass = the tilt checks (only the injected sensor listed: the key tilt wins over a real accelerometer) and the services' override line for 1 real accelerometer.
+//! Stages `empty`, `iio`, `tilt` and `tilt-real` also check the fixture's `status` lines, the registry's SENSOR_STATUS answers (the debug overlay's sensor rows): see [`check_status`].
 //! Expected values, computed here independently: axis = raw x scale (offset 0, kernel sysfs-bus-iio), m/s²; canonical r = mount-matrix row r . sensor vector (iio-sensor-proxy `apply_mount_matrix`); Android = (-x, -y, z) of canonical (iio.rs `to_android` derives it).
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,7 +22,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use atl_services_types::compositor_registry::TiltKeys;
+use atl_services_types::compositor_registry::{
+    AccelerometerSource, SensorStatus, TiltKeys, decode_sensor_status,
+};
 use rustix::fs::{FileType, Mode, OFlags};
 
 use crate::atld_run::{Package, Run, Runtime, counter_lines, counters};
@@ -467,6 +471,88 @@ fn field<'a>(msg: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// The stage's checks over the fixture's messages and the services log; empty = pass.
+/// The iio stage's listed period: no kernel buffer, so the polled tier's (atl-platform-host-linux iio `POLLED_PERIOD`, 330 ms), above the GAME (20 ms) the fixture asks.
+const POLLED_PERIOD_NS: i64 = 330_000_000;
+/// 1 / 330 ms = 3.03/s; a window counts its open sample too, and a late read loses one.
+const POLLED_RATES: RangeInclusive<u64> = 2..=4;
+/// GAME, above the injected sensor's 5 ms floor.
+const TILT_PERIOD_NS: i64 = 20_000_000;
+/// The fastest window of a tilt run: [`TILT_ARGS`]' 20 ms period is 50/s while the angle moves or is held, and a hold with its ramp back (1.8 s) covers 0.9 s of some 1 s window (45 samples); 35 leaves a loaded machine room, 55 a timer's jitter.
+const TILT_PEAK_RATES: RangeInclusive<u64> = 35..=55;
+
+/// The `status` lines (SENSOR_STATUS while the fixture's listener is registered): no sensor in stage empty; else one, with the stage's name, source, tier, asked period, one client, and delivered rate.
+fn check_status(stage: Stage, msgs: &[String]) -> Vec<String> {
+    let mut statuses: Vec<Vec<SensorStatus>> = Vec::new();
+    for line in msgs.iter().filter_map(|m| m.strip_prefix("status ")) {
+        match decode_sensor_status(line) {
+            Ok(s) => statuses.push(s),
+            Err(e) => return vec![format!("status {line:?}: {e}")],
+        }
+    }
+    if statuses.is_empty() {
+        return vec!["no `status` line".to_owned()];
+    }
+    if stage == Stage::Empty {
+        return statuses
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("status lists {s:?}, want none"))
+            .collect();
+    }
+    let (name, source, period) = match stage {
+        Stage::Iio => (DEVICE_NAME, AccelerometerSource::Real, POLLED_PERIOD_NS),
+        _ => (INJECTED_NAME, AccelerometerSource::Keys, TILT_PERIOD_NS),
+    };
+    let mut rates = Vec::new();
+    for status in &statuses {
+        let [s] = status.as_slice() else {
+            return vec![format!("status lists {status:?}, want one sensor")];
+        };
+        // the last answer may follow the unregister
+        if s.clients == 0 {
+            continue;
+        }
+        let tier = match &s.tier {
+            Some(t) => stage == Stage::Iio && t.starts_with("polled ("),
+            None => stage != Stage::Iio,
+        };
+        if s.name != name
+            || s.source != source
+            || !tier
+            || s.clients != 1
+            || s.asked_period_ns != Some(period)
+        {
+            return vec![format!(
+                "status {s:?}, want name {name}, source {source:?}, {} tier, asked {period} ns, 1 client",
+                if stage == Stage::Iio {
+                    "a polled"
+                } else {
+                    "no"
+                }
+            )];
+        }
+        rates.extend(s.rate_per_s);
+    }
+    let Some(peak) = rates.iter().copied().max() else {
+        return vec!["no status with a delivered rate".to_owned()];
+    };
+    let ok = if stage == Stage::Iio {
+        rates.iter().all(|r| POLLED_RATES.contains(r))
+    } else {
+        TILT_PEAK_RATES.contains(&peak)
+    };
+    if ok {
+        Vec::new()
+    } else {
+        let want = if stage == Stage::Iio {
+            format!("every one in {POLLED_RATES:?}")
+        } else {
+            format!("the peak in {TILT_PEAK_RATES:?}")
+        };
+        vec![format!("delivered rates {rates:?}/s, want {want}")]
+    }
+}
+
 fn check(stage: Stage, msgs: &[String], services: &str, want: [f64; 3]) -> Vec<String> {
     let mut whys = Vec::new();
     let find = |p: &str| msgs.iter().find(|m| m.starts_with(p));
@@ -595,6 +681,8 @@ fn check(stage: Stage, msgs: &[String], services: &str, want: [f64; 3]) -> Vec<S
     }
     if stage == Stage::Buffer {
         whys.extend(check_buffer(services));
+    } else {
+        whys.extend(check_status(stage, msgs));
     }
     if find("done").is_none() {
         whys.push("no done line".to_owned());
@@ -776,8 +864,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if whys.is_empty() {
         for m in msgs
             .iter()
-            .filter(|m| !m.starts_with("event "))
+            .filter(|m| !m.starts_with("event ") && !m.starts_with("status "))
             .chain(msgs.iter().find(|m| m.starts_with("event ")))
+            .chain(msgs.iter().rfind(|m| m.starts_with("status ")))
         {
             println!("{name}: {m}");
         }
@@ -822,6 +911,7 @@ mod tests {
             "list n=0",
             "feature accelerometer=false",
             "default null register=false",
+            "status []",
             "done",
         ]
         .map(String::from)
@@ -849,6 +939,12 @@ mod tests {
             iio.push(ev(100 + i, "0.06,8.71,3.74"));
         }
         iio.push("done events=5".into());
+        let status = |source: &str, rate: u64| {
+            format!(
+                r#"status [{{"name":"{DEVICE_NAME}","source":"{source}","tier":"polled (no-data)","rate_per_s":{rate},"asked_period_ns":330000000,"clients":1}}]"#
+            )
+        };
+        iio.push(status("real", 3));
         let stopped = format!("sensor: {DEVICE_NAME} (handle 1) stopped");
         assert_eq!(
             check(Stage::Iio, &iio, &stopped, want),
@@ -857,6 +953,13 @@ mod tests {
         // the canonical (unconverted) values
         iio[4] = ev(100, "-0.06,-8.71,3.74");
         assert!(!check(Stage::Iio, &iio, &stopped, want).is_empty());
+        // SENSOR_STATUS: the source swapped, then a rate that is not the period's
+        iio[4] = ev(100, "0.06,8.71,3.74");
+        for bad in [status("keys", 3), status("real", 10)] {
+            let mut msgs = iio.clone();
+            *msgs.last_mut().expect("the status line") = bad;
+            assert!(!check(Stage::Iio, &msgs, &stopped, want).is_empty());
+        }
         // a sensor listed but the feature absent (and the reverse, for no sensor)
         iio[4] = ev(100, "0.06,8.71,3.74");
         iio[2] = "feature accelerometer=false".into();

@@ -9,7 +9,9 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -20,6 +22,7 @@ import android.util.Log;
  * No accelerometer: "default null register=<registerListener result>", then "done".
  * One: "default name=... type=... stringType=... minDelay=...", registerListener(GAME), one "event ts=<timestamp> now=<elapsedRealtimeNanos> v=<x>,<y>,<z>" line per event of the wait, then unregisterListener and "done events=<n>".
  * The wait is WAIT_MS, or TILT_WAIT_MS for the key tilt's injected accelerometer (INJECTED), so the gate sees the keys its script holds.
+ * During the wait, every STATUS_EVERY_MS (no accelerometer: once), "status <reply>": the registry's SENSOR_STATUS, the debug overlay's question, as the gate has no window to read the rows from.
  */
 public class Main extends Activity implements SensorEventListener {
     private static final String TAG = "AtlSensors";
@@ -29,9 +32,14 @@ public class Main extends Activity implements SensorEventListener {
     private static final String INJECTED = "ATL injected accelerometer";
     /** Longer than the gate's tilt script (sensors.rs TILT_SCRIPT) from the first frame. */
     private static final long TILT_WAIT_MS = 16000;
+    /** Twice per rate window, so every window's rate is seen. */
+    private static final long STATUS_EVERY_MS = 500;
+    /** atl-services-types compositor_registry.rs SENSOR_STATUS. */
+    private static final int SENSOR_STATUS = IBinder.FIRST_CALL_TRANSACTION + 9;
 
     private SensorManager manager;
     private int events;
+    private boolean done;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -45,19 +53,48 @@ public class Main extends Activity implements SensorEventListener {
         Log.i(TAG, "feature accelerometer=" + getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER));
         if (accel == null) {
             Log.i(TAG, "default null register=" + manager.registerListener(this, null, SensorManager.SENSOR_DELAY_GAME));
+            logStatus();
             Log.i(TAG, "done");
             return;
         }
         Log.i(TAG, "default name=" + accel.getName() + " type=" + accel.getType() + " stringType=" + accel.getStringType() + " minDelay=" + accel.getMinDelay());
         Log.i(TAG, "register=" + manager.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME));
         // no lambda: the boot classpath has no LambdaMetafactory for javac
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        final Handler handler = new Handler(Looper.getMainLooper());
+        handler.postDelayed(new Runnable() {
             @Override
             public void run() {
+                done = true;
                 manager.unregisterListener(Main.this);
                 Log.i(TAG, "done events=" + events);
             }
         }, INJECTED.equals(accel.getName()) ? TILT_WAIT_MS : WAIT_MS);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!done) {
+                    logStatus();
+                    handler.postDelayed(this, STATUS_EVERY_MS);
+                }
+            }
+        }, STATUS_EVERY_MS);
+    }
+
+    private void logStatus() {
+        Parcel data = Parcel.obtain();
+        Parcel reply = Parcel.obtain();
+        try {
+            // ServiceManager is hidden API
+            IBinder registry = (IBinder) Class.forName("android.os.ServiceManager").getMethod("getService", String.class).invoke(null, "atl.compositor_registry");
+            data.writeInterfaceToken("atl.ICompositorRegistry");
+            registry.transact(SENSOR_STATUS, data, reply, 0);
+            Log.i(TAG, "status " + reply.readString());
+        } catch (Exception e) {
+            Log.i(TAG, "status error " + e);
+        } finally {
+            data.recycle();
+            reply.recycle();
+        }
     }
 
     @Override

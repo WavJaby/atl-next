@@ -13,11 +13,12 @@ use binder::{
 
 use crate::activity::ActivityManager;
 use crate::input::KeyMaps;
+use crate::sensor::SensorHub;
 use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, GET_COMPOSER, GET_DISPLAY, KEY_MAP, REGISTER, REMOVE_TASK, REPORT_MONITOR,
-    SET_BOUNDS, Splash, TASK_HANDLE, TASK_INFO,
+    SENSOR_STATUS, SET_BOUNDS, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, encode_sensor_status,
 };
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -72,6 +73,9 @@ pub trait ICompositorRegistry: Interface {
     /// GET_DISPLAY: the display the services answer with now (compositor_registry.rs GET_DISPLAY).
     fn display(&self) -> Result<DisplayModel, StatusCode>;
 
+    /// SENSOR_STATUS: the sensor service's listed sensors now; none without the service.
+    fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode>;
+
     /// TASK_HANDLE once its arguments are read: the process `caller_pid` (the Task's host) exported Task `task`'s window as `handle` (None: no handle). Others are refused.
     fn task_handle(
         &self,
@@ -100,6 +104,7 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (KEY_MAP, "KEY_MAP"),
         (GET_DISPLAY, "GET_DISPLAY"),
         (TASK_HANDLE, "TASK_HANDLE"),
+        (SENSOR_STATUS, "SENSOR_STATUS"),
     ]
     .into_iter()
     .find_map(|(c, n)| (c == code).then_some(n))
@@ -197,6 +202,13 @@ fn dispatch(
     if code == GET_DISPLAY {
         return reply.write(&service.display()?.to_arg());
     }
+    if code == SENSOR_STATUS {
+        let status = encode_sensor_status(&service.sensors()?).map_err(|why| {
+            atl_diag::set_cause(&why);
+            StatusCode::UNKNOWN_ERROR
+        })?;
+        return reply.write(&status);
+    }
     if code == TASK_HANDLE {
         let task: i32 = data.read()?;
         let handle: Option<String> = data.read()?;
@@ -244,6 +256,10 @@ impl ICompositorRegistry for BpCompositorRegistry {
     }
 
     fn task_handle(&self, _: i32, _: i32, _: Option<&str>) -> Result<(), StatusCode> {
+        Err(StatusCode::INVALID_OPERATION)
+    }
+
+    fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode> {
         Err(StatusCode::INVALID_OPERATION)
     }
 
@@ -304,6 +320,10 @@ impl ICompositorRegistry for Binder<BnCompositorRegistry> {
     ) -> Result<(), StatusCode> {
         self.0.task_handle(caller_pid, task, handle)
     }
+
+    fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode> {
+        self.0.sensors()
+    }
 }
 
 struct Registry {
@@ -313,6 +333,8 @@ struct Registry {
     activities: ActivityManager,
     /// the input service's key maps (input.rs), served by KEY_MAP
     key_maps: Arc<KeyMaps>,
+    /// the sensor service's hub, served by SENSOR_STATUS; None without the service
+    sensors: Option<Arc<SensorHub>>,
 }
 
 impl Interface for Registry {}
@@ -336,6 +358,10 @@ impl Registry {
 impl ICompositorRegistry for Registry {
     fn key_map(&self, device_id: i32) -> Result<Vec<u8>, StatusCode> {
         Ok(self.key_maps.of(device_id).unwrap_or_default().to_vec())
+    }
+
+    fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode> {
+        Ok(self.sensors.as_ref().map_or_else(Vec::new, |h| h.status()))
     }
 
     fn display(&self) -> Result<DisplayModel, StatusCode> {
@@ -483,12 +509,13 @@ impl ICompositorRegistry for Registry {
     }
 }
 
-/// A new registry binder. `agents` is the table the window service reads (system_services.rs gives both the same one); `activities` is the service a Task's size change reaches; `key_maps` the input service's.
+/// A new registry binder. `agents` is the table the window service reads (system_services.rs gives both the same one); `activities` is the service a Task's size change reaches; `key_maps` the input service's; `sensors` the sensor service's hub.
 pub fn new_binder(
     agents: Arc<UiAgents>,
     tasks: Arc<Tasks<SpIBinder>>,
     activities: ActivityManager,
     key_maps: Arc<KeyMaps>,
+    sensors: Option<Arc<SensorHub>>,
 ) -> SpIBinder {
     BnCompositorRegistry::new_binder(
         Registry {
@@ -496,6 +523,7 @@ pub fn new_binder(
             tasks,
             activities,
             key_maps,
+            sensors,
         },
         BinderFeatures::default(),
     )

@@ -1223,6 +1223,7 @@ fn main() -> Result<()> {
         jobs.restore();
         binder::add_service(JOB_SCHEDULER, jobs.binder()).context("addService jobscheduler")?;
     }
+    let mut sensors = None;
     if !a.no_sensor_service {
         // the machine's sensors through the platform layer, listed once at start
         let source: Arc<dyn atl_platform_host::Sensors> =
@@ -1237,6 +1238,7 @@ fn main() -> Result<()> {
             "sensor: {} sensors listed",
             hub.sensor_list().len()
         )?;
+        sensors = Some(Arc::clone(&hub));
         binder::add_service(SENSOR, atl_services::sensor_wire::new_binder(hub))
             .context("addService sensorservice")?;
     }
@@ -1287,6 +1289,7 @@ fn main() -> Result<()> {
             Arc::clone(&tasks),
             activity.clone(),
             key_maps,
+            sensors,
         ),
     )
     .context("addService compositor registry")?;
