@@ -66,6 +66,28 @@ impl Desktop {
         self.writer.is_some()
     }
 
+    fn settings(&self) -> Result<Settings> {
+        Ok(match &self.settings {
+            Some(p) => Settings::load(p)?,
+            None => Settings::default(),
+        })
+    }
+
+    /// "ATL (background)" and "Stop ATL", under the same switch as the apps' entries (`[desktop] entries`).
+    pub fn publish_atl(&self) -> Result<()> {
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let enabled = self.settings()?.desktop.entries;
+        if writer.publish_atl(&self.data_root, &self.atl, enabled)? {
+            log(format_args!(
+                "desktop: {} ATL's entries",
+                if enabled { "write" } else { "removed" }
+            ));
+        }
+        Ok(())
+    }
+
     /// `package`'s entries are `entries` now; icons from the services' store below `system_dir`.
     pub fn publish(
         &self,
@@ -78,10 +100,7 @@ impl Desktop {
         let Some(writer) = &self.writer else {
             return Ok(());
         };
-        let settings = match &self.settings {
-            Some(p) => Settings::load(p)?,
-            None => Settings::default(),
-        };
+        let settings = self.settings()?;
         let prefs = LauncherPrefs {
             enabled: settings.desktop_entry(package),
             discrete_gpu: settings.gpu(package) == Gpu::Discrete,

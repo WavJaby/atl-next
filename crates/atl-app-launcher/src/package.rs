@@ -245,7 +245,8 @@ impl Parsed {
         ] {
             vm.frame(|| self.intents(vm, kind, getter, &mut out))?;
         }
-        vm.frame(|| self.authenticators(vm, &mut out))?;
+        vm.frame(|| self.registered_services(vm, &AUTHENTICATORS, &mut out))?;
+        vm.frame(|| self.registered_services(vm, &SYNC_ADAPTERS, &mut out))?;
         vm.frame(|| self.package_fields(vm, &mut out))?;
         vm.frame(|| self.signing_capabilities(vm, &mut out))?;
         Ok(out)
@@ -536,29 +537,51 @@ impl Parsed {
     }
 }
 
-/// The AccountAuthenticator service action and its meta-data key (AccountManager.ACTION_AUTHENTICATOR_INTENT; RegisteredServicesCache's meta-data name).
-const AUTHENTICATOR_ACTION: &str = "android.accounts.AccountAuthenticator";
-/// The root tag of an authenticator's XML (AccountAuthenticatorCache's mAttributesName).
-const AUTHENTICATOR_TAG: &str = "account-authenticator";
 const ANDROID_NS: &str = "http://schemas.android.com/apk/res/android";
 const START_TAG: i32 = 2;
 const END_DOCUMENT: i32 = 1;
 
-/// One `<account-authenticator>` as AccountAuthenticatorCache.parseServiceAttributes reads it (resource ids as TypedArray.getResourceId gives them).
-struct AuthenticatorXml {
-    account_type: String,
-    label_id: i32,
-    icon_id: i32,
-    small_icon_id: i32,
-    prefs_id: i32,
-    custom_tokens: bool,
+/// What one RegisteredServicesCache subclass reads: the services with `action`, whose meta-data of the same name is an XML with the root `tag`.
+struct RegisteredServices {
+    /// the service action, also the meta-data key (both caches use one string for the two)
+    action: &'static str,
+    /// the subclass's mAttributesName
+    tag: &'static str,
+    kind: Kind,
+    /// the Parcelable `parse` makes
+    class: &'static std::ffi::CStr,
+    /// parseServiceAttributes(resources, package name, attributes): None = skipped
+    parse: fn(&Vm, &ServiceXml, JObject) -> Result<Option<JObject>>,
 }
 
+/// AccountAuthenticatorCache.
+const AUTHENTICATORS: RegisteredServices = RegisteredServices {
+    action: "android.accounts.AccountAuthenticator",
+    tag: "account-authenticator",
+    kind: Kind::Authenticators,
+    class: c"android/accounts/AuthenticatorDescription",
+    parse: authenticator_description,
+};
+
+/// SyncAdaptersCache.
+const SYNC_ADAPTERS: RegisteredServices = RegisteredServices {
+    action: "android.content.SyncAdapter",
+    tag: "sync-adapter",
+    kind: Kind::SyncAdapters,
+    class: c"android/content/SyncAdapterType",
+    parse: sync_adapter_type,
+};
+
 impl Parsed {
-    /// One frame per authenticator service (AccountAuthenticatorCache.parseServiceInfo, RegisteredServicesCache.java:711-752): a service with the AccountAuthenticator action whose
-    /// meta-data names a resource that parses as an `account-authenticator` root with a non-empty accountType. Anything else is skipped with AOSP's reason logged. Frame: the service's
-    /// class name, then the AuthenticatorDescription (installer_output documents it). Limit: the base APK only (no split resources) and no framework-res table: the ids need neither.
-    fn authenticators(&self, vm: &Vm, out: &mut Vec<u8>) -> Result<()> {
+    /// One frame per service of `cache` (RegisteredServicesCache.parseServiceInfo, RegisteredServicesCache.java:711-752): a service with the action whose meta-data names a resource that parses with
+    /// the cache's root tag and required attributes. Anything else is skipped with AOSP's reason logged. Frame: the service's class name, then the cache's Parcelable (installer_output documents
+    /// both). Limit: the base APK only (no split resources) and no framework-res table: the attributes need neither.
+    fn registered_services(
+        &self,
+        vm: &Vm,
+        cache: &RegisteredServices,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let android_package = vm.find_class(c"com/android/server/pm/pkg/AndroidPackage")?;
         let get_services = vm.method(
             android_package,
@@ -601,7 +624,7 @@ impl Parsed {
         let package_name =
             vm.call_object(self.pkg, package_name, &[], "AndroidPackage.getPackageName")?;
         let base_apk = vm.call_object(self.pkg, base_apk, &[], "AndroidPackage.getBaseApkPath")?;
-        let meta_key = vm.new_string(AUTHENTICATOR_ACTION)?;
+        let action = vm.new_string(cache.action)?;
         for i in 0..vm.call_int(services, size, &[], "List.size")? {
             vm.frame(|| {
                 let s = vm.call_object(services, get_at, &[JValue { i }], "List.get")?;
@@ -617,7 +640,6 @@ impl Parsed {
                             &[],
                             "ParsedIntentInfo.getIntentFilter",
                         )?;
-                        let action = vm.new_string(AUTHENTICATOR_ACTION)?;
                         declares |= vm.call_bool_with(
                             filter,
                             has_action,
@@ -636,41 +658,21 @@ impl Parsed {
                 let res_id = vm.call_int(
                     meta,
                     get_int,
-                    &[JValue { l: meta_key }, JValue { i: 0 }],
+                    &[JValue { l: action }, JValue { i: 0 }],
                     "Bundle.getInt",
                 )?;
                 if res_id == 0 {
-                    tracing::warn!("{class}: No {AUTHENTICATOR_ACTION} meta-data");
+                    tracing::warn!("{class}: No {} meta-data", cache.action);
                     return Ok(());
                 }
-                let Some(xml) = read_authenticator(vm, base_apk, res_id, &class)? else {
+                let Some(xml) = ServiceXml::open(vm, base_apk, res_id, &class, cache.tag)? else {
                     return Ok(());
                 };
-                let account_type = vm.new_string(&xml.account_type)?;
-                let description = vm.find_class(c"android/accounts/AuthenticatorDescription")?;
-                let ctor = vm.method(
-                    description,
-                    c"<init>",
-                    c"(Ljava/lang/String;Ljava/lang/String;IIIIZ)V",
-                    false,
-                )?;
-                let args = [
-                    JValue { l: account_type },
-                    JValue { l: package_name },
-                    JValue { i: xml.label_id },
-                    JValue { i: xml.icon_id },
-                    JValue {
-                        i: xml.small_icon_id,
-                    },
-                    JValue { i: xml.prefs_id },
-                    JValue {
-                        z: u8::from(xml.custom_tokens),
-                    },
-                ];
-                let object =
-                    vm.new_object(description, ctor, &args, "new AuthenticatorDescription")?;
+                let Some(object) = (cache.parse)(vm, &xml, package_name)? else {
+                    return Ok(());
+                };
                 let write = vm.method(
-                    description,
+                    vm.find_class(cache.class)?,
                     c"writeToParcel",
                     c"(Landroid/os/Parcel;I)V",
                     false,
@@ -694,160 +696,263 @@ impl Parsed {
                         object,
                         write,
                         &[JValue { l: parcel }, JValue { i: 0 }],
-                        "AuthenticatorDescription.writeToParcel",
+                        "writeToParcel",
                     )
                 })?;
-                write_frame(out, Kind::Authenticators, &bytes).context("frame")
+                write_frame(out, cache.kind, &bytes).context("frame")
             })?;
         }
         Ok(())
     }
 }
 
-/// The `account-authenticator` XML of `res_id` in the APK `apk`, as AccountAuthenticatorCache reads it through the package's Resources. None (skipped, reason logged) for a
-/// wrong root tag or an empty accountType. The XmlResourceParser is itself the AttributeSet: attributes by android namespace, references as their resource ids, a reference accountType resolved.
-fn read_authenticator(
+/// AccountAuthenticatorCache.parseServiceAttributes: None for an empty accountType. Resource ids as TypedArray.getResourceId gives them.
+fn authenticator_description(
     vm: &Vm,
-    apk: JObject,
-    res_id: i32,
-    class: &str,
-) -> Result<Option<AuthenticatorXml>> {
-    let assets_class = vm.find_class(c"android/content/res/AssetManager")?;
-    let assets_init = vm.method(assets_class, c"<init>", c"()V", false)?;
-    let assets = vm.new_object(assets_class, assets_init, &[], "new AssetManager")?;
-    let add_path = vm.method(
-        assets_class,
-        c"addAssetPath",
-        c"(Ljava/lang/String;)I",
+    xml: &ServiceXml,
+    package_name: JObject,
+) -> Result<Option<JObject>> {
+    let Some(account_type) = xml.string(vm, "accountType")?.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let class = vm.find_class(AUTHENTICATORS.class)?;
+    let ctor = vm.method(
+        class,
+        c"<init>",
+        c"(Ljava/lang/String;Ljava/lang/String;IIIIZ)V",
         false,
     )?;
-    let cookie = vm.call_int(
-        assets,
-        add_path,
-        &[JValue { l: apk }],
-        "AssetManager.addAssetPath",
+    let args = [
+        JValue {
+            l: vm.new_string(&account_type)?,
+        },
+        JValue { l: package_name },
+        JValue {
+            i: xml.res_id(vm, "label")?,
+        },
+        JValue {
+            i: xml.res_id(vm, "icon")?,
+        },
+        JValue {
+            i: xml.res_id(vm, "smallIcon")?,
+        },
+        JValue {
+            i: xml.res_id(vm, "accountPreferences")?,
+        },
+        JValue {
+            z: u8::from(xml.bool(vm, "customTokens", false)?),
+        },
+    ];
+    vm.new_object(class, ctor, &args, "new AuthenticatorDescription")
+        .map(Some)
+}
+
+/// SyncAdaptersCache.parseServiceAttributes: None for an empty contentAuthority or accountType; userVisible and supportsUploading default to true.
+fn sync_adapter_type(vm: &Vm, xml: &ServiceXml, package_name: JObject) -> Result<Option<JObject>> {
+    let authority = xml.string(vm, "contentAuthority")?;
+    let account_type = xml.string(vm, "accountType")?;
+    let (Some(authority), Some(account_type)) = (
+        authority.filter(|t| !t.is_empty()),
+        account_type.filter(|t| !t.is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let settings = match xml.string(vm, "settingsActivity")? {
+        Some(s) => vm.new_string(&s)?,
+        None => std::ptr::null_mut(),
+    };
+    let class = vm.find_class(SYNC_ADAPTERS.class)?;
+    let ctor = vm.method(
+        class,
+        c"<init>",
+        c"(Ljava/lang/String;Ljava/lang/String;ZZZZLjava/lang/String;Ljava/lang/String;)V",
+        false,
     )?;
-    ensure!(cookie != 0, "{class}: AssetManager refused the base APK");
-    let metrics_class = vm.find_class(c"android/util/DisplayMetrics")?;
-    let metrics_init = vm.method(metrics_class, c"<init>", c"()V", false)?;
-    let metrics = vm.new_object(metrics_class, metrics_init, &[], "new DisplayMetrics")?;
-    let config_class = vm.find_class(c"android/content/res/Configuration")?;
-    let config_init = vm.method(config_class, c"<init>", c"()V", false)?;
-    let config = vm.new_object(config_class, config_init, &[], "new Configuration")?;
-    let res_class = vm.find_class(c"android/content/res/Resources")?;
-    let res_init = vm.method(
+    let flag = |name, default| -> Result<JValue> {
+        Ok(JValue {
+            z: u8::from(xml.bool(vm, name, default)?),
+        })
+    };
+    let args = [
+        JValue {
+            l: vm.new_string(&authority)?,
+        },
+        JValue {
+            l: vm.new_string(&account_type)?,
+        },
+        flag("userVisible", true)?,
+        flag("supportsUploading", true)?,
+        flag("isAlwaysSyncable", false)?,
+        flag("allowParallelSyncs", false)?,
+        JValue { l: settings },
+        JValue { l: package_name },
+    ];
+    vm.new_object(class, ctor, &args, "new SyncAdapterType")
+        .map(Some)
+}
+
+/// A service's meta-data XML at its root tag, with the package's Resources. The XmlResourceParser is itself the AttributeSet: attributes by android namespace; a reference is resolved as TypedArray does.
+struct ServiceXml {
+    res: JObject,
+    parser: JObject,
+}
+
+impl ServiceXml {
+    /// The XML `res_id` of the APK `apk`, as the caches read it through the package's Resources. None (skipped, reason logged) for a wrong root tag.
+    fn open(vm: &Vm, apk: JObject, res_id: i32, class: &str, tag: &str) -> Result<Option<Self>> {
+        let assets_class = vm.find_class(c"android/content/res/AssetManager")?;
+        let assets_init = vm.method(assets_class, c"<init>", c"()V", false)?;
+        let assets = vm.new_object(assets_class, assets_init, &[], "new AssetManager")?;
+        let add_path = vm.method(
+            assets_class,
+            c"addAssetPath",
+            c"(Ljava/lang/String;)I",
+            false,
+        )?;
+        let cookie = vm.call_int(
+            assets,
+            add_path,
+            &[JValue { l: apk }],
+            "AssetManager.addAssetPath",
+        )?;
+        ensure!(cookie != 0, "{class}: AssetManager refused the base APK");
+        let metrics_class = vm.find_class(c"android/util/DisplayMetrics")?;
+        let metrics_init = vm.method(metrics_class, c"<init>", c"()V", false)?;
+        let metrics = vm.new_object(metrics_class, metrics_init, &[], "new DisplayMetrics")?;
+        let config_class = vm.find_class(c"android/content/res/Configuration")?;
+        let config_init = vm.method(config_class, c"<init>", c"()V", false)?;
+        let config = vm.new_object(config_class, config_init, &[], "new Configuration")?;
+        let res_class = vm.find_class(c"android/content/res/Resources")?;
+        let res_init = vm.method(
         res_class,
         c"<init>",
         c"(Landroid/content/res/AssetManager;Landroid/util/DisplayMetrics;Landroid/content/res/Configuration;)V",
         false,
     )?;
-    let res = vm.new_object(
-        res_class,
-        res_init,
-        &[
-            JValue { l: assets },
-            JValue { l: metrics },
-            JValue { l: config },
-        ],
-        "new Resources",
-    )?;
-    let get_xml = vm.method(
-        res_class,
-        c"getXml",
-        c"(I)Landroid/content/res/XmlResourceParser;",
-        false,
-    )?;
-    let parser = vm.call_object(res, get_xml, &[JValue { i: res_id }], "Resources.getXml")?;
-    let xml_pull = vm.find_class(c"org/xmlpull/v1/XmlPullParser")?;
-    let next = vm.method(xml_pull, c"next", c"()I", false)?;
-    let get_name = vm.method(xml_pull, c"getName", c"()Ljava/lang/String;", false)?;
-    let mut event = vm.call_int(parser, next, &[], "XmlPullParser.next")?;
-    while event != END_DOCUMENT && event != START_TAG {
-        event = vm.call_int(parser, next, &[], "XmlPullParser.next")?;
-    }
-    let root = vm.call_object(parser, get_name, &[], "XmlPullParser.getName")?;
-    if event != START_TAG || vm.string(root)?.as_deref() != Some(AUTHENTICATOR_TAG) {
-        tracing::warn!("{class}: Meta-data does not start with {AUTHENTICATOR_TAG} tag");
-        return Ok(None);
-    }
-    let attr_set = vm.find_class(c"android/util/AttributeSet")?;
-    let get_value = vm.method(
-        attr_set,
-        c"getAttributeValue",
-        c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-        false,
-    )?;
-    let get_res = vm.method(
-        attr_set,
-        c"getAttributeResourceValue",
-        c"(Ljava/lang/String;Ljava/lang/String;I)I",
-        false,
-    )?;
-    let get_bool = vm.method(
-        attr_set,
-        c"getAttributeBooleanValue",
-        c"(Ljava/lang/String;Ljava/lang/String;Z)Z",
-        false,
-    )?;
-    let get_string = vm.method(res_class, c"getString", c"(I)Ljava/lang/String;", false)?;
-    let ns = vm.new_string(ANDROID_NS)?;
-    let attr = |vm: &Vm, name: &str| -> Result<JObject> { vm.new_string(name) };
-    let type_name = attr(vm, "accountType")?;
-    let type_ref = vm.call_int(
-        parser,
-        get_res,
-        &[JValue { l: ns }, JValue { l: type_name }, JValue { i: 0 }],
-        "AttributeSet.getAttributeResourceValue",
-    )?;
-    let account_type = if type_ref != 0 {
-        let text = vm.call_object(
-            res,
-            get_string,
-            &[JValue { i: type_ref }],
-            "Resources.getString",
+        let res = vm.new_object(
+            res_class,
+            res_init,
+            &[
+                JValue { l: assets },
+                JValue { l: metrics },
+                JValue { l: config },
+            ],
+            "new Resources",
         )?;
-        vm.string(text)?
-    } else {
-        let raw = vm.call_object(
-            parser,
-            get_value,
-            &[JValue { l: ns }, JValue { l: type_name }],
-            "AttributeSet.getAttributeValue",
+        let get_xml = vm.method(
+            res_class,
+            c"getXml",
+            c"(I)Landroid/content/res/XmlResourceParser;",
+            false,
         )?;
-        vm.string(raw)?
-    };
-    let Some(account_type) = account_type.filter(|t| !t.is_empty()) else {
-        return Ok(None);
-    };
-    let mut ids = [0i32; 4];
-    for (slot, name) in ids
-        .iter_mut()
-        .zip(["label", "icon", "smallIcon", "accountPreferences"])
-    {
-        let attr_name = attr(vm, name)?;
-        *slot = vm.call_int(
-            parser,
-            get_res,
-            &[JValue { l: ns }, JValue { l: attr_name }, JValue { i: 0 }],
+        let parser = vm.call_object(res, get_xml, &[JValue { i: res_id }], "Resources.getXml")?;
+        let xml_pull = vm.find_class(c"org/xmlpull/v1/XmlPullParser")?;
+        let next = vm.method(xml_pull, c"next", c"()I", false)?;
+        let get_name = vm.method(xml_pull, c"getName", c"()Ljava/lang/String;", false)?;
+        let mut event = vm.call_int(parser, next, &[], "XmlPullParser.next")?;
+        while event != END_DOCUMENT && event != START_TAG {
+            event = vm.call_int(parser, next, &[], "XmlPullParser.next")?;
+        }
+        let root = vm.call_object(parser, get_name, &[], "XmlPullParser.getName")?;
+        if event != START_TAG || vm.string(root)?.as_deref() != Some(tag) {
+            tracing::warn!("{class}: Meta-data does not start with {tag} tag");
+            return Ok(None);
+        }
+        Ok(Some(ServiceXml { res, parser }))
+    }
+
+    /// TypedArray.getResourceId (0: absent or not a reference).
+    fn res_id(&self, vm: &Vm, name: &str) -> Result<i32> {
+        let get = vm.method(
+            vm.find_class(c"android/util/AttributeSet")?,
+            c"getAttributeResourceValue",
+            c"(Ljava/lang/String;Ljava/lang/String;I)I",
+            false,
+        )?;
+        let args = [
+            JValue {
+                l: vm.new_string(ANDROID_NS)?,
+            },
+            JValue {
+                l: vm.new_string(name)?,
+            },
+            JValue { i: 0 },
+        ];
+        vm.call_int(
+            self.parser,
+            get,
+            &args,
             "AttributeSet.getAttributeResourceValue",
-        )?;
+        )
     }
-    let custom = attr(vm, "customTokens")?;
-    let custom_tokens = vm.call_bool_with(
-        parser,
-        get_bool,
-        &[JValue { l: ns }, JValue { l: custom }, JValue { z: 0 }],
-        "AttributeSet.getAttributeBooleanValue",
-    )?;
-    let [label_id, icon_id, small_icon_id, prefs_id] = ids;
-    Ok(Some(AuthenticatorXml {
-        account_type,
-        label_id,
-        icon_id,
-        small_icon_id,
-        prefs_id,
-        custom_tokens,
-    }))
+
+    /// TypedArray.getString.
+    fn string(&self, vm: &Vm, name: &str) -> Result<Option<String>> {
+        let id = self.res_id(vm, name)?;
+        let text = if id != 0 {
+            let get = vm.method(
+                vm.find_class(c"android/content/res/Resources")?,
+                c"getString",
+                c"(I)Ljava/lang/String;",
+                false,
+            )?;
+            vm.call_object(self.res, get, &[JValue { i: id }], "Resources.getString")?
+        } else {
+            let get = vm.method(
+                vm.find_class(c"android/util/AttributeSet")?,
+                c"getAttributeValue",
+                c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                false,
+            )?;
+            let args = [
+                JValue {
+                    l: vm.new_string(ANDROID_NS)?,
+                },
+                JValue {
+                    l: vm.new_string(name)?,
+                },
+            ];
+            vm.call_object(self.parser, get, &args, "AttributeSet.getAttributeValue")?
+        };
+        vm.string(text)
+    }
+
+    /// TypedArray.getBoolean.
+    fn bool(&self, vm: &Vm, name: &str, default: bool) -> Result<bool> {
+        let id = self.res_id(vm, name)?;
+        if id != 0 {
+            let get = vm.method(
+                vm.find_class(c"android/content/res/Resources")?,
+                c"getBoolean",
+                c"(I)Z",
+                false,
+            )?;
+            return vm.call_bool_with(self.res, get, &[JValue { i: id }], "Resources.getBoolean");
+        }
+        let get = vm.method(
+            vm.find_class(c"android/util/AttributeSet")?,
+            c"getAttributeBooleanValue",
+            c"(Ljava/lang/String;Ljava/lang/String;Z)Z",
+            false,
+        )?;
+        let args = [
+            JValue {
+                l: vm.new_string(ANDROID_NS)?,
+            },
+            JValue {
+                l: vm.new_string(name)?,
+            },
+            JValue {
+                z: u8::from(default),
+            },
+        ];
+        vm.call_bool_with(
+            self.parser,
+            get,
+            &args,
+            "AttributeSet.getAttributeBooleanValue",
+        )
+    }
 }
 
 /// `Parcel.obtain()`, `fill`, `marshall()`, `recycle()`: the bytes `fill` wrote.

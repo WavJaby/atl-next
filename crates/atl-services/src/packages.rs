@@ -18,6 +18,8 @@ use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
 use atl_services_types::system_config::{PrivappAllowlist, allowlist_of};
 
+use atl_parcelables::android::content::SyncAdapterType;
+
 use crate::activity::{filter_of, intent_key, security};
 use crate::activity_start::Declared;
 use crate::broadcast;
@@ -69,6 +71,8 @@ pub struct PackageRecord {
     pub properties: Vec<crate::installed::Declared>,
     /// the `<account-authenticator>`s read from this package's services (AccountAuthenticatorCache): the account service's types and managed types
     pub authenticators: Vec<crate::installed::Authenticator>,
+    /// the `<sync-adapter>`s read from this package's services: [`Packages::sync_adapters`]
+    pub sync_adapters: Vec<crate::installed::SyncAdapter>,
     /// the MAIN/LAUNCHER candidates' labels (the installer's launcher frames, icons moved to the icon store: launcher_entries.rs)
     pub launcher: Vec<crate::installed::LauncherActivity>,
     /// the activities whose theme leaves the one below them visible: [`PackageRecord::occludes_parent`]
@@ -524,6 +528,38 @@ impl Packages {
         )))
     }
 
+    /// SyncAdaptersCache.getAllServices: the sync adapters of every enabled service, one per (authority, account type). Of two services with one key the first installed stays unless the later one
+    /// is in the system image (RegisteredServicesCache.generateServicesMap).
+    pub fn sync_adapters(&self) -> Vec<(&PackageRecord, &SyncAdapterType)> {
+        let mut out: Vec<(&PackageRecord, &SyncAdapterType)> = Vec::new();
+        for p in &self.list {
+            for a in &p.sync_adapters {
+                if self.service_info(p, &a.service, 0).is_none() {
+                    continue;
+                }
+                let key = |t: &SyncAdapterType| (t.authority.clone(), t.account_type.clone());
+                match out.iter_mut().find(|(_, t)| key(t) == key(&a.adapter)) {
+                    Some(held) if p.app().flags & FLAG_SYSTEM != 0 => *held = (p, &a.adapter),
+                    Some(_) => {}
+                    None => out.push((p, &a.adapter)),
+                }
+            }
+        }
+        out
+    }
+
+    /// Some enabled provider answers `authority` (resolveContentProvider != null; `android:authorities` is a `;` list).
+    pub fn has_provider(&self, authority: &str) -> bool {
+        self.list.iter().any(|p| {
+            p.providers().any(|x| {
+                x.authority
+                    .as_deref()
+                    .is_some_and(|a| a.split(';').any(|a| a == authority))
+                    && self.enabled(&x.component, 0)
+            })
+        })
+    }
+
     /// Every package, in install order.
     pub fn all(&self) -> &[PackageRecord] {
         &self.list
@@ -713,6 +749,7 @@ fn exported(p: &PackageRecord, kind: Kind, name: &str) -> bool {
         Kind::Package
         | Kind::PackageFields
         | Kind::Authenticators
+        | Kind::SyncAdapters
         | Kind::LauncherActivity
         | Kind::LauncherIcon
         | Kind::SeeThroughActivities
@@ -1515,6 +1552,7 @@ pub mod fixture {
             protected_broadcasts: Vec::new(),
             properties: Vec::new(),
             authenticators: Vec::new(),
+            sync_adapters: Vec::new(),
             launcher: Vec::new(),
             see_through: Vec::new(),
             past_capabilities: Vec::new(),

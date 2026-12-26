@@ -5,6 +5,7 @@
 //! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (chained jumps and the lookup patch rely on it).
 //! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
 //! procmaps (aarch64): `xtask-harness/testdata/qemu/procmaps.c` at `-B 0`: /proc/self/maps lists guest pages with the permissions the guest asked for, on procfs (patch `proc/self/maps identity`); bionic's `PR_SET_VMA` reaches the kernel (patch `prctl PR_SET_VMA`).
+//! procstat (aarch64): `xtask-harness/testdata/qemu/procstat.c` at `-B 0`: fstat, newfstatat, statx, fstatfs and readlinkat answer for the /proc files QEMU synthesises what the kernel answers the same program built for this machine, through dup, fork and a reused number (patch `proc/self/maps identity`).
 //! a64int (aarch64): computed values of the integer, load/store and cryptographic instructions against a model of the Arm ARM, and its coverage of `a64.decode` (qemu_a64int.rs).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
@@ -31,6 +32,8 @@ const MADVISE_OK: &str = "madvise: ok\n";
 /// /proc/self/maps under identity mapping.
 const PROCMAPS_SRC: &str = "xtask-harness/testdata/qemu/procmaps.c";
 const PROCMAPS_OK: &str = "procmaps: ok\n";
+/// The stat family on descriptors of /proc files; the expected output is the native build's.
+const PROCSTAT_SRC: &str = "xtask-harness/testdata/qemu/procstat.c";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
 fn hello_expected(target: &str) -> String {
     format!("hello from static {target}: sum=5050\n")
@@ -128,9 +131,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, tbinval, madvise, procmaps and a64int where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, tbinval, madvise, procmaps, procstat and a64int where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 2 + 4 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 2 + 5 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -151,6 +154,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             if let Err(e) = guest_program(root, &b, &exe, &identity, &gate, src, name, want) {
                 fails.push(Failure::step(name, format!("{e:#}")));
             }
+        }
+        if let Err(e) = procstat(root, &b, &exe, &identity, &gate) {
+            fails.push(Failure::step("procstat", format!("{e:#}")));
         }
     }
     for name in tcg_set.smoke {
@@ -198,6 +204,14 @@ fn guest_program(
     name: &str,
     want: &str,
 ) -> Result<()> {
+    let bin = build_guest(root, b, gate, src, name)?;
+    let got = stdout_of(small_pids().arg(exe).args(qemu_args).arg(&bin))?;
+    ensure!(got == want, "stdout {got:?}, expected {want:?}");
+    Ok(())
+}
+
+/// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>`.
+fn build_guest(root: &Path, b: &Build, gate: &Path, src: &str, name: &str) -> Result<PathBuf> {
     let ndk = crate::ndk::default_ndk(root)?;
     let bin = gate.join(name);
     let src = root.join(src);
@@ -209,22 +223,62 @@ fn guest_program(
         .status()
         .context("running the NDK clang")?;
     ensure!(status.success(), "NDK clang failed on {}", src.display());
-    let out = small_pids()
-        .arg(exe)
-        .args(qemu_args)
-        .arg(&bin)
-        .output()
-        .with_context(|| format!("running {}", exe.display()))?;
-    let got = String::from_utf8_lossy(&out.stdout);
+    Ok(bin)
+}
+
+/// Runs `cmd` to exit 0 with nothing on stderr; its stdout.
+fn stdout_of(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    let got = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
     ensure!(
         out.status.success(),
-        "{} exited {}, stdout {got:?}",
-        exe.display(),
+        "{cmd:?}: {}, stdout {got:?}, stderr {err:?}",
         out.status
     );
-    ensure!(got == want, "stdout {got:?}, expected {want:?}");
-    let err = String::from_utf8_lossy(&out.stderr);
     ensure!(err.is_empty(), "stderr {err:?}, expected none");
+    Ok(got)
+}
+
+/// `PROCSTAT_SRC` for the guest prints what its native build prints. Both run without `small_pids`: in a pid namespace that keeps this machine's /proc, getpid() is not the number /proc knows the process by, and QEMU then synthesises only the maps files.
+fn procstat(root: &Path, b: &Build, exe: &Path, qemu_args: &[&str], gate: &Path) -> Result<()> {
+    let native = gate.join("procstat-native");
+    let status = Command::new("clang-19")
+        .args(["-O2", "-Wall", "-Werror", "-o"])
+        .arg(&native)
+        .arg(root.join(PROCSTAT_SRC))
+        .status()
+        .context("running clang-19")?;
+    ensure!(status.success(), "clang-19 failed on {PROCSTAT_SRC}");
+    let guest = build_guest(root, b, gate, PROCSTAT_SRC, "procstat")?;
+    let want = stdout_of(&mut Command::new(&native))?;
+    let got = stdout_of(Command::new(exe).args(qemu_args).arg(&guest))?;
+    same_answers(&want, &got)
+}
+
+/// Fails with every line of `got` that is not `want`'s, each under its heading (the last line without an indent).
+fn same_answers(want: &str, got: &str) -> Result<()> {
+    let mut heading = "";
+    let mut diffs = Vec::new();
+    for (w, g) in want.lines().zip(got.lines()) {
+        if !w.starts_with(' ') {
+            heading = w;
+        }
+        if w != g {
+            diffs.push(format!(
+                "{heading}: kernel `{}`, guest `{}`",
+                w.trim(),
+                g.trim()
+            ));
+        }
+    }
+    let (w, g) = (want.lines().count(), got.lines().count());
+    ensure!(
+        w == g && w > 0 && diffs.is_empty(),
+        "{} of {w} lines differ, {g} printed: {}",
+        diffs.len(),
+        diffs.join("; ")
+    );
     Ok(())
 }
 
@@ -271,7 +325,20 @@ fn passed(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::passed;
+    use super::{passed, same_answers};
+
+    #[test]
+    fn a_differing_or_missing_answer_is_named() {
+        let want = "maps\n  fstat: size=0\n";
+        assert!(same_answers(want, want).is_ok());
+        let e = same_answers(want, "maps\n  fstat: size=9\n").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "1 of 2 lines differ, 2 printed: maps: kernel `fstat: size=0`, guest `fstat: size=9`"
+        );
+        assert!(same_answers(want, "maps\n").is_err());
+        assert!(same_answers("", "").is_err());
+    }
 
     #[test]
     fn a_skipped_test_is_not_a_passed_one() {

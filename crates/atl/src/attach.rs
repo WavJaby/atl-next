@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `atl run` on a data root an atld already holds: the start goes to that atld's control socket instead of a second atld, which could only fail on the lock.
+//! The clients of the atld holding a data root: `atl run`, `start`, `stop` and `status` send it one line on its control socket, instead of starting a second atld, which could only fail on the lock.
 //! Liveness is the lock (the kernel drops it with the process), the channel is the socket: a socket file alone proves nothing, a crash leaves it behind.
 
 use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
@@ -8,7 +8,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_data_root::holder::{BIND_WAIT, ENDING, RELEASE_WAIT, REPLY_WAIT, holder};
+use atl_data_root::holder::{
+    BIND_WAIT, ENDING, IdleExit, RELEASE_WAIT, REPLY_WAIT, holder, stop_command,
+};
 
 use crate::run::Target;
 
@@ -26,7 +28,7 @@ pub enum Attach {
 pub struct Waits {
     /// lock held, no socket yet
     pub bind: Duration,
-    /// `start` sent, no reply yet
+    /// command sent, no reply yet
     pub reply: Duration,
     /// the end has begun, lock still held
     pub release: Duration,
@@ -43,7 +45,7 @@ impl Waits {
 /// Between two looks at the lock or the socket: a person waits for a window, so not noticeable.
 const POLL: Duration = Duration::from_millis(20);
 
-/// One `start` on a connected socket.
+/// One command on a connected socket.
 enum Reply {
     Line(String),
     /// `ending`, or the connection closed unanswered: atld is going.
@@ -52,72 +54,199 @@ enum Reply {
 
 /// Has the atld holding `data_root` start `target`. `given`: the start settings on the command line; they are the running atld's own, fixed at its start, so naming one is refused, not ignored.
 pub fn attach(data_root: &Path, target: &Target, given: &[String], waits: Waits) -> Result<Attach> {
-    let socket = atl_data_root::control_socket(data_root);
     // one pass per holder: a pid that changes meanwhile is another client's atld, joined in its turn
-    'holder: loop {
+    loop {
         let Some(pid) = holder(data_root)? else {
             return Ok(Attach::Free);
         };
-        let held = format!(
-            "data root {}: in use by atld pid {pid}",
-            data_root.display()
-        );
+        let held = held(data_root, &pid);
         if let Target::Apk { .. } = target {
             bail!(
-                "{held}: installing an APK needs a free data root (close its apps first); an installed app joins by its package name"
+                "{held}: installing an APK needs a free data root (end it with {}); an installed app joins by its package name",
+                stop_command(data_root)
             );
         }
-        ensure!(
-            given.is_empty(),
-            "{held}: {} is set when atld starts and cannot change for a running one",
-            given.join(", ")
-        );
-        let same = |now: &Option<String>| now.as_deref() == Some(pid.as_str());
-        let bound = Instant::now() + waits.bind;
-        let stream = loop {
-            match UnixStream::connect(&socket) {
-                Ok(s) => break s,
-                // no file, or the one a crashed run left: this atld has not bound its own yet
-                Err(e)
-                    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("{held}: connecting {}", socket.display()));
-                }
-            }
-            if !same(&holder(data_root)?) {
-                continue 'holder;
-            }
-            ensure!(
-                Instant::now() < bound,
-                "{held}: no control socket at {} within {:?}",
-                socket.display(),
-                waits.bind
-            );
-            std::thread::sleep(POLL);
-        };
-        match start(stream, &target.launch(), waits.reply)
-            .with_context(|| format!("{held}: starting {}", target.launch()))?
+        refuse_given(data_root, &held, given)?;
+        let launch = target.launch();
+        match ask(data_root, &pid, &format!("start {launch}"), waits)
+            .with_context(|| format!("{held}: starting {launch}"))?
         {
-            Reply::Line(line) if line == "ok" || line.starts_with("ok ") => {
-                return Ok(Attach::Started(line));
-            }
-            Reply::Line(line) => bail!("{held}: {}: {line}", target.launch()),
-            Reply::Ending => {}
-        }
-        let freed = Instant::now() + waits.release;
-        while same(&holder(data_root)?) {
-            ensure!(
-                Instant::now() < freed,
-                "{held}: it is ending but still holds the root after {:?}",
-                waits.release
-            );
-            std::thread::sleep(POLL);
+            None => {}
+            Some(Reply::Line(line)) if accepted(&line) => return Ok(Attach::Started(line)),
+            Some(Reply::Line(line)) => bail!("{held}: {launch}: {line}"),
+            Some(Reply::Ending) => released(data_root, &pid, waits)?,
         }
     }
 }
 
-fn start(mut stream: UnixStream, launch: &str, wait: Duration) -> Result<Reply> {
+/// `atl start` on a held root: the running atld takes `value` (the one start setting that can change at run time). Its pid; None: no atld holds the root, an ending one waited out.
+pub fn set_idle_exit(
+    data_root: &Path,
+    value: IdleExit,
+    given: &[String],
+    waits: Waits,
+) -> Result<Option<String>> {
+    loop {
+        let Some(pid) = holder(data_root)? else {
+            return Ok(None);
+        };
+        let held = held(data_root, &pid);
+        refuse_given(data_root, &held, given)?;
+        match ask(data_root, &pid, &format!("idle-exit {value}"), waits)
+            .with_context(|| format!("{held}: setting idle-exit {value}"))?
+        {
+            None => {}
+            Some(Reply::Line(line)) if accepted(&line) => return Ok(Some(pid)),
+            Some(Reply::Line(line)) => bail!("{held}: idle-exit {value}: {line}"),
+            Some(Reply::Ending) => released(data_root, &pid, waits)?,
+        }
+    }
+}
+
+/// `atl stop`: ends the atld holding `data_root` and waits for the lock; never kills. Its pid; None: none held the root.
+pub fn stop(data_root: &Path, waits: Waits) -> Result<Option<String>> {
+    loop {
+        let Some(pid) = holder(data_root)? else {
+            return Ok(None);
+        };
+        let held = held(data_root, &pid);
+        match ask(data_root, &pid, "stop", waits).with_context(|| format!("{held}: stopping"))? {
+            None => continue,
+            Some(Reply::Line(line)) if !accepted(&line) => bail!("{held}: stop: {line}"),
+            Some(_) => {}
+        }
+        released(data_root, &pid, waits)?;
+        return Ok(Some(pid));
+    }
+}
+
+/// What `atl status` knows of a data root.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    NotRunning,
+    /// An atld holds the root and its end has begun.
+    Ending {
+        pid: String,
+    },
+    Running {
+        pid: String,
+        idle_exit: IdleExit,
+        /// the live app processes (none: idle)
+        processes: usize,
+    },
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => f.write_str("not running"),
+            Self::Ending { pid } => write!(f, "atld pid {pid}, ending"),
+            Self::Running {
+                pid,
+                idle_exit,
+                processes,
+            } => {
+                write!(f, "atld pid {pid}, idle-exit {idle_exit}, ")?;
+                match processes {
+                    0 => f.write_str("idle (no app process)"),
+                    1 => f.write_str("1 app process"),
+                    n => write!(f, "{n} app processes"),
+                }
+            }
+        }
+    }
+}
+
+/// Control `status`, answered `ok <idle-exit> <live app processes>`.
+pub fn status(data_root: &Path, waits: Waits) -> Result<Status> {
+    loop {
+        let Some(pid) = holder(data_root)? else {
+            return Ok(Status::NotRunning);
+        };
+        let held = held(data_root, &pid);
+        match ask(data_root, &pid, "status", waits).with_context(|| format!("{held}: status"))? {
+            None => {}
+            Some(Reply::Ending) => return Ok(Status::Ending { pid }),
+            Some(Reply::Line(line)) => {
+                let (idle_exit, processes) = line
+                    .strip_prefix("ok ")
+                    .and_then(|r| r.split_once(' '))
+                    .and_then(|(v, n)| Some((v.parse().ok()?, n.parse().ok()?)))
+                    .with_context(|| format!("{held}: status: {line}"))?;
+                return Ok(Status::Running {
+                    pid,
+                    idle_exit,
+                    processes,
+                });
+            }
+        }
+    }
+}
+
+fn held(data_root: &Path, pid: &str) -> String {
+    format!(
+        "data root {}: in use by atld pid {pid}",
+        data_root.display()
+    )
+}
+
+fn refuse_given(data_root: &Path, held: &str, given: &[String]) -> Result<()> {
+    ensure!(
+        given.is_empty(),
+        "{held}: {} is set when atld starts and cannot change for a running one (end it with {})",
+        given.join(", "),
+        stop_command(data_root)
+    );
+    Ok(())
+}
+
+fn accepted(line: &str) -> bool {
+    line == "ok" || line.starts_with("ok ")
+}
+
+/// One command line to atld `pid`: its reply. None: the holder changed before its socket took the connection.
+fn ask(data_root: &Path, pid: &str, command: &str, waits: Waits) -> Result<Option<Reply>> {
+    let socket = atl_data_root::control_socket(data_root);
+    let bound = Instant::now() + waits.bind;
+    let stream = loop {
+        match UnixStream::connect(&socket) {
+            Ok(s) => break s,
+            // no file, or the one a crashed run left: this atld has not bound its own yet
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("connecting {}", socket.display()));
+            }
+        }
+        if holder(data_root)?.as_deref() != Some(pid) {
+            return Ok(None);
+        }
+        ensure!(
+            Instant::now() < bound,
+            "no control socket at {} within {:?}",
+            socket.display(),
+            waits.bind
+        );
+        std::thread::sleep(POLL);
+    };
+    exchange(stream, command, waits.reply).map(Some)
+}
+
+/// Waits until atld `pid`, whose end has begun, no longer holds the root.
+fn released(data_root: &Path, pid: &str, waits: Waits) -> Result<()> {
+    let freed = Instant::now() + waits.release;
+    while holder(data_root)?.as_deref() == Some(pid) {
+        ensure!(
+            Instant::now() < freed,
+            "{}: it is ending but still holds the root after {:?}",
+            held(data_root, pid),
+            waits.release
+        );
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+fn exchange(mut stream: UnixStream, command: &str, wait: Duration) -> Result<Reply> {
     // a peer that is gone: atld exited between the connect and the reply
     let gone = |e: &std::io::Error| {
         matches!(
@@ -126,7 +255,7 @@ fn start(mut stream: UnixStream, launch: &str, wait: Duration) -> Result<Reply> 
         )
     };
     stream.set_read_timeout(Some(wait))?;
-    if let Err(e) = writeln!(stream, "start {launch}") {
+    if let Err(e) = writeln!(stream, "{command}") {
         return if gone(&e) {
             Ok(Reply::Ending)
         } else {
@@ -369,6 +498,99 @@ mod tests {
             e.contains("--landlock, --tilt-keys is set when atld starts"),
             "{e}"
         );
+        assert!(
+            e.contains(&format!("`atl stop --data-root {}`", root.0.display())),
+            "{e}"
+        );
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    /// `atl stop` sends `stop` and returns once the lock is free; a lock that stays is an error naming the pid; a free root is not an error.
+    #[test]
+    fn stop_waits_for_the_lock() {
+        let root = Root::new("stop");
+        assert_eq!(stop(&root.0, WAITS).unwrap(), None);
+        let me = std::process::id().to_string();
+        let lock = atl_data_root::lock(&root.0).unwrap();
+        let got = serve(root.bind(), Some("ok"));
+        let teardown = std::thread::spawn(move || {
+            let line = got.recv().unwrap();
+            std::thread::sleep(SHORT);
+            drop(lock);
+            line
+        });
+        assert_eq!(stop(&root.0, WAITS).unwrap(), Some(me.clone()));
+        assert_eq!(teardown.join().unwrap(), "stop\n");
+
+        let _lock = atl_data_root::lock(&root.0).unwrap();
+        let _got = serve(root.bind(), Some("ok"));
+        let e = format!(
+            "{:#}",
+            stop(
+                &root.0,
+                Waits {
+                    release: SHORT,
+                    ..WAITS
+                }
+            )
+            .unwrap_err()
+        );
+        assert!(
+            e.contains(&format!("atld pid {me}")) && e.contains("still holds the root"),
+            "{e}"
+        );
+    }
+
+    /// `atl start` on a held root sends the value alone; an ending atld is waited out and the root is the caller's.
+    #[test]
+    fn a_running_atld_takes_a_new_idle_exit() {
+        let root = Root::new("idle-exit");
+        let lock = atl_data_root::lock(&root.0).unwrap();
+        let got = serve(root.bind(), Some("ok"));
+        assert_eq!(
+            set_idle_exit(&root.0, IdleExit::Never, &[], WAITS).unwrap(),
+            Some(std::process::id().to_string())
+        );
+        assert_eq!(got.recv().unwrap(), "idle-exit never\n");
+        let got = serve(root.bind(), Some("ending"));
+        let teardown = std::thread::spawn(move || {
+            got.recv().unwrap();
+            drop(lock);
+        });
+        assert_eq!(
+            set_idle_exit(&root.0, IdleExit::Never, &[], WAITS).unwrap(),
+            None
+        );
+        teardown.join().unwrap();
+    }
+
+    /// The text of each state of `atl status`; a reply that is not one is an error.
+    #[test]
+    fn status_reads_the_reply() {
+        let root = Root::new("status");
+        let none = status(&root.0, WAITS).unwrap();
+        assert_eq!(none, Status::NotRunning);
+        assert_eq!(none.to_string(), "not running");
+        let _lock = atl_data_root::lock(&root.0).unwrap();
+        let pid = std::process::id();
+        for (reply, text) in [
+            (
+                "ok never 0",
+                "idle-exit never, idle (no app process)".to_owned(),
+            ),
+            ("ok 0 1", "idle-exit 0, 1 app process".to_owned()),
+            ("ok never 3", "idle-exit never, 3 app processes".to_owned()),
+            ("ending", "ending".to_owned()),
+        ] {
+            let got = serve(root.bind(), Some(reply));
+            assert_eq!(
+                status(&root.0, WAITS).unwrap().to_string(),
+                format!("atld pid {pid}, {text}")
+            );
+            assert_eq!(got.recv().unwrap(), "status\n");
+        }
+        let _got = serve(root.bind(), Some("error unknown command"));
+        let e = format!("{:#}", status(&root.0, WAITS).unwrap_err());
+        assert!(e.contains("error unknown command"), "{e}");
     }
 }

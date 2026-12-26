@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
+use atl_data_root::holder::IdleExit;
 use atl_layout::Layout;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 
@@ -165,13 +166,13 @@ pub struct Args {
     /// Stages widgets and webview, with `--esc-back` only: atld runs with the adaptation off (atld `--esc-back false`) while the checks expect it on, so no BACK follows the unhandled Esc and the esc-back sub-gate must fail (the gate's deliberate break).
     #[arg(long, requires = "esc_back")]
     break_esc_back: bool,
-    /// Stage capture: atld runs with `--exit-with-last-app true` and the atld-end sub-gate expects the run to end with status 0 after the close's kill, every process atld ran gone; without it,
-    /// atld `false` and the sub-gate expects atld still running after the kill. Run the stage both ways. The timeout sub-gate (d) needs the run to go on: it runs only without this flag.
-    #[arg(long)]
-    exit_with_last_app: bool,
-    /// Stage capture, with `--exit-with-last-app` only: atld runs with the adaptation off while the check expects the end, so the atld-end sub-gate must fail (the gate's deliberate break).
-    #[arg(long, requires = "exit_with_last_app")]
-    break_exit_with_last_app: bool,
+    /// Stage capture: atld runs with `--idle-exit` this value. `0`: the atld-end sub-gate expects the run to end with status 0 after the close's kill, every process atld ran gone;
+    /// `never` (default): it expects atld still running after the kill. Run the stage both ways. The timeout sub-gate (d) needs the run to go on: it runs only with `never`.
+    #[arg(long, value_name = "0|never", default_value_t = IdleExit::Never)]
+    idle_exit: IdleExit,
+    /// Stage capture, with `--idle-exit 0` only: atld runs with `never` while the check expects the end, so the atld-end sub-gate must fail (the gate's deliberate break).
+    #[arg(long, requires = "idle_exit")]
+    break_idle_exit: bool,
     /// Stage dialog only: the services send no requestFinish on an unhandled Back (atld `--no-back-finish`), so the back sub-gate must fail (the gate's deliberate break).
     #[arg(long)]
     break_back_finish: bool,
@@ -3257,8 +3258,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt
     };
-    let rt = if args.exit_with_last_app && !args.break_exit_with_last_app {
-        rt.with_exit_with_last_app()
+    let rt = if args.idle_exit == IdleExit::Now && !args.break_idle_exit {
+        rt.with_idle_exit(IdleExit::Now)
     } else {
         rt
     };
@@ -3563,7 +3564,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         break_caller: args.break_capture_caller,
         seen: Arc::clone(&captured),
         component: format!("{package}/{activity}"),
-        timeout_close: !args.exit_with_last_app,
+        timeout_close: args.idle_exit == IdleExit::Never,
         starve_close: args.starve_close,
         delayed_close: args.break_delayed_close,
     });
@@ -3909,7 +3910,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
     let services = read(&services_log);
     let all = events(&services);
     let atld_log = read(&run.atld_log());
-    // atld's end with the last app (--exit-with-last-app) is the run's normal end, not a fault
+    // atld's end with the last app (--idle-exit 0) is the run's normal end, not a fault
     let v = verdict(
         &app,
         marker,
@@ -4172,14 +4173,14 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
                 &captured,
                 opening_size(display),
                 &liveness,
-                !args.exit_with_last_app,
+                args.idle_exit == IdleExit::Never,
             );
             timed = c.timed;
             timed.push(capture::atld_end_timed(
                 &captured,
                 &atld_log,
                 ended,
-                args.exit_with_last_app,
+                args.idle_exit == IdleExit::Now,
             ));
             c.subs
         }

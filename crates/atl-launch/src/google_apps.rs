@@ -167,7 +167,7 @@ pub fn setup(
             "import refused: {e:#}; nothing was changed. Fix, by the cause named: not found -> give the path of the file you downloaded; \
              a core app (Google Play services, Google Services Framework, Play Store) not Google-signed, no signer, or not in the GApps layout -> use the package as downloaded from its project, unmodified, built for {ANDROID_RELEASE}; \
              native code for none of this install's ABIs -> as that line says;              partitions/ exists -> keep that import, or run `atl-launch google-apps remove --data-root {root}` and setup again; \
-             microG installed -> remove microG from this data root; in use by atld -> stop that atld, then run setup again"
+             microG installed -> remove microG from this data root; in use by atld -> `atl stop --data-root {root}`, then run setup again"
         ),
     };
     for s in &imported.placed {

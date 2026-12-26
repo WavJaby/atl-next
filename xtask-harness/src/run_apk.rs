@@ -29,6 +29,7 @@ use crate::atld_run::{
 use crate::audio_pcm::{RouteSampler, Routing, RunClients, route_verdict, stream_routes};
 use crate::manifest::Manifest;
 use atl_android_paths::DATA_APP;
+use atl_data_root::holder::IdleExit;
 use atl_services_types::compositor_registry::TiltKeys;
 use atl_services_types::display_model::Declaration;
 use atl_services_types::native_libs::{LIB_DIR_NAME, SupportedAbi};
@@ -151,10 +152,10 @@ pub struct Args {
     /// atld `--esc-back`: an Esc the app leaves unhandled falls back to Back. atld's default, on; `false` is AOSP's key map.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     esc_back: bool,
-    /// atld `--exit-with-last-app`: the run ends once the app ended after its window was closed, or it finished its last activity or exited 0 (the verdict names which). atld's UI default,
-    /// on; `false` keeps atld until the hold ends.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    exit_with_last_app: bool,
+    /// atld `--idle-exit`: `0`, atld's UI default, ends the run once the app ended after its window was closed, or it finished its last activity or exited 0 (the verdict names which);
+    /// `never` keeps atld until the hold ends.
+    #[arg(long, value_name = "0|never", default_value_t = IdleExit::Now)]
+    idle_exit: IdleExit,
     /// The billing-unavailable desktop adaptation: the run places the responder package `com.android.vending` (repo `java/vending`), so a Play Billing client connects and reads
     /// BILLING_UNAVAILABLE instead of finding no service. On by default; `false` places no vending package = exact AOSP without Play.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -240,9 +241,9 @@ pub struct RemoteArgs {
     /// atld `--esc-back`, as for `run-apk`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     esc_back: bool,
-    /// atld `--exit-with-last-app`, as for `run-apk`.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-    exit_with_last_app: bool,
+    /// atld `--idle-exit`, as for `run-apk`.
+    #[arg(long, value_name = "0|never", default_value_t = IdleExit::Now)]
+    idle_exit: IdleExit,
     /// The billing-unavailable responder, as for `run-apk`.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     billing_unavailable: bool,
@@ -367,7 +368,7 @@ impl Args {
             landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
-            exit_with_last_app: false,
+            idle_exit: IdleExit::Never,
             billing_unavailable: false,
             skip_setup_wizard: true,
             partial_multi_arch: true,
@@ -1413,7 +1414,7 @@ impl RemoteArgs {
             landlock: self.landlock,
             mouse_touch: self.mouse_touch,
             esc_back: self.esc_back,
-            exit_with_last_app: self.exit_with_last_app,
+            idle_exit: self.idle_exit,
             billing_unavailable: self.billing_unavailable,
             skip_setup_wizard: self.skip_setup_wizard,
             partial_multi_arch: self.partial_multi_arch,
@@ -2180,11 +2181,7 @@ pub(crate) fn configure(
     } else {
         rt
     };
-    let rt = if args.exit_with_last_app {
-        rt.with_exit_with_last_app()
-    } else {
-        rt
-    };
+    let rt = rt.with_idle_exit(args.idle_exit);
     Ok(rt.with_app_env(&args.app_env).with_landlock(args.landlock))
 }
 

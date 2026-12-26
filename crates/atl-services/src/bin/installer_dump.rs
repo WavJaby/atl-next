@@ -121,6 +121,7 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             Kind::Package
             | Kind::PackageFields
             | Kind::Authenticators
+            | Kind::SyncAdapters
             | Kind::LauncherActivity
             | Kind::LauncherIcon
             | Kind::SeeThroughActivities
