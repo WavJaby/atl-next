@@ -708,6 +708,8 @@ const GRANTED_ONLY_CALLS: [&str; 2] = [
 const SYNC_DEFAULTS: &str = "none=0,0 syncable=-1 auto=false master=true";
 /// The same line in the restart runs: run C reads what the first run set (Main.syncSet) and then removes the account; run D reads the account's records gone (removeStaleAccounts) and the user's master switch kept.
 const SYNC_KEPT_LINE: &str = "AtlTest: synckept: none=0,0 syncable=1 auto=true master=false";
+/// Main.syncSet in run C, right after accounts() removed the account: its records are gone in the same services process, before any reload checks them.
+const SYNC_REMOVED_LINE: &str = "AtlTest: syncset: removed syncable=-1 auto=false";
 const SYNC_DROPPED_LINE: &str = "AtlTest: synckept: none=0,0 syncable=-1 auto=false master=false";
 /// The sync requests one app run hands over: Main.sync's two, then setIsSyncable(1) and setSyncAutomatically(true) of Main.syncSet (the master switch goes off: none).
 const SYNC_REQUESTS: u64 = 4;
@@ -3884,6 +3886,7 @@ fn account_restarts(
         &restored,
         &[
             (restored.log(app), SYNC_KEPT_LINE),
+            (restored.log(app), SYNC_REMOVED_LINE),
             (restored.log(app), ACCOUNT_RESTORED_LINE),
             (restored.log(app), ACCOUNT_ASYNC_LINE),
         ],

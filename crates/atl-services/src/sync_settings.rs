@@ -171,13 +171,18 @@ mod tests {
         }
     }
 
-    /// SyncStorageEngine: AuthorityInfo.defaultInitialisation (-1, disabled) and config.xml's master value (true).
+    /// config.xml's config_syncstorageengine_masterSyncAutomatically (true).
     #[test]
-    fn defaults() {
+    fn master_default() {
+        assert!(SyncSettings::default().master(0));
+    }
+
+    /// AuthorityInfo.defaultInitialisation: -1, disabled.
+    #[test]
+    fn authority_defaults() {
         let s = SyncSettings::default();
         assert_eq!(s.syncable(&at("a")), -1);
         assert!(!s.automatic(&at("a")));
-        assert!(s.master(0));
     }
 
     /// Setting a value that is already there is no change: no write, no sync request, no listener call.

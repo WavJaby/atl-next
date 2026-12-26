@@ -1674,14 +1674,15 @@ public class Main extends Activity {
     }
 
     /**
-     * The sync settings of an account that exists ("no account" after accounts() removed it): the adapter's row in getSyncAdapterTypes (user visible, uploads, always syncable, parallel), then syncable, automatic and master set
+     * The sync settings of an account that exists ("removed" and its dropped values after accounts() removed it): the adapter's row in getSyncAdapterTypes (user visible, uploads, always syncable, parallel), then syncable, automatic and master set
      * and read back, how often a SETTINGS listener and a PENDING one heard of the three changes, and that nothing is active or pending.
      */
     private String syncSet() {
         try {
             android.accounts.Account account = new android.accounts.Account(ACCOUNT_NAME, AUTH_TYPE);
             if (!java.util.Arrays.asList(android.accounts.AccountManager.get(this).getAccountsByType(AUTH_TYPE)).contains(account)) {
-                return "no account";
+                return "removed syncable=" + android.content.ContentResolver.getIsSyncable(account, SYNC_AUTHORITY)
+                        + " auto=" + android.content.ContentResolver.getSyncAutomatically(account, SYNC_AUTHORITY);
             }
             String types = "none";
             for (android.content.SyncAdapterType t : android.content.ContentResolver.getSyncAdapterTypes()) {
