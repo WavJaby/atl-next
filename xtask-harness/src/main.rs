@@ -61,6 +61,7 @@ mod observe;
 mod parcel;
 mod platform_ui;
 mod provider;
+mod qemu_a64int;
 mod qemu_abi;
 mod qemu_gate;
 mod qemu_gl;

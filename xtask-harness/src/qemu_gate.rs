@@ -5,6 +5,7 @@
 //! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (chained jumps and the lookup patch rely on it).
 //! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
 //! procmaps (aarch64): `xtask-harness/testdata/qemu/procmaps.c` at `-B 0`: /proc/self/maps lists guest pages with the permissions the guest asked for, on procfs (patch `proc/self/maps identity`); bionic's `PR_SET_VMA` reaches the kernel (patch `prctl PR_SET_VMA`).
+//! a64int (aarch64): computed values of the integer, load/store and cryptographic instructions against a model of the Arm ARM, and its coverage of `a64.decode` (qemu_a64int.rs).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
 //! Break, by hand and reverted: an arches.toml `qemu_target` naming another target turns this gate red.
@@ -16,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::ndk::NdkTarget;
 use crate::qemu::{self, Build, GUEST_API};
+use crate::qemu_a64int;
 use crate::verdict::{Failure, Verdict};
 
 /// The hello program: a repo fixture, a stand-in for an NDK-built app executable (CLAUDE.md, C/C++ test fixtures).
@@ -126,15 +128,19 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, tbinval, madvise and procmaps where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, tbinval, madvise, procmaps and a64int where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 2 + 3 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 2 + 4 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
     if aarch64 {
         if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
             fails.push(Failure::step("tbinval", format!("{e:#}")));
+        }
+        match qemu_a64int::run(root, &b, &exe, &gate) {
+            Ok(line) => println!("a64int: {line}"),
+            Err(e) => fails.push(Failure::step("a64int", format!("{e:#}"))),
         }
         // `unimp`: a prctl or syscall QEMU does not know is a line on stderr, which guest_program refuses
         let identity = ["-B", "0", "-d", "unimp"];
