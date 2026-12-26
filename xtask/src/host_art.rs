@@ -855,12 +855,7 @@ fn boot_image(
         cmd.arg(format!("--instruction-set-features={features}"));
     }
     // dex2oat's own code: the binary is a thin main, the compiler and the object layouts the image freezes are in libart.so and the libraries beside it
-    let code = crate::provided_gate::needed(&dex2oat)?;
-    // the build's files, not the stage's links to them: every gate's stage shares one image
-    let code: Vec<PathBuf> = code
-        .iter()
-        .filter_map(|n| lib.join(n).canonicalize().ok())
-        .collect();
+    let code = built_libs(&crate::provided_gate::needed(&dex2oat)?, lib);
     // staleness key: the arguments, then path, size, mtime of dex2oat, its libraries and every jar
     let mut stamp = format!("{:?}\n", cmd.get_args().collect::<Vec<_>>());
     for f in std::iter::once(&dex2oat).chain(&code).chain(boot) {
@@ -889,6 +884,15 @@ fn boot_image(
         std::fs::rename(&tmp, &dir)?;
     }
     place_boot_image(&dir, &art.join("framework").join(isa))
+}
+
+/// The build's file of each `needed` name that the search path `lib` (an LD_LIBRARY_PATH value) holds; the host's own libraries are in none of its dirs.
+/// One build = one answer, whatever stage or extra dir a gate searches: a gate with another answer would replace the shared image, and a zygote already running holds binds of the replaced files -> each later app start aborts in specialize (ENOENT).
+fn built_libs(needed: &[String], lib: &Path) -> Vec<PathBuf> {
+    needed
+        .iter()
+        .filter_map(|n| std::env::split_paths(lib).find_map(|d| d.join(n).canonicalize().ok()))
+        .collect()
 }
 
 /// Places the image files generated in `dir` at `at`: a real directory of per-file links, as every other staged file ([`stage_art`]) and as AOSP's `system/framework/<isa>/` is a directory of the
@@ -973,6 +977,29 @@ mod tests {
         let (src, at) = PUBLIC_LIBRARIES;
         assert_eq!(src, "system/core/rootdir/etc/public.libraries.android.txt");
         assert_eq!(at, "etc/public.libraries.txt");
+    }
+
+    /// The gates' stages link to one build's libraries, and gate `zygote` searches a second dir too: all name the same files, so they share one boot image.
+    #[test]
+    fn built_libs_are_one_answer_for_every_gates_search_path() {
+        let dir = std::env::temp_dir().join(format!("atl-built-libs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["device", "app-art", "zygote-art", "nb"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        let built = dir.join("device/libart.so");
+        std::fs::write(&built, b"").unwrap();
+        for stage in ["app-art", "zygote-art"] {
+            std::os::unix::fs::symlink(&built, dir.join(stage).join("libart.so")).unwrap();
+        }
+        let needed = ["libart.so".to_owned(), "libc.so.6".to_owned()];
+        let app = built_libs(&needed, &dir.join("app-art"));
+        let joined = std::env::join_paths([dir.join("zygote-art"), dir.join("nb")]).unwrap();
+        let zygote = built_libs(&needed, Path::new(&joined));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(app, [built]);
+        assert_eq!(zygote, app);
     }
 
     /// A device module the current graph.json does not name (its outputs are left over from an earlier goal set) contributes no library.
