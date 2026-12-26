@@ -10,6 +10,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::install_source::InstallSource;
+use crate::signing::Lineage;
 use crate::state_file;
 
 /// The file's name in the services' state dir.
@@ -28,9 +29,19 @@ pub struct Entry {
     pub private_flags: i64,
     /// Lowercase hex SHA-256 of each current signer cert (packages.xml `<sigs>`; [`crate::package::signer_digests`]).
     pub signers: Vec<String>,
+    /// The past signing certificates (packages.xml `<pastSigs>`), oldest first: digest as `signers`, capability flags. Absent = never rotated, or a row from before the field: only the current signer then counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_signers: Vec<(String, i32)>,
     /// Who installed it (Settings.writePackageLPr :3265-3344); absent = InstallSource.EMPTY, as in a file from before the field.
     #[serde(default, skip_serializing_if = "InstallSource::is_empty")]
     pub install_source: InstallSource,
+}
+
+impl Entry {
+    /// The row's signers by digest; comparable with another row's only.
+    pub fn lineage(&self) -> Lineage<'_> {
+        Lineage::by_digest(&self.signers, &self.past_signers)
+    }
 }
 
 /// The stored identity of every package and shared user; `BTreeMap` keeps the file's order stable.
@@ -153,6 +164,7 @@ mod tests {
             flags: 1,
             private_flags: 0,
             signers: vec!["00ff".to_owned()],
+            past_signers: vec![("00aa".to_owned(), 7), ("00ff".to_owned(), 0)],
             install_source: InstallSource::default(),
         }
     }

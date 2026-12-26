@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test signing-lineage`: one fixture built as four packages (signing_lineage.rs replaces the package name here and the account type in res/xml/authenticator.xml, and signs each by its own signer).
+     Every one is the authenticator of a type named as itself, and a client of the other three. No contacts permission and no visibility set: only the signature decides what a client sees. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atllineage"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
+
+    <queries>
+        <package android:name="com.example.atllineage.old" />
+        <package android:name="com.example.atllineage.rotated" />
+        <package android:name="com.example.atllineage.noauth" />
+        <package android:name="com.example.atllineage.other" />
+    </queries>
+
+    <application android:label="ATL signing lineage">
+        <!-- no window and no hardware rendering: the rows are about the account service -->
+        <activity android:name="com.example.atllineage.Main" android:exported="true" android:hardwareAccelerated="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <receiver android:name="com.example.atllineage.Step" android:exported="true" />
+        <service android:name="com.example.atllineage.Auth" android:exported="false">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data android:name="android.accounts.AccountAuthenticator" android:resource="@xml/authenticator" />
+        </service>
+    </application>
+</manifest>

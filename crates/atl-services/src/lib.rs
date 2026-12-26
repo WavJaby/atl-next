@@ -51,6 +51,7 @@ pub mod running_processes;
 pub mod sensor;
 pub mod service_records;
 pub mod shared_memory;
+pub mod signing;
 pub mod state_file;
 pub mod tasks;
 pub mod uid_state;
