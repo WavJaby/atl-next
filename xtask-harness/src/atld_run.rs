@@ -1584,22 +1584,17 @@ impl Runtime {
             .with_qemu_engine(root, isa)
     }
 
-    /// Also places the QEMU engine of foreign guest ISA `isa` (test images only, [`qemu_engine_files`]): `xtask qemu --pic` of its arch for this run's host (built when stale), the engine `.so` linked from it and the boot executable, kept under `<qemu dir>/app-engine`.
+    /// Also places the QEMU engine of foreign guest ISA `isa` (test images only, [`qemu_engine_files`]): gate_build.rs `qemu_engine` (the record's in a row, else built here), then the isa gate of the cross host.
     pub fn with_qemu_engine(mut self, root: &Path, isa: &str) -> Result<Self> {
-        let b = crate::qemu::plan_on(root, isa, Some(&self.host), None, true)?;
-        crate::qemu::objects(root, &b)?;
-        let dir = b.dir.join("app-engine");
-        let so = crate::qemu_spike::engine_so_file(root, &b, &dir)?;
-        if let Some(c) = &b.cross {
-            crate::qemu::isa_gate_cross(root, c, &so, "engine-so")?;
+        let engine = crate::gate_build::qemu_engine(root, &self.host, isa)?;
+        if let Some(c) = crate::qemu::plan_on(root, isa, Some(&self.host), None, true)?.cross {
+            crate::qemu::isa_gate_cross(root, &c, &engine.so, "engine-so")?;
         }
-        let boot = crate::qemu::boot_exe(root, &b, &dir)?;
         self.platform_files
-            .extend(qemu_engine_files(isa, &so, &boot));
+            .extend(qemu_engine_files(isa, &engine.so, &engine.boot));
         // the guest cpuinfo atld binds over translated apps' /proc/cpuinfo: the probe beside the boot executable, run by atl-engine-cpuinfo
-        let probe = crate::qemu::cpuinfo_exe(root, &b, &dir)?;
         self.platform_files
-            .push((probe, atl_android_paths::engine_cpuinfo(isa)));
+            .push((engine.cpuinfo, atl_android_paths::engine_cpuinfo(isa)));
         self.install.set(
             Input::CpuinfoProbe,
             cargo_bin(root, &self.out, "atl-engine-cpuinfo")?,

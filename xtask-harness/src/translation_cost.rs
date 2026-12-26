@@ -55,8 +55,8 @@ const FIXTURE: &str = "xtask-harness/testdata/translation-cost";
 const PACKAGE: &str = "com.example.atltranslationcost";
 /// `System.loadLibrary` in Main.java.
 const LIB: &str = "libatl-translation-cost.so";
-/// The translated side's arches.toml row.
-const GUEST: &str = "arm64";
+/// The translated side's arches.toml row (check's prebuild prepares its QEMU engine, gate_build.rs `qemu_engine`).
+pub const GUEST: &str = "arm64";
 /// The API level of the arm64 library: ATL runs apps of any level, this is the one the other window fixtures declare.
 const MIN_SDK: u32 = 28;
 /// Enough for the translator's code of every frame to be reused; the results are what counts.

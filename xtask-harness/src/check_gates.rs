@@ -659,6 +659,9 @@ pub fn run(root: &Path, host: &str, out: &Path, gpu_starved_ok: bool) -> Result<
             started.elapsed(),
         )
     };
+    // the translated gate's QEMU engine (gate_build.rs `qemu_engine`): after the grant above, which it cannot hold (it takes its own grants)
+    let engine = gate_build::qemu_engine(root, host, crate::translation_cost::GUEST)?;
+    let built = built.with_qemu_engine(crate::translation_cost::GUEST, &engine);
     let record_file = logs.join(RECORD_FILE);
     built.record().write(&record_file)?;
     let products = built.files();
