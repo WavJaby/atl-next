@@ -24,7 +24,7 @@ mod lanes {
 pub use lanes::{Class, LANES, Lane};
 
 /// A host function's lanes as a QEMU binding crosses them (dispatch.rs `call_host`): the result class, and the parameter classes from its prototype.
-/// `params` None: no prototype, only for a `bind` caller (a libc row): the guest's lanes cross as they stand, right for a non-variadic callee with integer arguments. A variadic callee's double is misplaced on LP64D (read from an integer register), a float unboxed there. JNI calls always carry the prototype of their `...A` sibling.
+/// `params` None: no prototype, only for a `bind` caller (traps, guest hooks): the guest's lanes cross as they stand, right for a non-variadic callee with integer arguments. A variadic callee's double is misplaced on LP64D (read from an integer register), a float unboxed there. JNI calls always carry the prototype of their `...A` sibling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sig {
     pub ret: Class,
@@ -32,7 +32,7 @@ pub struct Sig {
 }
 
 impl Sig {
-    /// An integer result, no prototype: the whole 64-bit host register (a 32-bit guest's libc rows need their prototypes first, phase4-32bit P4b).
+    /// An integer result, no prototype: the whole 64-bit host register.
     pub const INT: Sig = Sig::ret(Class::Int {
         bits: 64,
         signed: true,

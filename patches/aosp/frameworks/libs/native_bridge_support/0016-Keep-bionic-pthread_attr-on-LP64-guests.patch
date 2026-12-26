@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 26 Dec 2026 09:04:37 +0800
+Subject: [PATCH] Keep bionic pthread_attr on LP64 guests
+
+The LP64 guest libcs forward pthread_attr_* to the host's, which here is
+glibc: a fresh attr then answers glibc's defaults (stack size 0 from
+pthread_attr_getstack, 8 MiB from pthread_attr_getstacksize) where
+bionic answers PTHREAD_STACK_SIZE_DEFAULT. An attr is guest data that
+only bionic's own pthread_attr_* and the bridge's pthread_create and
+pthread_getattr_np read. Drop pthread_attr_* from the arm64 and x86_64
+stub lists, as the arm list does, so bionic's definitions (which lose to
+the stubs only under -z muldefs) stay.
+
+Upstream-Status: Inappropriate [NBS assumes a bionic host, whose pthread_attr_* answer the same]
+Patch-Reason: the stub list is compiled into the guest libc; no launcher, loader or environment setting can remove a stub definition that overrides bionic under -z muldefs
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ android_api/libc/stubs_arm64.cpp  | 36 -------------------------------
+ android_api/libc/stubs_x86_64.cpp | 36 -------------------------------
+ 2 files changed, 72 deletions(-)
+
+diff --git a/android_api/libc/stubs_arm64.cpp b/android_api/libc/stubs_arm64.cpp
+index df9ee926b236af11cc164e02bc05e3d3a640f574..21bfe78df1be62741060d96ecfef6b7c5aead541 100644
+--- a/android_api/libc/stubs_arm64.cpp
++++ b/android_api/libc/stubs_arm64.cpp
+@@ -72,24 +72,6 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_mallopt);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_memalign);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_posix_memalign);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_realloc);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_destroy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getdetachstate);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getguardsize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getinheritsched);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getschedparam);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getschedpolicy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getscope);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getstack);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getstacksize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_init);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setdetachstate);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setguardsize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setinheritsched);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setschedparam);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setschedpolicy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setscope);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setstack);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setstacksize);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_create);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_detach);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_exit);
+@@ -167,24 +149,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_memalign);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_posix_memalign);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_realloc);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_destroy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getdetachstate);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getguardsize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getinheritsched);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getschedparam);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getschedpolicy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getscope);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getstack);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getstacksize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_init);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setdetachstate);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setguardsize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setinheritsched);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setschedparam);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setschedpolicy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setscope);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setstack);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setstacksize);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_create);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_detach);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_exit);
+diff --git a/android_api/libc/stubs_x86_64.cpp b/android_api/libc/stubs_x86_64.cpp
+index caa0d4eff0a37f92fdb511989b3b4ea93e65e54b..27908716c2b9a132240813ec67c57f3ef92eedf2 100644
+--- a/android_api/libc/stubs_x86_64.cpp
++++ b/android_api/libc/stubs_x86_64.cpp
+@@ -76,24 +76,6 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_mallopt);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_memalign);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_posix_memalign);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(native_bridge_realloc);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_destroy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getdetachstate);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getguardsize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getinheritsched);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getschedparam);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getschedpolicy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getscope);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getstack);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_getstacksize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_init);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setdetachstate);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setguardsize);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setinheritsched);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setschedparam);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setschedpolicy);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setscope);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setstack);
+-DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_attr_setstacksize);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_create);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_detach);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_exit);
+@@ -173,24 +155,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_memalign);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_posix_memalign);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", native_bridge_realloc);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_destroy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getdetachstate);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getguardsize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getinheritsched);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getschedparam);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getschedpolicy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getscope);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getstack);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_getstacksize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_init);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setdetachstate);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setguardsize);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setinheritsched);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setschedparam);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setschedpolicy);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setscope);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setstack);
+-  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_attr_setstacksize);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_create);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_detach);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_exit);

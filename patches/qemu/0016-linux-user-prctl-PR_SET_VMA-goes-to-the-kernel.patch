@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 25 Dec 2026 20:46:31 +0800
+Subject: [PATCH] linux-user: prctl PR_SET_VMA goes to the kernel
+
+do_prctl answered EINVAL for the anonymous mapping names bionic sets.
+The kernel decides: 0 and the name in /proc/self/maps with
+CONFIG_ANON_VMA_NAME, EINVAL without it.
+
+Upstream-Status: Pending
+Patch-Reason: do_prctl answers the call inside QEMU; the name shows in the kernel's own maps, which only the host's prctl can set
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later
+ linux-user/syscall.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index d3cf81b0e5bd5ee37bfeefdc06e7299087bd43ed..61b7c0bd5dd1522983f21e7a6d14a4c4273482e8 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -6835,6 +6835,21 @@ static abi_long do_prctl(CPUArchState *env, abi_long option, abi_long arg2,
+         /* Some prctl options have no pointer arguments and we can pass on. */
+         return get_errno(prctl(option, arg2, arg3, arg4, arg5));
+ 
++    case PR_SET_VMA:
++        {
++            /* PR_SET_VMA_ANON_NAME: a NULL name clears it. */
++            char *name = arg5 ? lock_user_string(arg5) : NULL;
++
++            if (arg5 && !name) {
++                return -TARGET_EFAULT;
++            }
++            ret = get_errno(prctl(option, arg2,
++                                  (uintptr_t)g2h(env_cpu(env), arg3),
++                                  arg4, (uintptr_t)name));
++            unlock_user(name, arg5, 0);
++            return ret;
++        }
++
+     case PR_GET_CHILD_SUBREAPER:
+         {
+             int val;

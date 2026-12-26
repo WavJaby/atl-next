@@ -253,11 +253,11 @@ pub enum Host {
 /// What a stub binds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// this symbol of that host library, of lanes `Sig` (the proxy prototype's; an integer result and no prototype for every libc row)
+    /// this symbol of that host library, of lanes `Sig` (its prototype's)
     Generic(Host, &'static str, Sig),
-    /// [`shim`] of the stub's name, of lanes `Sig` (`Sig::INT` but on an ILP32 guest's libc rows, build.rs `libc_entries`)
+    /// [`shim`] of the stub's name, of lanes `Sig` (its prototype's)
     Shim(Sig),
-    /// the lane-mapped class (build.rs `ENV_SHIMS`, `CALLBACKS`, ILP32 record / out-word rows): `table::MAPPED_FNS[i]` maps the lanes `table::MAPPED_ROWS[i]` names and calls that symbol of the host library (ndk.rs `call_mapped`); the guest's lanes are placed by `Sig` (`Sig::INT` on LP64 tables: one word per lane either way; an ILP32 row the guest view's classes, so a narrow or double-word argument reaches its lane widened)
+    /// the lane-mapped class (build.rs `ENV_SHIMS`, `CALLBACKS`, ILP32 record / out-word rows): `table::MAPPED_FNS[i]` maps the lanes `table::MAPPED_ROWS[i]` names and calls that symbol of the host library (ndk.rs `call_mapped`); the guest's lanes are placed by `Sig`, the guest view's classes, so a narrow argument, or an ILP32 double-word, reaches its lane widened
     Mapped(usize, Sig),
     /// `table::TRAPS[i]`
     Trap(usize),
