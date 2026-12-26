@@ -107,23 +107,28 @@ impl Site {
         let (row, files) = xtask::test_apks::ensure(root, name)?;
         let apks: Vec<PathBuf> = files.into_iter().map(|(_, path)| path).collect();
         ensure!(!apks.is_empty(), "{name}: the row has no file");
+        let mut cmd = self.atl_run();
+        cmd.arg("--desktop-home")
+            .arg(self.scratch.join("desktop-home"))
+            .args(&apks);
+        self.spawn(&cmd, name, &row.package)
+    }
+
+    /// `cmd`, an `atl run` that becomes the atld of `package`'s run; its own log goes to `<scratch>/<name>/`.
+    fn spawn(&self, cmd: &Command, name: &str, package: &str) -> Result<(Run, Child)> {
         let scratch = self.scratch.join(name);
         std::fs::create_dir_all(&scratch)?;
         let run = Run {
             root: atl_data_root::run_root(&self.data_root),
             scratch,
             packages: Vec::new(),
-            launch: Some(row.package.clone()),
+            launch: Some(package.to_owned()),
             shell: None,
             log_tags: String::new(),
         };
-        let mut cmd = self.atl_run();
-        cmd.arg("--desktop-home")
-            .arg(self.scratch.join("desktop-home"))
-            .args(&apks);
         let log = std::fs::File::create(run.atld_log())?;
         // `atl run` execs atld: the child is atld, ended with the harness (the broker's die-with-parent)
-        let atld = dying_with_parent(&cmd, "KILL")
+        let atld = dying_with_parent(cmd, "KILL")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -157,7 +162,7 @@ fn package_of(run: &Run) -> Result<&str> {
 }
 
 /// The clicks on the installed `package`'s entry while `run`'s atld holds the root: it starts there, then comes to front, by its package and by its launcher class (a second launcher entry's form); the lock stays the same atld's.
-/// Last, a start sent after `stop` is not taken.
+/// Then `stop`: a start sent after it is not taken, and a click meanwhile starts an atld of its own once the root is free, on the class it names.
 fn joined(site: &Site, run: &Run, atld: &mut Child, package: &str) -> Result<String> {
     let holder = || atl_data_root::holder::holder(&site.data_root);
     let before = holder()?.context("no atld holds the data root")?;
@@ -220,9 +225,45 @@ fn joined(site: &Site, run: &Run, atld: &mut Child, package: &str) -> Result<Str
         late.is_empty() || late == ENDING,
         "a start after `stop`: {late}"
     );
+    let (own, mut next) = site.spawn(
+        site.atl_run().arg(&component),
+        &format!("{OTHER}-own"),
+        package,
+    )?;
+    let opened = reopened(site, run, atld, &own, &mut next);
+    if next.try_wait()?.is_none() {
+        own.stop(&mut next)?;
+    }
+    opened.with_context(|| {
+        format!(
+            "`atl run {component}` after `stop`{}",
+            tail(&own.atld_log())
+        )
+    })?;
     Ok(format!(
-        "{component} joined atld {before} in {took:.2?}, to front in {again:.2?}, after stop {late:?}"
+        "{component} joined atld {before} in {took:.2?}, to front in {again:.2?}, after stop {late:?}, then started by its own atld"
     ))
+}
+
+/// `next`, clicked while `atld` ends, takes the root over and shows its app.
+fn reopened(site: &Site, run: &Run, atld: &mut Child, own: &Run, next: &mut Child) -> Result<()> {
+    run.stop(atld)?;
+    let deadline = Instant::now() + window::LIMIT;
+    // both runs have one runtime root: only once the new atld has bound its socket are the logs there its own
+    let pid = next.id().to_string();
+    while atl_data_root::holder::holder(&site.data_root)?.as_deref() != Some(pid.as_str())
+        || !own.control_accepts()
+    {
+        ensure!(
+            next.try_wait()?.is_none(),
+            "it ended before it held the root"
+        );
+        ensure!(Instant::now() < deadline, "it did not take the root over");
+        std::thread::sleep(window::POLL);
+    }
+    let verdict = shown(own, next)?;
+    ensure!(verdict.ok, "{}", verdict.line);
+    Ok(())
 }
 
 /// Waits until the package `run` launched is resumed, settled and presented, or cannot be.
