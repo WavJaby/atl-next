@@ -13,6 +13,11 @@
 //!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.
 //! - `.format`: the layout version ([`stamp`]); an unstamped root is format 1.
 //! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
+//! - `run/`: `atl run`'s own; `run/root` is the runtime root of the product's atld, its control socket inside ([`holder`]).
+
+pub mod holder;
+
+pub use holder::{control_socket, run_root};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -96,7 +101,7 @@ pub fn prepare_checkin(data_root: &Path) -> Result<PathBuf> {
 /// The holder's pid is written into the file; a second atld on the root fails naming it.
 pub fn lock(data_root: &Path) -> Result<Flock> {
     std::fs::create_dir_all(data_root)?;
-    let path = data_root.join(".lock");
+    let path = holder::lock_file(data_root);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

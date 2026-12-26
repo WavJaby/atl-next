@@ -71,6 +71,8 @@ pub struct PackageRecord {
     pub authenticators: Vec<crate::installed::Authenticator>,
     /// the MAIN/LAUNCHER candidates' labels (the installer's launcher frames, icons moved to the icon store: launcher_entries.rs)
     pub launcher: Vec<crate::installed::LauncherActivity>,
+    /// the activities whose theme leaves the one below them visible: [`PackageRecord::occludes_parent`]
+    pub see_through: Vec<String>,
     /// who installed it (PackageSetting.installSource), as its settings row holds it
     pub install_source: crate::install_source::InstallSource,
     pub uid: u32,
@@ -142,6 +144,11 @@ impl PackageRecord {
 
     pub fn activity(&self, class: &str) -> Option<&ActivityInfo> {
         self.activities().find(|a| named(&a.component, class))
+    }
+
+    /// The initial ActivityRecord.mOccludesParent of a record of the activity `class`.
+    pub fn occludes_parent(&self, class: &str) -> bool {
+        !self.see_through.iter().any(|c| c == class)
     }
 
     pub fn receiver(&self, class: &str) -> Option<&ActivityInfo> {
@@ -686,7 +693,8 @@ fn exported(p: &PackageRecord, kind: Kind, name: &str) -> bool {
         | Kind::PackageFields
         | Kind::Authenticators
         | Kind::LauncherActivity
-        | Kind::LauncherIcon => false,
+        | Kind::LauncherIcon
+        | Kind::SeeThroughActivities => false,
     }
 }
 
@@ -1495,6 +1503,7 @@ pub mod fixture {
             properties: Vec::new(),
             authenticators: Vec::new(),
             launcher: Vec::new(),
+            see_through: Vec::new(),
             install_source: Default::default(),
             uid: 10_001,
             instruction_set: "x86_64".to_owned(),

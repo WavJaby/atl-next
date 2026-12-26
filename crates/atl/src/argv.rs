@@ -49,7 +49,7 @@ pub struct Session {
     pub partial_multi_arch: bool,
     /// atld `--package` files (the APKs to install at start).
     pub packages: Vec<PathBuf>,
-    /// The package to launch.
+    /// The package to launch, or `<package>/<class>` for one of its launcher activities.
     pub launch: Option<String>,
 }
 

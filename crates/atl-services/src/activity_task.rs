@@ -164,8 +164,8 @@ pub(crate) enum Back {
 }
 
 /// Intent.ACTION_MAIN / CATEGORY_LAUNCHER: how the launcher starts an app.
-pub(crate) const ACTION_MAIN: &str = "android.intent.action.MAIN";
-pub(crate) const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
+pub const ACTION_MAIN: &str = "android.intent.action.MAIN";
+pub const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 /// Intent.CATEGORY_INFO: a package's front door when it is not a launcher entry ([`launch_intent`]).
 const CATEGORY_INFO: &str = "android.intent.category.INFO";
 /// Intent.CATEGORY_HOME: the boot's start of the home activity (ActivityTaskManagerService.getHomeIntent).
@@ -434,6 +434,12 @@ fn step_names<L, I, R>(steps: &[Step<L, I, R>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Whether the theme of `decl`, an activity of `package`, occludes the activity below it.
+fn occludes_parent(package: Option<&PackageRecord>, decl: &ActivityInfo) -> bool {
+    let class = decl.component.item.name.as_deref().unwrap_or_default();
+    package.is_none_or(|p| p.occludes_parent(class))
 }
 
 pub struct ActivityTasks {
@@ -870,6 +876,7 @@ impl ActivityTasks {
         let push = Push {
             no_history: crate::packages::declared(decl, uid).no_history,
             waiting: true,
+            occludes_parent: occludes_parent(packages.by_name(package), decl),
             ..Push::default()
         };
         let commands = m.push_with(task, token.clone(), owner, launch, push);
@@ -1312,6 +1319,7 @@ impl ActivityTasks {
             no_history: plan.no_history,
             user_leaving: plan.user_leaving,
             waiting,
+            occludes_parent: occludes_parent(package, decl),
         };
         // an attached process that is not the Task's host shows the Task as a child toplevel: registered before the launch goes out (machine -> tasks), so its window is admitted
         let viewer = proc
@@ -1456,6 +1464,17 @@ impl ActivityTasks {
         self.note_settle(&m);
         self.send(&m, commands);
         true
+    }
+
+    /// convertToTranslucent (`occludes` false) / convertFromTranslucent: whether it changed the record; false for an unknown token.
+    pub(crate) fn set_occludes_parent(&self, token: &SpIBinder, occludes: bool) -> bool {
+        let mut m = self.machine();
+        let Some((changed, commands)) = m.set_occludes_parent(token, occludes) else {
+            return false;
+        };
+        self.note_settle(&m);
+        self.send(&m, commands);
+        changed
     }
 
     /// activityStopped: the stop ack.

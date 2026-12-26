@@ -1252,6 +1252,7 @@ impl Parsed {
             properties: installed.properties,
             authenticators: installed.authenticators,
             launcher: installed.launcher,
+            see_through: installed.see_through,
             install_source: InstallSource::default(),
             uid,
             instruction_set: isa,

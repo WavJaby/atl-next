@@ -23,7 +23,10 @@ fn the_launch_is_atl_run_on_the_project_data_root() {
     );
     assert_eq!(
         atl::run::Target::parse("com.android.vending", &[]).unwrap(),
-        atl::run::Target::Package("com.android.vending".to_owned())
+        atl::run::Target::Package {
+            package: "com.android.vending".to_owned(),
+            class: None,
+        }
     );
 }
 

@@ -39,7 +39,7 @@ impl Parsed {
                 return Ok(());
             }
             let info = Infos::of(vm, self.info, &names)?;
-            let res = Res::of(vm, &info)?;
+            let res = Res::of(vm, &apks(vm, self.info)?.1)?;
             res.labels(vm, &info, out)?;
             if let Some(px) = icon_px {
                 let start = Instant::now();
@@ -124,8 +124,35 @@ struct Infos {
     activities: Vec<Activity>,
     app_non_localized: JObject,
     app_label_res: i32,
-    /// the base APK and the splits (a density or language split holds icons and labels)
-    apks: Vec<JObject>,
+}
+
+/// PackageInfo.applicationInfo, and the package's APK paths: the base and the splits (a density or language split holds icons and labels).
+pub(super) fn apks(vm: &Vm, package_info: JObject) -> Result<(JObject, Vec<JObject>)> {
+    let pi = vm.find_class(c"android/content/pm/PackageInfo")?;
+    let app = vm.object_field(
+        package_info,
+        vm.field(
+            pi,
+            c"applicationInfo",
+            c"Landroid/content/pm/ApplicationInfo;",
+        )?,
+    )?;
+    let application = vm.find_class(c"android/content/pm/ApplicationInfo")?;
+    let base = vm.object_field(
+        app,
+        vm.field(application, c"sourceDir", c"Ljava/lang/String;")?,
+    )?;
+    let splits = vm.object_field(
+        app,
+        vm.field(application, c"splitSourceDirs", c"[Ljava/lang/String;")?,
+    )?;
+    let mut apks = vec![base];
+    if !splits.is_null() {
+        for i in 0..vm.array_len(splits)? {
+            apks.push(vm.array_get(splits, i)?);
+        }
+    }
+    Ok((app, apks))
 }
 
 impl Infos {
@@ -169,20 +196,6 @@ impl Infos {
             });
         }
         let application = vm.find_class(c"android/content/pm/ApplicationInfo")?;
-        let base = vm.object_field(
-            app,
-            vm.field(application, c"sourceDir", c"Ljava/lang/String;")?,
-        )?;
-        let splits = vm.object_field(
-            app,
-            vm.field(application, c"splitSourceDirs", c"[Ljava/lang/String;")?,
-        )?;
-        let mut apks = vec![base];
-        if !splits.is_null() {
-            for i in 0..vm.array_len(splits)? {
-                apks.push(vm.array_get(splits, i)?);
-            }
-        }
         Ok(Infos {
             activities,
             app_non_localized: vm.object_field(
@@ -194,26 +207,25 @@ impl Infos {
                 )?,
             )?,
             app_label_res: vm.int_field(app, vm.field(application, c"labelRes", c"I")?)?,
-            apks,
         })
     }
 }
 
 /// `Resources` over framework-res and the package's APKs, its locale switched per label pass.
-struct Res {
+pub(super) struct Res {
     assets: JObject,
-    res: JObject,
+    pub(super) res: JObject,
     metrics: JObject,
 }
 
 impl Res {
-    fn of(vm: &Vm, info: &Infos) -> Result<Res> {
+    pub(super) fn of(vm: &Vm, apks: &[JObject]) -> Result<Res> {
         // `new AssetManager()` carries the system assets (framework-res); the package's APKs are added to them
         let am = vm.find_class(c"android/content/res/AssetManager")?;
         let init = vm.method(am, c"<init>", c"()V", false)?;
         let assets = vm.new_object(am, init, &[], "new AssetManager")?;
         let add = vm.method(am, c"addAssetPath", c"(Ljava/lang/String;)I", false)?;
-        for &apk in &info.apks {
+        for &apk in apks {
             let cookie = vm.call_int(
                 assets,
                 add,
@@ -437,7 +449,7 @@ impl Text {
 }
 
 /// The `android.os.Parcel` writers the frames use.
-struct ParcelWriter {
+pub(super) struct ParcelWriter {
     class: JClass,
     string: JMethod,
     boolean: JMethod,
@@ -446,7 +458,7 @@ struct ParcelWriter {
 }
 
 impl ParcelWriter {
-    fn of(vm: &Vm) -> Result<ParcelWriter> {
+    pub(super) fn of(vm: &Vm) -> Result<ParcelWriter> {
         let class = vm.find_class(c"android/os/Parcel")?;
         Ok(ParcelWriter {
             class,
@@ -458,7 +470,7 @@ impl ParcelWriter {
     }
 
     /// `Parcel.obtain()`, closed by `finish`.
-    fn obtain(&self, vm: &Vm) -> Result<JObject> {
+    pub(super) fn obtain(&self, vm: &Vm) -> Result<JObject> {
         let obtain = vm.method(self.class, c"obtain", c"()Landroid/os/Parcel;", true)?;
         let parcel = vm.call_static_object(self.class, obtain, &[], "Parcel.obtain")?;
         ensure!(!parcel.is_null(), "Parcel.obtain returned null");
@@ -466,7 +478,7 @@ impl ParcelWriter {
     }
 
     /// `marshall()` then `recycle()`.
-    fn finish(&self, vm: &Vm, parcel: JObject) -> Result<Vec<u8>> {
+    pub(super) fn finish(&self, vm: &Vm, parcel: JObject) -> Result<Vec<u8>> {
         let marshall = vm.method(self.class, c"marshall", c"()[B", false)?;
         let recycle = vm.method(self.class, c"recycle", c"()V", false)?;
         let bytes =
@@ -475,7 +487,7 @@ impl ParcelWriter {
         Ok(bytes)
     }
 
-    fn string(&self, vm: &Vm, parcel: JObject, value: JObject) -> Result<()> {
+    pub(super) fn string(&self, vm: &Vm, parcel: JObject, value: JObject) -> Result<()> {
         vm.call_void_with(parcel, self.string, &[JValue { l: value }], "writeString")
     }
 
@@ -484,7 +496,7 @@ impl ParcelWriter {
         vm.call_void_with(parcel, self.boolean, &[value], "writeBoolean")
     }
 
-    fn int(&self, vm: &Vm, parcel: JObject, value: i32) -> Result<()> {
+    pub(super) fn int(&self, vm: &Vm, parcel: JObject, value: i32) -> Result<()> {
         vm.call_void_with(parcel, self.int, &[JValue { i: value }], "writeInt")
     }
 
