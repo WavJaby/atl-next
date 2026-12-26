@@ -330,11 +330,8 @@ fn symbol_name(addr: usize) -> String {
     }
 }
 
-/// Integer words read from a 32-bit guest for a call with no prototype: r0..r3 and twelve stack words, which AAPCS64's image holds whole (eight registers, sixteen stack words).
-const RAW_WORDS: [Class; 16] = [Class::Int {
-    bits: 32,
-    signed: false,
-}; 16];
+/// Integer words read from a 32-bit guest for a call with no prototype, their types unknown, so zero-extended whole: r0..r3 and twelve stack words, which AAPCS64's image holds whole (eight registers, sixteen stack words).
+const RAW_WORDS: [Class; 16] = [Class::Long { signed: false }; 16];
 
 /// The guest lanes `lanes` (convention `guest`) as AAPCS64's image, which the host call reads ([`call_host`]): placed by the parameters' classes ([`place`]: each value held as the host's callee reads it, a 32-bit guest's pair joined). Without a prototype: aarch64's own lanes as they are, a 32-bit guest's as zero-extended words ([`RAW_WORDS`]). None when the image cannot carry them (R-1).
 fn up_lanes(guest: HostRules, lanes: &AtlLanes, params: Option<&[Class]>) -> Option<AtlLanes> {
@@ -636,7 +633,7 @@ pub(in crate::engine) fn down_params(
     let Some((ret, args)) = s.split_first() else {
         return Err("down call with an empty shorty".into());
     };
-    if !b"VZBCSIJFDL".contains(ret) {
+    if !b"VZBCSIJFDLNU".contains(ret) {
         return Err(format!("shorty result {:?}: no such type", *ret as char));
     }
     let mut params = implicit.to_vec();
@@ -661,7 +658,7 @@ pub(in crate::engine) fn down_params(
     Ok(params)
 }
 
-/// The class of a JNI shorty parameter letter (jni.h: `jboolean` u8, `jbyte` i8, `jchar` u16, `jshort` i16, `jint` i32, `jlong` i64, a reference `L`), None for a letter jni has no parameter type for.
+/// The class of a JNI shorty parameter letter (jni.h: `jboolean` u8, `jbyte` i8, `jchar` u16, `jshort` i16, `jint` i32, `jlong` i64, a reference `L`), or of a native callback's `N` / `U` (bridgegen jni.rs `shorty`: `long` / `size_t` of a 32-bit guest); None for a letter neither has.
 fn shorty_class(c: u8) -> Option<Class> {
     let int = |bits, signed| Some(Class::Int { bits, signed });
     match c {
@@ -671,6 +668,8 @@ fn shorty_class(c: u8) -> Option<Class> {
         b'S' => int(16, true),
         b'I' => int(32, true),
         b'J' => int(64, true),
+        b'N' => Some(Class::Long { signed: true }),
+        b'U' => Some(Class::Long { signed: false }),
         b'L' => Some(Class::Ptr),
         b'F' => Some(Class::F32),
         b'D' => Some(Class::F64),
@@ -777,29 +776,29 @@ enum Narrow {
     SignWord,
 }
 
-/// A value of class `class` read from side `from`, as side `to` holds it: the one rule for arguments and results, both directions.
-/// An integer of 32 bits or less is read by its type, then held as `to` does ([`Narrow`]; a 32-bit side: extended to its word). From a 32-bit side into 64 bits it stays extended to all 64: a guest `long` or `size_t` is a 64-bit parameter on the host.
+/// A value of class `class` read from side `from`, as side `to` holds it: the one rule for arguments and results, both directions, registers and stack words.
+/// An integer of 32 bits or less is read by its type, then held as `to` does ([`Narrow`]; a 32-bit side: extended to its word). A 32-bit guest's [`Class::Long`] is 64 bits to the host, so it is extended to all of them, whatever the host does with a 32-bit type.
 /// A 64-bit value is unchanged (a 32-bit side's was joined by [`read`]); a pointer or a float's bits are zero-extended, or the low word into 32 bits (a host pointer at or above 4 GiB never reaches here, [`place`] refuses it).
 fn convert(class: Class, value: u64, from: HostRules, to: HostRules) -> u64 {
-    match class {
-        Class::Int { bits, signed } if bits <= 32 => {
-            let shift = 64 - u32::from(bits);
-            let zero = value << shift >> shift;
-            let typed = if signed {
-                ((value << shift) as i64 >> shift) as u64
-            } else {
-                zero
-            };
-            match to.narrow {
-                _ if to.word_bits == 32 => typed & WORD,
-                _ if from.word_bits == 32 => typed,
-                Narrow::Zero => zero,
-                Narrow::Word => typed & WORD,
-                Narrow::SignWord => i64::from(typed as u32 as i32) as u64,
-            }
-        }
-        _ if from.word_bits == to.word_bits || class.bytes(32) == 8 => value,
-        _ => value & WORD,
+    let (bits, signed) = match class {
+        Class::Int { bits, signed } if bits <= 32 => (bits, signed),
+        Class::Long { signed } if from.word_bits != to.word_bits => (32, signed),
+        _ if from.word_bits == to.word_bits || class.bytes(32) == 8 => return value,
+        _ => return value & WORD,
+    };
+    let shift = 64 - u32::from(bits);
+    let zero = value << shift >> shift;
+    let typed = if signed {
+        ((value << shift) as i64 >> shift) as u64
+    } else {
+        zero
+    };
+    match to.narrow {
+        _ if to.word_bits == 32 => typed & WORD,
+        _ if matches!(class, Class::Long { .. }) => typed,
+        Narrow::Zero => zero,
+        Narrow::Word => typed & WORD,
+        Narrow::SignWord => i64::from(typed as u32 as i32) as u64,
     }
 }
 
@@ -836,7 +835,9 @@ pub(super) fn guest_words(args: &[(Class, u64)], rules: HostRules) -> Option<Gue
     for &(class, value) in args {
         let value = match class {
             Class::Ptr if rules.word_bits == 32 && value > WORD => return None,
-            Class::Ptr | Class::Int { .. } => convert(class, value, HOST, rules),
+            Class::Ptr | Class::Int { .. } | Class::Long { .. } => {
+                convert(class, value, HOST, rules)
+            }
             _ => return None,
         };
         write_slot(
@@ -1307,6 +1308,9 @@ mod aapcs32_tests {
         bits: 64,
         signed: true,
     };
+    /// `long` / `size_t` of a 32-bit guest, 64 bits on the host.
+    const LONG: Class = Class::Long { signed: true };
+    const SIZE: Class = Class::Long { signed: false };
     /// 1.5 = 0x3FF8_0000_0000_0000 (IEEE 754 binary64), 2.5 = 0x4004_0000_0000_0000, 3.5 = 0x400C_0000_0000_0000; 1.5f = 0x3FC0_0000 (binary32).
     const D1_5: u64 = 0x3FF8_0000_0000_0000;
     const D2_5: u64 = 0x4004_0000_0000_0000;
@@ -1381,7 +1385,7 @@ mod aapcs32_tests {
         assert_eq!(host, img(&[], &[D1_5, D2_5, D3_5], &[]));
     }
 
-    /// Into a 64-bit host: `f(int a, unsigned b, long c, void *p)` with a = -1, b = 0xFFFF_FFFF, c = -2 (`long` is a signed word on AAPCS32, Arm C and C++ Language Mappings), p = 0x8000_0000. A host `long` reads all 64 bits, so a signed word is sign-extended, an unsigned one and a pointer zero-extended.
+    /// Into a 64-bit host: `f(int a, unsigned b, long c, void *p)` with a = -1, b = 0xFFFF_FFFF, c = -2 (`long` is a signed word on AAPCS32, Arm C and C++ Language Mappings), p = 0x8000_0000. A SysV `int` is its low 32 bits, the rest unspecified: zeros here; a host `long` reads all 64 bits, so it is sign-extended, a pointer zero-extended.
     #[test]
     fn words_widen_by_signedness() {
         let guest = img(
@@ -1389,15 +1393,72 @@ mod aapcs32_tests {
             &[],
             &[],
         );
-        let host = place(&[I32, U32, I32, Class::Ptr], &guest, AAPCS32, SYSV).expect("fits");
+        let host = place(&[I32, U32, LONG, Class::Ptr], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(
             host,
             img(
-                &[u64::MAX, 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFE, 0x8000_0000],
+                &[0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFE, 0x8000_0000],
                 &[],
                 &[]
             )
         );
+    }
+
+    /// riscv64 LP64D, as `place_tests::LP64D`.
+    const LP64D: HostRules = HostRules {
+        int_lanes: 8,
+        fp_lanes: 8,
+        fp_to_int: true,
+        narrow: Narrow::SignWord,
+        nan_box_f32: true,
+        stack_words: HOST.stack_words,
+        word_bits: 64,
+    };
+
+    /// Into LP64D (psABI: a 32-bit type, unsigned too, is sign-extended to 64 bits, in a register and on the stack): eleven words of 0x8000_0001, the first four in r0..r3, the rest stack words; a0..a7 then three stack words. `unsigned int` is sign-extended in every slot, `size_t` and pointers zero-extended.
+    #[test]
+    fn lp64d_sign_extends_unsigned_int_only() {
+        const V: u64 = 0x8000_0001;
+        const SX: u64 = 0xFFFF_FFFF_8000_0001;
+        let guest = img(&[V; 4], &[], &[V; 7]);
+        let host = |class| place(&[class; 11], &guest, AAPCS32, LP64D).expect("fits");
+        assert_eq!(host(U32), img(&[SX; 8], &[], &[SX; 3]), "unsigned int");
+        assert_eq!(host(I32), img(&[SX; 8], &[], &[SX; 3]), "int");
+        let zx = img(&[V; 8], &[], &[V; 3]);
+        assert_eq!(host(SIZE), zx, "size_t");
+        assert_eq!(host(Class::Ptr), zx, "pointer");
+        assert_eq!(host(LONG), img(&[SX; 8], &[], &[SX; 3]), "long");
+        // no prototype: types unknown, whole words
+        let raw = place(&RAW_WORDS[..11], &guest, AAPCS32, LP64D).expect("fits");
+        assert_eq!(raw, zx, "no prototype");
+    }
+
+    /// Back into the guest, whatever the host register holds above it: one word of each class.
+    #[test]
+    fn lp64d_words_reach_the_guest_whole() {
+        for class in [U32, I32, SIZE, LONG] {
+            let host = img(&[0xFFFF_FFFF_8000_0001], &[], &[]);
+            let guest = place(&[class], &host, LP64D, AAPCS32).expect("one register");
+            assert_eq!(guest, img(&[0x8000_0001], &[], &[]), "{class:?}");
+        }
+    }
+
+    /// A callback's 32-bit answer as each host reads it: `unsigned int` 0xFFFF_FFFE (letter `I`, any 32-bit type) sign-extended on LP64D, its word on SysV; `size_t` (`U`) zero-extended, `ssize_t` (`N`) sign-extended to 64 on both.
+    #[test]
+    fn callback_answers_widen_by_class() {
+        for (letter, lp64d, sysv) in [
+            (b'I', 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFE),
+            (b'U', 0xFFFF_FFFE, 0xFFFF_FFFE),
+            (b'N', 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF_FFFF_FFFF_FFFE),
+        ] {
+            let class = shorty_class(letter).expect("a letter");
+            for (rules, want) in [(LP64D, lp64d), (SYSV, sysv)] {
+                let x = convert(class, 0xFFFF_FFFE, AAPCS32, rules);
+                assert_eq!(x, want, "{} {:?}", char::from(letter), rules.narrow);
+                // the 64-bit shaping after it (`down_body`: `host_result`) keeps it
+                assert_eq!(host_result(class, x, 0, rules).0, want);
+            }
+        }
     }
 
     /// Down, eleven doubles from SysV (xmm0..7, then three stack words): the guest needs 2 doubles in r0..r3 and 9 x 2 = 18 stack words, past the arm engine's 16-word window -> refused. Ten need 16: placed.
@@ -1439,7 +1500,7 @@ mod aapcs32_tests {
         assert_eq!(guest_ret32(Class::Void, ans(junk, junk)), [0, 0]);
     }
 
-    /// The guest's result read back for the host: r0:r1 joined for a double-word, r0 extended by signedness for a word (r0 = 0xFFFF_FFFE as `int` = -2), a softfp double from r0:r1 into the fp lane.
+    /// The guest's result read back for the host: r0:r1 joined for a double-word, r0 for a word as this host holds its type, a `long` (0xFFFF_FFFE = -2) or `size_t` widened to 64 bits by its signedness, a softfp double from r0:r1 into the fp lane.
     #[test]
     fn results_to_the_host() {
         let ans = |x0, v0| Answer { x0, x1: 0, v0 };
@@ -1448,17 +1509,19 @@ mod aapcs32_tests {
             ans(0x1122_3344_5566_7788, 0)
         );
         assert_eq!(
-            host_ret32(I32, [0xFFFF_FFFE, 0]),
+            host_ret32(LONG, [0xFFFF_FFFE, 0]),
             ans(0xFFFF_FFFF_FFFF_FFFE, 0)
         );
-        assert_eq!(host_ret32(U32, [0xFFFF_FFFE, 0]), ans(0xFFFF_FFFE, 0));
+        assert_eq!(host_ret32(SIZE, [0xFFFF_FFFE, 0]), ans(0xFFFF_FFFE, 0));
+        // the bits above a 32-bit type are the host convention's (`callback_answers_widen_by_class`)
+        assert_eq!(host_ret32(I32, [0xFFFF_FFFE, 0]).x0 as u32, 0xFFFF_FFFE);
         assert_eq!(
             host_ret32(Class::F64, [D2_5 & WORD, D2_5 >> 32]),
             ans(0, D2_5)
         );
     }
 
-    /// The up call's image (`up_lanes`): `f(int a, long long b, float c)` from AAPCS32 -- a in r0, b in the even pair r2:r3 (C.3), c in the first stack word (C.5 closed the registers at r3, C.6) -- into AAPCS64: a x0 (sign-extended), b x1, c v0. Without a prototype: r0..r3 then the stack words as zero-extended integers, x0..x7 then AAPCS64's stack. aarch64 lanes pass through.
+    /// The up call's image (`up_lanes`): `f(int a, long long b, float c)` from AAPCS32 -- a in r0, b in the even pair r2:r3 (C.3), c in the first stack word (C.5 closed the registers at r3, C.6) -- into AAPCS64: a x0 (its low 32 bits), b x1, c v0. Without a prototype: r0..r3 then the stack words as zero-extended integers, x0..x7 then AAPCS64's stack. aarch64 lanes pass through.
     #[test]
     fn up_lanes_bring_a_32_bit_guest_into_aapcs64() {
         let guest = img(
@@ -1467,7 +1530,8 @@ mod aapcs32_tests {
             &[F1_5],
         );
         let a64 = up_lanes(AAPCS32, &guest, Some(&[I32, I64, Class::F32])).expect("fits");
-        assert_eq!(a64.regs[..2], [u64::MAX, 0x1122_3344_5566_7788]);
+        assert_eq!(a64.regs[0] as u32, 0xFFFF_FFFF);
+        assert_eq!(a64.regs[1], 0x1122_3344_5566_7788);
         assert_eq!(a64.fp[0], F1_5);
         let words: Vec<u64> = (1..=12).collect();
         let raw = up_lanes(AAPCS32, &img(&[0x8000_0000, 2, 3, 4], &[], &words), None)

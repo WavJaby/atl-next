@@ -11,6 +11,8 @@ use crate::ir::{ArchView, Signature, Ty};
 pub enum Class {
     /// An integer of `bits` (8, 16, 32 or 64; `bool` = unsigned 8) as the view's ABI types it: an int lane. `signed` says how a wider register holds it (sign- or zero-extension).
     Int { bits: u8, signed: bool },
+    /// An integer of the guest's pointer width that the host's prototype types at 64 bits (`long`, `size_t`, `intptr_t`, a one-pointer union), one 32-bit word in the guest: the host's callee reads all 64 bits, so it is extended whole by `signed`, where an [`Class::Int`] of 32 bits is held as the host's convention holds a 32-bit type. Only two views tell them apart (`ilp32::lanes`): arm's `size_t` is `unsigned int`.
+    Long { signed: bool },
     /// A data or function pointer (also an array parameter, a C++ reference): an int lane of the guest's pointer width.
     Ptr,
     /// `float`: an fp lane, its bits as the register holds them. Its own class: a host whose fp registers hold a float NaN-boxed (RISC-V LP64D) shapes it on the way in.
@@ -26,7 +28,7 @@ pub enum Class {
 impl Class {
     /// An integer or a pointer: the int bank.
     pub const fn is_int(self) -> bool {
-        matches!(self, Class::Int { .. } | Class::Ptr)
+        matches!(self, Class::Int { .. } | Class::Long { .. } | Class::Ptr)
     }
 
     /// A float or a double: the fp bank.
@@ -69,8 +71,8 @@ pub fn rust(tables: &[(&str, Vec<Option<Lane>>)]) -> String {
         "/// Lane class of a JNI parameter or result (`atl_bridgegen::objects::Class`).\n\
          #[allow(dead_code)]\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
-         pub enum Class {\n    Int { bits: u8, signed: bool },\n    Ptr,\n    F32,\n    F64,\n    Void,\n    VaList,\n}\n\n\
-         impl Class {\n    /// An fp lane (`F32` or `F64`).\n    pub const fn is_fp(self) -> bool {\n        matches!(self, Class::F32 | Class::F64)\n    }\n\n    /// An int lane (an integer or a pointer).\n    pub const fn is_int(self) -> bool {\n        matches!(self, Class::Int { .. } | Class::Ptr)\n    }\n\n    /// Its size in bytes on a guest whose pointers are `pointer_bits` wide (a `va_list` is passed as a pointer on every guest here); 0 for `Void`.\n    pub const fn bytes(self, pointer_bits: u32) -> u32 {\n        match self {\n            Class::Int { bits, .. } => bits as u32 / 8,\n            Class::Ptr | Class::VaList => pointer_bits / 8,\n            Class::F32 => 4,\n            Class::F64 => 8,\n            Class::Void => 0,\n        }\n    }\n}\n\n\
+         pub enum Class {\n    Int { bits: u8, signed: bool },\n    Long { signed: bool },\n    Ptr,\n    F32,\n    F64,\n    Void,\n    VaList,\n}\n\n\
+         impl Class {\n    /// An fp lane (`F32` or `F64`).\n    pub const fn is_fp(self) -> bool {\n        matches!(self, Class::F32 | Class::F64)\n    }\n\n    /// An int lane (an integer or a pointer).\n    pub const fn is_int(self) -> bool {\n        matches!(self, Class::Int { .. } | Class::Long { .. } | Class::Ptr)\n    }\n\n    /// Its size in bytes on a guest whose pointers are `pointer_bits` wide (a `va_list` is passed as a pointer on every guest here); 0 for `Void`.\n    pub const fn bytes(self, pointer_bits: u32) -> u32 {\n        match self {\n            Class::Int { bits, .. } => bits as u32 / 8,\n            Class::Long { .. } | Class::Ptr | Class::VaList => pointer_bits / 8,\n            Class::F32 => 4,\n            Class::F64 => 8,\n            Class::Void => 0,\n        }\n    }\n}\n\n\
          /// A function slot's lanes (`atl_bridgegen::jni::Lane`).\n\
          #[allow(dead_code)]\n\
          #[derive(Clone, Copy, Debug)]\n\
@@ -324,23 +326,29 @@ pub fn route(name: &str, sig: &Signature, env_listed: bool, callbacks: &[&str]) 
     Ok(Route::Mapped(maps))
 }
 
-/// A callback signature's lanes as a JNI shorty: the result's letter, then one per parameter. The down shell (atl-native-bridge dispatch.rs `down_params`) places by bank and width, so an integer takes jni.h's type of its width (`Z` `B` `C` `S` by signedness, `I` 32 bits, `J` 64), a pointer `L`, a float `F`, a double `D`. Lossy only for unsigned 32/64 (`I`/`J`): a down call needs no extension into the guest, and the result shaping `I` asks for (LP64D, 32 bits sign-extended) applies to unsigned 32-bit values too.
+/// A callback signature's lanes as a JNI shorty: the result's letter, then one per parameter. The down shell (atl-native-bridge dispatch.rs `down_params`) places by bank and width, so an integer takes jni.h's type of its width (`Z` `B` `C` `S` by signedness, `I` 32 bits, `J` 64), a pointer `L`, a float `F`, a double `D`; a [`Class::Long`], which no Java type has, `N` signed or `U` unsigned. Lossy only for unsigned 32/64 (`I`/`J`): a down call needs no extension into the guest, and the result shaping `I` asks for (LP64D, 32 bits sign-extended) applies to unsigned 32-bit values too.
 pub(crate) fn shorty(sig: &Signature) -> Result<String> {
     ensure!(!sig.variadic, "a variadic callback has no fixed lanes");
+    shorty_of(result_class(&sig.ret)?, &param_classes(sig)?)
+}
+
+/// [`shorty`] of lanes already classed (an ILP32 callback's, `ilp32::lanes`).
+pub(crate) fn shorty_of(ret: Class, params: &[Class]) -> Result<String> {
     let letter = |c: Class| match c {
         Class::Int { bits: 8, signed } => Ok(if signed { 'B' } else { 'Z' }),
         Class::Int { bits: 16, signed } => Ok(if signed { 'S' } else { 'C' }),
         Class::Int { bits: 32, .. } => Ok('I'),
         Class::Int { bits: 64, .. } => Ok('J'),
         Class::Int { bits, .. } => bail!("a {bits}-bit integer has no shorty letter"),
+        Class::Long { signed } => Ok(if signed { 'N' } else { 'U' }),
         Class::Ptr => Ok('L'),
         Class::F32 => Ok('F'),
         Class::F64 => Ok('D'),
         Class::Void => Ok('V'),
         Class::VaList => bail!("a va_list callback argument has no lane"),
     };
-    let mut s = String::from(letter(result_class(&sig.ret)?)?);
-    for c in param_classes(sig)? {
+    let mut s = String::from(letter(ret)?);
+    for &c in params {
         s.push(letter(c)?);
     }
     Ok(s)

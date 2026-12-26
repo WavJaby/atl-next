@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::ir::{ArchView, Signature, Ty};
+use crate::jni::Class;
 
 /// What a crossing does to one parameter or the result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -179,14 +180,61 @@ impl Row {
     }
 }
 
+/// The lane classes (result, parameters) of one function, `guest` in view `gv` and `host` in view `hv`: the guest's class of each position, a [`Class::Long`] where the host types a 32-bit guest word at 64 bits. A pair whose value no class carries fails, naming the position; nothing is guessed from one view.
+pub fn lanes(
+    guest: &Signature,
+    gv: &ArchView,
+    host: &Signature,
+    hv: &ArchView,
+) -> Result<(Class, Vec<Class>)> {
+    ensure!(
+        guest.params.len() == host.params.len(),
+        "arity differs between the guest and host views"
+    );
+    let ret = lane(
+        crate::jni::result_class(&guest.ret)?,
+        crate::jni::result_class(&host.ret)?,
+    )
+    .context("result")?;
+    let params = param_classes(guest, gv)?
+        .into_iter()
+        .zip(param_classes(host, hv)?)
+        .enumerate()
+        .map(|(i, (g, h))| lane(g, h).with_context(|| format!("parameter {i}")))
+        .collect::<Result<_>>()?;
+    Ok((ret, params))
+}
+
+/// The class that carries a guest value of class `g` to or from a host one of class `h` ([`lanes`]).
+fn lane(g: Class, h: Class) -> Result<Class> {
+    Ok(match (g, h) {
+        // a guest word the host types at 64 bits (`size_t`, `long`; an integer the host spells as a pointer)
+        (Class::Int { bits: 32, signed }, Class::Int { bits: 64, .. } | Class::Ptr) => {
+            Class::Long { signed }
+        }
+        (Class::Int { bits: gb, signed }, Class::Int { bits: hb, .. }) => {
+            // a narrower guest type up to 32 host bits is read by its own type (bionic arm `mode_t`: 16 against 32); at 64, signed, the bits above 32 would be the convention's, not the sign's
+            ensure!(
+                gb == hb || gb < hb && (hb <= 32 || !signed),
+                "no lane class carries a {gb}-bit guest integer (signed: {signed}) as a {hb}-bit host one"
+            );
+            g
+        }
+        // a pointer on one side, an integer of its width on the other (`EGLNativeWindowType`)
+        (Class::Ptr, Class::Int { .. }) | (Class::Int { bits: 64, .. }, Class::Ptr) => g,
+        _ if g == h => g,
+        _ => bail!("no lane class carries guest {g:?} as host {h:?}"),
+    })
+}
+
 /// `sig`'s parameter lane classes in view `v` ([`crate::jni::param_classes`]), plus the by-value one-pointer-wide union ([`word_union`], `Kind::Widen{signed:false}`): an unsigned int lane of the union's width, as the register carries it.
-pub fn param_classes(sig: &Signature, v: &ArchView) -> Result<Vec<crate::jni::Class>> {
+fn param_classes(sig: &Signature, v: &ArchView) -> Result<Vec<Class>> {
     sig.params
         .iter()
         .map(|p| match p.resolved() {
             Ty::Record { name } | Ty::Opaque { name, .. } if word_union(p, v) => {
                 let bits = layout(v, name).map_or(0, |r| r.size * 8);
-                Ok(crate::jni::Class::Int {
+                Ok(Class::Int {
                     bits: u8::try_from(bits)?,
                     signed: false,
                 })
@@ -332,7 +380,11 @@ fn position(
 fn pointee(gp: &Ty, hp: &Ty, result: bool, konst: bool, views: &Views) -> Result<Kind> {
     let data = if result { Kind::PtrResult } else { Kind::Ptr };
     Ok(match (gp.resolved(), hp.resolved()) {
-        (Ty::Function(sig), Ty::Function(_)) => Kind::Callback(crate::jni::shorty(sig)?),
+        (Ty::Function(g), Ty::Function(h)) => {
+            ensure!(!g.variadic, "a variadic callback has no fixed lanes");
+            let (ret, params) = lanes(g, views.guest, h, views.host)?;
+            Kind::Callback(crate::jni::shorty_of(ret, &params)?)
+        }
         (Ty::Record { name } | Ty::Opaque { name, .. }, _)
             if JNI_RECORDS.contains(&name.as_str()) =>
         {
@@ -838,7 +890,9 @@ typedef struct ARect { int left; int top; int right; int bottom; } ARect;\n\
 typedef struct AAsset AAsset;\ntypedef struct ANativeWindow ANativeWindow;\n\
 typedef void *EGLDisplay;\ntypedef intptr_t EGLAttrib;\ntypedef void *EGLImage;\ntypedef unsigned int EGLenum;\ntypedef void *EGLClientBuffer;\ntypedef void *EGLContext;\n\
 typedef int (*ALooper_callbackFunc)(int fd, int events, void* data);\n\
-off_t AAsset_getLength(AAsset* asset);\n\
+typedef long ssize_t;\ntypedef ssize_t (*AMediaDataSourceReadAt)(void* userdata, off64_t offset, void* buffer, size_t size);\ntypedef size_t (*FillFn)(void* userdata, unsigned int mask);\n\
+void AMediaDataSource_setReadAt(void* source, AMediaDataSourceReadAt cb);\nvoid set_fill(FillFn f);\n\
+void glStencilMask(unsigned int mask);\nunsigned int glGetError(void);\nssize_t sread(unsigned int flags, long at, size_t n, unsigned short m);\noff_t AAsset_getLength(AAsset* asset);\n\
 off64_t AAsset_getLength64(AAsset* asset);\n\
 int ALooper_pollOnce(int timeoutMillis, int* outFd, int* outEvents, void** outData);\n\
 EGLImage eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib* attrib_list);\n\
@@ -1129,14 +1183,8 @@ struct _jobject {};\ntypedef struct _jobject* jobject;\n\
         assert_eq!((g.foreign["sigval"].size, h.foreign["sigval"].size), (4, 8));
         assert!(!g.records.contains_key("sigval"));
         assert_eq!(row(&i, "sigqueue").kinds[3], Kind::Widen { signed: false });
-        // its lane: one unsigned word of the guest's 32-bit pointer (AAPCS32: one core register); the 64-bit union has none
-        assert_eq!(
-            param_classes(&g.functions["sigqueue"], g).unwrap()[2],
-            crate::jni::Class::Int {
-                bits: 32,
-                signed: false
-            }
-        );
+        // its lane: one word of the guest's 32-bit pointer (AAPCS32: one core register), eight bytes the host reads whole; the 64-bit union has none
+        assert_eq!(pair(&i, "sigqueue").1[2], Class::Long { signed: false });
         assert!(param_classes(&g.functions["wide_user"], g).is_err());
         // a pointer to it still converts field by field, and a union has no field rule
         assert!(
@@ -1158,6 +1206,77 @@ struct _jobject {};\ntypedef struct _jobject* jobject;\n\
         assert_eq!(row(&i, "getnameinfo").kinds[1], Kind::Ptr);
         // a field-less tag record (jni.h `_jobject`, here C's empty struct) stays a handle
         assert_eq!(row(&i, "use_object").kinds[1], op("_jobject"));
+    }
+
+    fn pair(i: &crate::ir::Interface, name: &str) -> (Class, Vec<Class>) {
+        let (g, h) = (&i.arches["guest"], &i.arches["host"]);
+        lanes(&g.functions[name], g, &h.functions[name], h).unwrap()
+    }
+
+    /// An `unsigned int` is 32 bits to both sides, a `size_t` / `long` 64 to an LP64 host: same width on arm, two classes. A 16-bit type stays its own; an LP64 guest has no `Long`.
+    #[test]
+    fn unsigned_int_and_size_t_are_two_classes() {
+        let int = |bits, signed| Class::Int { bits, signed };
+        let long = |signed| Class::Long { signed };
+        let i = views("lanes", ARM);
+        assert_eq!(
+            pair(&i, "glStencilMask"),
+            (Class::Void, vec![int(32, false)])
+        );
+        assert_eq!(pair(&i, "glGetError"), (int(32, false), vec![]));
+        assert_eq!(
+            pair(&i, "sread"),
+            (
+                long(true),
+                vec![int(32, false), long(true), long(false), int(16, false)]
+            )
+        );
+        assert_eq!(
+            pair(&i, "memcpy"),
+            (Class::Ptr, vec![Class::Ptr, Class::Ptr, long(false)])
+        );
+        assert_eq!(pair(&i, "AAsset_getLength64").0, int(64, true));
+        let x = views("lanes-lp64", "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            pair(&x, "sread"),
+            (
+                int(64, true),
+                vec![
+                    int(32, false),
+                    int(64, true),
+                    int(64, false),
+                    int(16, false)
+                ]
+            )
+        );
+    }
+
+    /// A callback's `ssize_t` / `size_t` answer is 64 bits to the host that called it, its `unsigned int` argument 32.
+    #[test]
+    fn callback_shorties_keep_the_long_classes() {
+        let i = views("cb-lanes", ARM);
+        assert_eq!(
+            row(&i, "AMediaDataSource_setReadAt").kinds[2],
+            Kind::Callback("NLJLU".to_owned())
+        );
+        assert_eq!(
+            row(&i, "set_fill").kinds[1],
+            Kind::Callback("ULI".to_owned())
+        );
+    }
+
+    /// No class carries a signed 16-bit guest type to a 64-bit host one, or a 64-bit one to 32: refused, not guessed.
+    #[test]
+    fn uncarried_width_pairs_are_refused() {
+        let int = |bits, signed| Class::Int { bits, signed };
+        assert!(lane(int(16, true), int(64, true)).is_err());
+        assert!(lane(int(64, true), int(32, true)).is_err());
+        assert!(lane(int(32, true), Class::F32).is_err());
+        // bionic mode_t: uint16_t on arm, uint32_t on LP64
+        assert_eq!(
+            lane(int(16, false), int(32, false)).unwrap(),
+            int(16, false)
+        );
     }
 
     /// A signedness-only difference at equal width is carried: `socklen_t` int32 (bionic arm) vs uint32 (glibc x86_64).
