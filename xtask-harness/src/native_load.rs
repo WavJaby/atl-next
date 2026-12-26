@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `xtask test native-load`: the converter-built libandroid_runtime on the converter's ART (`stage_art`), started as an app process starts: atl-app-launcher over the default property area atl-property-service writes (the broker's place), in eleven stages.
+//! `xtask test native-load`: the converter-built libandroid_runtime on the converter's ART (`stage_art`), started as an app process starts: atl-app-launcher over the default property area atl-property-service writes (the broker's place), in twelve stages.
 //!
 //! 1. load: `System.load` with `LD_BIND_NOW=1`, so every undefined symbol of every object it pulls in must resolve at load time (lazy binding would fail only at the first call).
 //! 2. register: `AndroidRuntime::startReg` must return 0, then gRegJNI walked entry by entry (startReg's own loop, register_jni_procs) must register every entry.
@@ -25,6 +25,7 @@
 //!     The sequence is a warning here: construction resolves an AttributionSource, which needs ActivityThread or the package service (see `player_result`).
 //! 11. sigquit: the process sends itself SIGQUIT (as `kill -QUIT <pid>`) while its main thread waits in the shim and a shim thread blocks every signal (as glib's and mesa's do). ART's SignalCatcher must dump every thread to the log (`----- pid` .. `----- end`, the palette's LOG(INFO)) within the shim's limit:
 //!     `"main"` with the shim function's native and Java frames, the blocker without a stack (libunwindstack patch: a thread blocking the unwind signal is refused, not waited for 10 s), and the process runs on. No thread but the catcher may leave SIGQUIT unblocked (launcher `block_runtime_signals`).
+//! 12. attached: a native thread attaches as a daemon and ends without detaching, on a stack that is then unmapped with glibc's `struct pthread` in it. As on a device the process lives on and the thread stays in ART's list, so what ART does to listed threads must not touch its pthread_t: `Thread.setName`, method tracing with the thread CPU clock, GC, the SIGQUIT dump, the VM's shutdown.
 //!
 //! Fixture (xtask-harness/testdata/native-load): NativeLoad.java (driver), compiled against the boot class jars (framework's included) with the Java pipeline's JDK and d8; never shipped.
 //! shim/, a JNI cdylib (a cargo package of its own, for the `libc` crate's per-arch `struct sigaction`), calls the C++ entry points (hidden register_* by .symtab vaddr) and installs stage 5's handler; built into <out>/cargo.
@@ -327,6 +328,20 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         Ok(s) => report.pass("sigquit", s),
         Err(e) => report.fail("sigquit", e),
     }
+
+    // 12
+    let attached = env.art(
+        &fixture,
+        "attached",
+        &[
+            fixture.shim.display().to_string(),
+            env.work.join("attached.trace").display().to_string(),
+        ],
+    )?;
+    match attached_result(&attached) {
+        Ok(s) => report.pass("attached", s),
+        Err(e) => report.fail("attached", e),
+    }
     Ok(report.finish())
 }
 
@@ -411,6 +426,34 @@ fn sigquit_result(run: &ArtRun) -> Result<String, String> {
         "kill -QUIT -> dump over in {} ms, {} lines; `\"main\"` in {SIGQUIT_NATIVE} (native + Java frame); the all-signals-blocked thread dumped without its stack; process ran on",
         field("ms"),
         dump.len()
+    ))
+}
+
+/// Stage 12's lines, in the order NativeLoad.attached prints them: the attach JNI_OK (0), the thread in Thread.getAllStackTraces, renamed, a trace written.
+const ATTACHED_STEPS: [(&str, &str); 4] = [
+    ("ended", "0"),
+    ("listed", "true"),
+    ("renamed", "nlt-renamed"),
+    ("traced", "true"),
+];
+
+/// Stage 12: every step of [`ATTACHED_STEPS`], then stage 11's checks on the dump, which must list the ended thread under its new name; the exit status covers the VM's shutdown after main returned.
+fn attached_result(run: &ArtRun) -> Result<String, String> {
+    for (key, want) in ATTACHED_STEPS {
+        if run.value(key) != Some(want) {
+            return Err(format!(
+                "step {key}: want {want}, got {:?}: {}",
+                run.value(key),
+                run.failure()
+            ));
+        }
+    }
+    let dump = sigquit_result(run)?;
+    if !run.stderr.contains("\"nlt-renamed\" daemon prio=") {
+        return Err("the dump lacks the ended thread".to_owned());
+    }
+    Ok(format!(
+        "a thread that ended attached, its pthread_t unmapped: renamed, traced, dumped, shut down ({dump})"
     ))
 }
 

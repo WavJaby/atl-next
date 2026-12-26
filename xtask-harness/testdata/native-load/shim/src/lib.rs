@@ -621,6 +621,75 @@ pub extern "C" fn Java_NativeLoad_decodeFile(
     }
 }
 
+/// jni.h slots: JNIInvokeInterface AttachCurrentThreadAsDaemon (after reserved0..2, DestroyJavaVM, AttachCurrentThread, DetachCurrentThread, GetEnv); JNINativeInterface GetJavaVM.
+const ATTACH_AS_DAEMON: usize = 7;
+const GET_JAVA_VM: usize = 219;
+const JNI_VERSION_1_6: c_int = 0x0001_0006;
+/// Stage 12's thread stack, large enough for ART's attach (its protected regions included). Mapped here, so unmapping it takes glibc's `struct pthread` with it: glibc puts that at the top of a caller's stack.
+const ENDED_STACK: usize = 1024 * 1024;
+
+type GetJavaVm = unsafe extern "C" fn(JniEnv, *mut *mut c_void) -> c_int;
+type AttachThread = unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut AttachArgs) -> c_int;
+
+/// jni.h `JavaVMAttachArgs`.
+#[repr(C)]
+struct AttachArgs {
+    version: c_int,
+    name: *const c_char,
+    group: *mut c_void,
+}
+
+/// Attaches as a daemon (the VM's shutdown waits for no daemon) and returns attached: AttachCurrentThreadAsDaemon's result.
+extern "C" fn end_attached(vm: *mut c_void) -> *mut c_void {
+    let mut args = AttachArgs {
+        version: JNI_VERSION_1_6,
+        name: c"nlt-attached".as_ptr(),
+        group: std::ptr::null_mut(),
+    };
+    let mut env = std::ptr::null_mut();
+    // SAFETY: vm is the process's JavaVM; its invoke table outlives the thread, and args and env live for the call.
+    unsafe {
+        let table = *(vm as *const *const *mut c_void);
+        let attach: AttachThread = std::mem::transmute(*table.add(ATTACH_AS_DAEMON));
+        attach(vm, &mut env, &mut args) as isize as *mut c_void
+    }
+}
+
+/// `static native int endAttached()`: [`end_attached`] run to its end on a stack that is then unmapped. The attach's result (0), or -100 when the thread could not be made.
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_NativeLoad_endAttached(env: JniEnv, _class: *mut c_void) -> c_int {
+    let mut vm = std::ptr::null_mut();
+    // SAFETY: env is the calling thread's JNIEnv. The stack is a fresh mapping used by the one thread, which is joined before the mapping goes.
+    unsafe {
+        let table = *(env as *const *const *mut c_void);
+        let get_vm: GetJavaVm = std::mem::transmute(*table.add(GET_JAVA_VM));
+        get_vm(env, &mut vm);
+        let stack = libc::mmap(
+            std::ptr::null_mut(),
+            ENDED_STACK,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if stack == libc::MAP_FAILED {
+            return -100;
+        }
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setstack(&mut attr, stack, ENDED_STACK);
+        let mut thread: libc::pthread_t = 0;
+        let mut result = std::ptr::null_mut();
+        let rc = libc::pthread_create(&mut thread, &attr, end_attached, vm);
+        libc::pthread_attr_destroy(&mut attr);
+        if rc != 0 || libc::pthread_join(thread, &mut result) != 0 {
+            return -100;
+        }
+        libc::munmap(stack, ENDED_STACK);
+        result as isize as c_int
+    }
+}
+
 /// Stage 11's thread that blocks every signal, as glib's and mesa's threads do: on glibc it blocks the unwinder's SIGRTMIN too, so the dump cannot signal it.
 const SIGBLOCK_THREAD: &str = "nlt-sigblock";
 /// Upper bound of stage 11's wait for the dump: below libunwindstack's 10 s per-thread signal timeout (ThreadEntry::Wait), so a dump that signals [`SIGBLOCK_THREAD`] runs past it; a measured dump of 50 threads took 0.32 s (2026-11-17).

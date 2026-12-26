@@ -176,6 +176,22 @@ public final class AtlJniTest {
     /** bridge-keydtor: a native thread that attaches and detaches only from a pthread key destructor, ending by return (0) or pthread_exit (1), or by return with a destructor that attaches first (2) (atl_jni_test.c keyDtorDetach). */
     public static native String keyDtorDetach(int mode);
 
+    /** A native thread that ends while attached, then a thread dump (atl_jni_test.c attachedExit). */
+    private static native String attachedExitNative();
+
+    /** attachedExitNative, then a blocking GC, which suspends every thread and visits the dead one's roots; `listed` counts the thread among Thread.getAllStackTraces, where a device keeps it too. */
+    public static String attachedExit() {
+        String v = attachedExitNative();
+        System.gc();
+        int listed = 0;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (t.getName().equals("atl-left-attached")) {
+                listed++;
+            }
+        }
+        return v + " listed " + listed;
+    }
+
     /** net-bp: the libc resolver family through the bridge, one line of checks (atl_jni_test.c resolverProbe). */
     public static native String resolverProbe();
 

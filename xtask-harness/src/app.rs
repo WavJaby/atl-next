@@ -2092,6 +2092,8 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
         "keyDtorAttach",
         "ran 1 rc 0 attach 0 dtor-attach 0 version 65542",
     ),
+    // atl_jni_test.c attachedExit: AttachCurrentThread JNI_OK (0), the thread dump over, the dead thread still in ART's list once, as on a device; its dump entry: [`attached_exit_why`]
+    (ATTACHED_EXIT, "attach 0 dumped 1 listed 1"),
     ("errnoRoundTrip", "2"),
     ("cppThrowCatch", "1"),
     ("dlopenSibling", "42"),
@@ -2585,6 +2587,11 @@ fn bridge1_call_failures(
     if !deferred.contains(&"guestLog") && !app.lines().any(|l| l.ends_with(GUEST_LOG)) {
         whys.push(format!("guest liblog: no line ending {GUEST_LOG:?}"));
     }
+    if !deferred.contains(&ATTACHED_EXIT)
+        && let Some(why) = attached_exit_why(app)
+    {
+        whys.push(format!("bridge1 call {ATTACHED_EXIT}: {why}"));
+    }
     let last = app.lines().rev().find_map(|l| l.split_once(BRIDGE1_DETACH));
     let balance = last.and_then(|(_, r)| {
         let (a, d) = r
@@ -2604,6 +2611,27 @@ fn bridge1_call_failures(
     rows.extend(whys.into_iter().map(RowMiss::Wrong));
     rows
 }
+/// Main.bridge1Calls' attachedExit row (atl_jni_test.c attachedExit).
+const ATTACHED_EXIT: &str = "attachedExit";
+/// What the row's thread dump lacks: a dump written to its end (`----- pid` .. `----- end`, ART's SignalCatcher) that lists the ended thread, by the name it attached under and in state Native, where it ended.
+fn attached_exit_why(app: &str) -> Option<String> {
+    let dump: Vec<&str> = app
+        .lines()
+        .skip_while(|l| !l.contains("----- pid "))
+        .collect();
+    let Some(end) = dump.iter().position(|l| l.contains("----- end ")) else {
+        return Some("no thread dump written to its end".to_owned());
+    };
+    let Some(thread) = dump[..end]
+        .iter()
+        .find(|l| l.contains("\"atl-left-attached\" prio="))
+    else {
+        return Some("the thread dump lacks the ended thread".to_owned());
+    };
+    (!thread.trim_end().ends_with(" Native"))
+        .then(|| format!("the ended thread is dumped as {thread:?}, want state Native"))
+}
+
 /// Main.bridge1Calls' cpuProbe row (atl_jni_test.c cpuProbe): `conf C onln O affinity A java J cpuinfo P features F`, judged by [`cpu_probe_why`] against this host's own answers.
 const CPU_PROBE: &str = "cpuProbe";
 /// The host CPU lists an app's counts must equal: Android lets every domain read the whole dir (sepolicy domain.te `r_dir_file(domain, sysfs_devices_system_cpu)`).
@@ -6596,6 +6624,20 @@ mod tests {
         assert_eq!(row, Some(want.as_str()));
     }
 
+    #[test]
+    fn attached_exit_reads_the_dump() {
+        // the dump's shape as the palette's LOG(INFO) prints it (sigquit_check in native_load.rs)
+        let dump = "I x: palette_fake.cc:54] ----- pid 7 at 2026-12-26 -----\n\
+            I x: palette_fake.cc:54] \"atl-left-attached\" prio=5 tid=9 Native\n\
+            I x: palette_fake.cc:54] ----- end 7 -----\n";
+        assert_eq!(attached_exit_why(dump), None);
+        let cut = dump.replace("----- end 7", "");
+        assert!(attached_exit_why(&cut).is_some_and(|w| w.contains("written to its end")));
+        let gone = dump.replace("atl-left-attached", "other");
+        assert!(attached_exit_why(&gone).is_some_and(|w| w.contains("lacks the ended thread")));
+        let running = dump.replace(" Native", " Runnable");
+        assert!(attached_exit_why(&running).is_some_and(|w| w.contains("want state Native")));
+    }
     /// Main.onCreate's MediaPlayer lines when every call behaves as AOSP's does: start() in Idle throws nothing (android_media_MediaPlayer.cpp _start).
     const SEQUENCE: &str = concat!(
         "AtlTest: mediaplayer: new ok\n",

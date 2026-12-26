@@ -9,6 +9,7 @@
 // decode <lib> <shim> <clip> <pcm out>: one clip through the NDK extractor and decoder (stage 9): `nlt decode` is the step that failed (`error=`), else frames, bytes, channels, rate, and the store the process sees (`store=`, `declared=`, `instances=`).
 // player <lib> <shim>: startReg, then player(): `nlt player <step> ok|<throwable>` per MediaPlayer step (stage 10).
 // sigquit <shim>: the process sends itself SIGQUIT while the main thread waits in the shim's blockForDump for ART's thread dump (stage 11); `nlt sigquit` is its report, `nlt after alive` that the process ran on.
+// attached <shim> <trace file>: a native thread ends while attached and its pthread_t's memory is unmapped, then the calls that reach another thread run on it (stage 12); main returns, so the VM shuts down with it in the list.
 // overflow <rounds>: unbounded recursion in recurse, `rounds` times on the main thread (warms the JIT: compiled code checks the stack implicitly, a SIGSEGV on the guard page), then `rounds` times on a new thread; each catches StackOverflowError, prints its depth, and the process exits normally.
 
 import java.io.BufferedReader;
@@ -30,6 +31,7 @@ public class NativeLoad {
     static native int createDecoder(String mime);
     static native String decodeFile(String input, String output);
     static native String blockForDump();
+    static native int endAttached();
 
     static class Box {
         int v;
@@ -49,6 +51,31 @@ public class NativeLoad {
             out("load-error", path + "\t" + String.valueOf(e.getMessage()).replace('\n', ' '));
             return false;
         }
+    }
+
+    /** Stage 12: each step prints its line once it is over, so the last line names the step a dead process stopped in. */
+    static void attached(String trace) throws Exception {
+        out("ended", endAttached());
+        Thread dead = null;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (t.getName().equals("nlt-attached")) {
+                dead = t;
+            }
+        }
+        out("listed", dead != null);
+        if (dead == null) {
+            return;
+        }
+        dead.setName("nlt-renamed");
+        out("renamed", dead.getName());
+        // sampling reads every listed thread's CPU clock (trace.cc ReadClocks; 0x100 = kTraceClockSourceThreadCpu)
+        dalvik.system.VMDebug.startMethodTracing(trace, 0, 0x100, true, 1000);
+        Thread.sleep(100);
+        dalvik.system.VMDebug.stopMethodTracing();
+        out("traced", new java.io.File(trace).length() > 0);
+        System.gc();
+        out("sigquit", blockForDump());
+        out("after", "alive");
     }
 
     public static void main(String[] a) throws Exception {
@@ -71,6 +98,10 @@ public class NativeLoad {
         if (mode.equals("sigquit")) {
             out("sigquit", blockForDump());
             out("after", "alive");
+            return;
+        }
+        if (mode.equals("attached")) {
+            attached(a[2]);
             return;
         }
         if (mode.equals("crash")) {

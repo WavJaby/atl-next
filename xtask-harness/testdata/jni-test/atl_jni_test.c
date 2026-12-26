@@ -1349,9 +1349,9 @@ JNI_FN(jstring, cpuinfoView)(JNIEnv *env, jclass cls, jstring java)
     return (*env)->NewStringUTF(env, out);
 }
 
-// AtlJniTest.keyDtorDetach (bridge-keydtor): Android's documented JNI thread pattern (developer.android.com JNI tips "Threads"): a native thread attaches, stores its JNIEnv under a pthread key whose destructor calls DetachCurrentThread, then ends without detaching -- by returning (exit 0) or by pthread_exit (exit 1). ART's ThreadExitCallback re-arms once for exactly this (thread.cc) and aborts only if the thread is still attached on its second call.
+// AtlJniTest.keyDtorDetach (bridge-keydtor): Android's documented JNI thread pattern (developer.android.com JNI tips "Threads"): a native thread attaches, stores its JNIEnv under a pthread key whose destructor calls DetachCurrentThread, then ends without detaching -- by returning (exit 0) or by pthread_exit (exit 1). The bridge must run the guest's destructor, and run it while the thread can still call the VM.
 // Mode 2: the destructor first calls AttachCurrentThread and GetVersion through the env it answers, as a game's exit hook does. thread_local destructors have already run there (bionic pthread_exit: __cxa_thread_finalize before pthread_key_clean_all; glibc alike), so the bridge's guest env must not live in one.
-// Answer "ran R rc C attach A": R = destructor runs (1), C = its DetachCurrentThread result (JNI_OK 0), A = the thread's AttachCurrentThread result (0); mode 2 appends " dtor-attach D version V": D = the destructor's AttachCurrentThread result (JNI_OK 0: already attached), V = GetVersion (ART answers JNI_VERSION_1_6 = 0x10006 = 65542). A process abort instead of an answer is the failure this row guards.
+// Answer "ran R rc C attach A": R = destructor runs (1), C = its DetachCurrentThread result (JNI_OK 0), A = the thread's AttachCurrentThread result (0); mode 2 appends " dtor-attach D version V": D = the destructor's AttachCurrentThread result (JNI_OK 0: already attached), V = GetVersion (ART answers JNI_VERSION_1_6 = 0x10006 = 65542). A destructor that never runs answers "ran 0 rc -100"; the thread is then left attached, which ends nothing (attachedExit below).
 static JavaVM *kd_vm;
 static pthread_key_t kd_key;
 static int kd_mode;
@@ -1395,6 +1395,57 @@ JNI_FN(jstring, keyDtorDetach)(JNIEnv *env, jclass cls, jint mode)
     int n = snprintf(out, sizeof out, "ran %d rc %d attach %d", kd_ran, kd_rc, kd_attach);
     if (mode == 2)
         snprintf(out + n, sizeof out - n, " dtor-attach %d version %d", kd_dtor_attach, kd_version);
+    return (*env)->NewStringUTF(env, out);
+}
+
+// AtlJniTest.attachedExit: a native thread attaches under the name AE_NAME and returns without DetachCurrentThread, with no destructor that would do it. On a device that ends nothing: a bionic ART never sets the key whose destructor would abort (thread.cc Thread::Init), and the dead thread stays in ART's thread list.
+// Then the process sends itself SIGQUIT (ART's SignalCatcher dumps every thread, the dead one included) and SIGUSR1 (its GC). The catcher takes them one after the other, SIGQUIT first (the kernel hands out the lowest number), so with neither pending the dump is over. app.rs reads the dump in the log.
+// Answer "attach A dumped D": A = AttachCurrentThread's result (JNI_OK 0), D = 1 when both signals were taken within AE_LIMIT_MS.
+#define AE_NAME "atl-left-attached"
+// below libunwindstack's 10 s wait per thread that does not answer its signal, above a dump under load (50 threads: 0.32 s)
+#define AE_LIMIT_MS 8000
+static JavaVM *ae_vm;
+static volatile int ae_attach = -100;
+
+static void *ae_thread(void *arg)
+{
+    JNIEnv *env = NULL;
+    JavaVMAttachArgs args = {JNI_VERSION_1_6, AE_NAME, NULL};
+    ae_attach = (*ae_vm)->AttachCurrentThread(ae_vm, &env, &args);
+    return NULL;
+}
+
+// The process-directed pending signals, /proc/self/status ShdPnd (bit n - 1 = signal n); all ones when unreadable.
+static unsigned long long ae_pending(void)
+{
+    unsigned long long pending = ~0ULL;
+    char line[128];
+    FILE *f = fopen("/proc/self/status", "re");
+    if (f == NULL)
+        return pending;
+    while (fgets(line, sizeof line, f) != NULL)
+        if (sscanf(line, "ShdPnd: %llx", &pending) == 1)
+            break;
+    fclose(f);
+    return pending;
+}
+
+JNI_FN(jstring, attachedExitNative)(JNIEnv *env, jclass cls)
+{
+    char out[64];
+    pthread_t t;
+    (*env)->GetJavaVM(env, &ae_vm);
+    if (pthread_create(&t, NULL, ae_thread, NULL) != 0 || pthread_join(t, NULL) != 0)
+        return (*env)->NewStringUTF(env, "setup failed");
+    kill(getpid(), SIGQUIT);
+    kill(getpid(), SIGUSR1);
+    const unsigned long long both = 1ULL << (SIGQUIT - 1) | 1ULL << (SIGUSR1 - 1);
+    int waited = 0;
+    while ((ae_pending() & both) != 0 && waited < AE_LIMIT_MS) {
+        usleep(10 * 1000);
+        waited += 10;
+    }
+    snprintf(out, sizeof out, "attach %d dumped %d", ae_attach, waited < AE_LIMIT_MS);
     return (*env)->NewStringUTF(env, out);
 }
 

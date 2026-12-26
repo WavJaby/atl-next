@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 26 Dec 2026 16:57:07 +0800
+Subject: [PATCH] art: reach another thread by tid, not by its pthread_t
+
+A native thread that ended while attached stays in the thread list, and
+its pthread_t is dead. bionic looks a pthread_t up in its own list first;
+other libcs dereference it, in a stack that may be unmapped. The thread
+name, the CPU clock (method tracing) and the suspend-timeout abort need
+only the tid.
+
+Upstream-Status: Pending
+Patch-Reason: the thread list and these calls are inside libart
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ libartbase/base/utils.cc | 16 +++++++++++-----
+ libartbase/base/utils.h  |  2 +-
+ runtime/thread.cc        | 14 ++++++++------
+ 3 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/libartbase/base/utils.cc b/libartbase/base/utils.cc
+index 3f057604c17f816827baa160d53943f480620dbb..146d3e99ad3980302991ab3334af9fafc71ce117 100644
+--- a/libartbase/base/utils.cc
++++ b/libartbase/base/utils.cc
+@@ -63,6 +63,7 @@ namespace art {
+ 
+ using android::base::ReadFileToString;  // NOLINT - ReadFileToString is actually used
+ using android::base::StringPrintf;
++using android::base::WriteStringToFile;  // NOLINT - WriteStringToFile is actually used
+ 
+ #if defined(__arm__)
+ 
+@@ -290,7 +291,7 @@ template void Split(const std::string_view& s,
+                     size_t len,
+                     std::string_view* out_result);
+ 
+-void SetThreadName(pthread_t thr, const char* thread_name) {
++void SetThreadName(pid_t tid, const char* thread_name) {
+   bool hasAt = false;
+   bool hasDot = false;
+   const char* s = thread_name;
+@@ -313,12 +314,17 @@ void SetThreadName(pthread_t thr, const char* thread_name) {
+   char buf[16];       // MAX_TASK_COMM_LEN=16 is hard-coded in the kernel.
+   strncpy(buf, s, sizeof(buf)-1);
+   buf[sizeof(buf)-1] = '\0';
+-  errno = pthread_setname_np(thr, buf);
++  if (tid == static_cast<pid_t>(GetTid())) {
++    errno = pthread_setname_np(pthread_self(), buf);
++  } else {
++    // By tid as pthread_setname_np does it: the pthread may have exited.
++    errno = WriteStringToFile(buf, StringPrintf("/proc/self/task/%d/comm", tid)) ? 0 : errno;
++  }
+   if (errno != 0) {
+-    PLOG(WARNING) << "Unable to set the name of current thread to '" << buf << "'";
++    PLOG(WARNING) << "Unable to set the name of thread " << tid << " to '" << buf << "'";
+   }
+ #else  // __APPLE__
+-  if (pthread_equal(thr, pthread_self())) {
++  if (tid == static_cast<pid_t>(GetTid())) {
+     pthread_setname_np(thread_name);
+   } else {
+     PLOG(WARNING) << "Unable to set the name of another thread to '" << thread_name << "'";
+@@ -326,7 +332,7 @@ void SetThreadName(pthread_t thr, const char* thread_name) {
+ #endif
+ }
+ 
+-void SetThreadName(const char* thread_name) { SetThreadName(pthread_self(), thread_name); }
++void SetThreadName(const char* thread_name) { SetThreadName(GetTid(), thread_name); }
+ 
+ void GetTaskStats(pid_t tid, char* state, int* utime, int* stime, int* task_cpu) {
+   *utime = *stime = *task_cpu = 0;
+diff --git a/libartbase/base/utils.h b/libartbase/base/utils.h
+index fdb7f6650a948e39066ad33dc6b4988d181eaec4..a6ac6e7ff268e8a93d4af06fd609af453c47b9ae 100644
+--- a/libartbase/base/utils.h
++++ b/libartbase/base/utils.h
+@@ -71,7 +71,7 @@ void SetThreadName(const char* thread_name);
+ 
+ // Sets the pthread name of the given thread. The name may be truncated to an
+ // implementation-defined limit. Does nothing if not supported by the OS.
+-void SetThreadName(pthread_t thr, const char* thread_name);
++void SetThreadName(pid_t tid, const char* thread_name);
+ 
+ // Reads data from "/proc/self/task/${tid}/stat".
+ void GetTaskStats(pid_t tid, char* state, int* utime, int* stime, int* task_cpu);
+diff --git a/runtime/thread.cc b/runtime/thread.cc
+index 2fe522c6365efce54e1a1ab92fb7ac94eb7aabb3..887bee366224eebc2e0ebbfa688046a86b2b6ec4 100644
+--- a/runtime/thread.cc
++++ b/runtime/thread.cc
+@@ -1347,7 +1347,7 @@ void Thread::SetThreadName(const char* name) {
+   if (!IsStillStarting() || this == Thread::Current()) {
+     // The RI is documented to do this only in the this == self case, which would avoid the
+     // IsStillStarting() issue below. We instead use a best effort approach.
+-    ::art::SetThreadName(tlsPtr_.pthread_self /* Not necessarily current thread! */, name);
++    ::art::SetThreadName(static_cast<pid_t>(GetTid()) /* Not necessarily current thread! */, name);
+   }  // O.w. this will normally be set when we finish starting. We can rarely fail to set the
+      // pthread name. See TODO in IsStillStarting().
+   Dbg::DdmSendThreadNotification(this, CHUNK_TYPE("THNM"));
+@@ -1494,9 +1494,10 @@ uint64_t Thread::GetCpuMicroTime() const {
+ 
+ uint64_t Thread::GetCpuNanoTime() const {
+ #if defined(__linux__)
+-  clockid_t cpu_clock_id;
+-  pthread_getcpuclockid(tlsPtr_.pthread_self, &cpu_clock_id);
+-  timespec now;
++  // The kernel's per-thread CPU clock id (CPUCLOCK_PERTHREAD_MASK | CPUCLOCK_SCHED), made from the
++  // tid: the pthread may have exited.
++  clockid_t cpu_clock_id = (~static_cast<clockid_t>(GetTid()) * 8) | 6;
++  timespec now = {};
+   clock_gettime(cpu_clock_id, &now);
+   return static_cast<uint64_t>(now.tv_sec) * UINT64_C(1000000000) +
+          static_cast<uint64_t>(now.tv_nsec);
+@@ -4905,9 +4906,10 @@ void Thread::AbortInThis(const std::string& message) {
+   Runtime::Current()->SetAbortMessage(("Caused " + thread_name + " failure : " + message).c_str());
+   // Unlike Runtime::Abort() we do not fflush(nullptr), since we want to send the signal with as
+   // little delay as possible.
+-  int res = pthread_kill(tlsPtr_.pthread_self, SIGABRT);
++  // By tid, the pthread may have exited.
++  int res = tgkill(getpid(), GetTid(), SIGABRT) == 0 ? 0 : errno;
+   if (res != 0) {
+-    LOG(ERROR) << "pthread_kill failed with " << res << " " << strerror(res) << " target was "
++    LOG(ERROR) << "tgkill failed with " << res << " " << strerror(res) << " target was "
+                << tls32_.tid;
+   } else {
+     // Wait for our process to be aborted.

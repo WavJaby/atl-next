@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 26 Dec 2026 16:56:34 +0800
+Subject: [PATCH] art: a native thread may exit attached whatever the libc
+
+bionic builds keep Thread::Current in TLS_SLOT_ART_THREAD_SELF and never
+set pthread_key_self_, so on a device ThreadExitCallback never runs and a
+thread that ends without DetachCurrentThread leaves the process alive.
+Other libcs set the key, and its destructor aborted the process. Create
+the key without a destructor; Thread::Current reads self_tls_ there.
+
+Upstream-Status: Pending
+Patch-Reason: the key and its destructor are created inside libart; no launcher or loader sees them
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ runtime/thread.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/thread.cc b/runtime/thread.cc
+index 8d37d4006aab73868a49af953cd380016177fba0..2fe522c6365efce54e1a1ab92fb7ac94eb7aabb3 100644
+--- a/runtime/thread.cc
++++ b/runtime/thread.cc
+@@ -2482,9 +2482,9 @@ void Thread::Startup() {
+                                          *Locks::thread_suspend_count_lock_);
+   }
+ 
+-  // Allocate a TLS slot.
+-  CHECK_PTHREAD_CALL(pthread_key_create, (&Thread::pthread_key_self_, Thread::ThreadExitCallback),
+-                     "self key");
++  // Allocate a TLS slot. No destructor: with bionic the slot is never set (Init uses
++  // TLS_SLOT_ART_THREAD_SELF), so on a device a native thread may exit while attached.
++  CHECK_PTHREAD_CALL(pthread_key_create, (&Thread::pthread_key_self_, nullptr), "self key");
+ 
+   // Double-check the TLS slot allocation.
+   if (pthread_getspecific(pthread_key_self_) != nullptr) {
