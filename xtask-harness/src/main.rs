@@ -91,6 +91,7 @@ mod system_scan;
 mod test_binary;
 mod test_fonts;
 mod toplevels;
+mod translation_cost;
 mod tree_gate;
 mod ui_module;
 mod vk_driver;
@@ -333,6 +334,10 @@ enum Test {
     ///
     /// Runs on the software driver (`--app-env GALLIUM_DRIVER=llvmpipe`): WSL's d3d12 stores next to nothing. `--break-empty-cache` must turn it red.
     ShaderCache(shader_cache::Args),
+    /// What translation costs, by kind of work (xtask-harness/testdata/translation-cost): one C source of CPU workloads (animation curves, skinning, matrices and culling, small calls, jobs over a lock-free stack) as an arm64 app library under ATL and as a plain program of the host.
+    ///
+    /// The gate compares results only: every workload's checksum equal on both sides. `--break-result` must turn it red. A speed run is for a board: `--pack DIR` builds the APKs and the host program, `--table LOG..` makes the table from what they printed.
+    TranslationCost(translation_cost::Args),
     /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name.
     ForeignLib(foreign_lib::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
@@ -484,6 +489,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::ShaderCache(args),
         } => shader_cache::run(&root, &args),
+        Command::Test {
+            test: Test::TranslationCost(args),
+        } => translation_cost::run(&root, &args),
         Command::Test {
             test: Test::ForeignLib(args),
         } => foreign_lib::run(&root, &args),
@@ -759,6 +767,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Installer(_) => "installer",
             Test::Signing(_) => "signing",
             Test::ShaderCache(_) => "shader-cache",
+            Test::TranslationCost(_) => "translation-cost",
             Test::ForeignLib(_) => "foreign-lib",
             Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",

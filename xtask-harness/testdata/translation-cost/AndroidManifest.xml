@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test translation-cost`: the CPU workloads of src/workloads.c in an arm64 library, one log line each; the window only names the ABI, so nothing draws while they run. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atltranslationcost"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:targetSdkVersion="36" />
+
+    <application android:label="ATL translation cost" android:extractNativeLibs="false">
+        <activity android:name="com.example.atltranslationcost.Main" android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

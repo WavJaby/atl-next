@@ -8,10 +8,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure as check};
+use atl_layout::Layout;
 
+use xtask::build_pool::{self, Class};
 use xtask::prebuilt::{self, Record};
 
-use crate::{cargo_command, cdylib, unit_use};
+use crate::{cargo_command, cdylib, qemu, qemu_spike, unit_use};
 
 /// The release binaries (`<out>/cargo/release/<name>`) as (package, bin name): the broker's helpers and atld (atld_run), binderd (binder.rs), the gates' probes.
 const BINS: [(&str, &str); 11] = [
@@ -167,6 +169,15 @@ impl Products {
         &self.record
     }
 
+    /// Adds the QEMU engine of guest `isa` ([`qemu_engine`]) to the record, so the rows read it with the other products.
+    pub fn with_qemu_engine(mut self, isa: &str, engine: &QemuEngine) -> Self {
+        self.record.insert(engine_key(isa, "so"), &engine.so);
+        self.record.insert(engine_key(isa, "boot"), &engine.boot);
+        self.record
+            .insert(engine_key(isa, "cpuinfo"), &engine.cpuinfo);
+        self
+    }
+
     /// Every file a group built or staged: cargo's outputs, the staged copies and the record's files.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut f: Vec<PathBuf> = BINS.iter().map(|(_, b)| self.release.join(b)).collect();
@@ -309,6 +320,46 @@ pub fn ensure(root: &Path, out: &Path, groups: &[Group]) -> Result<Products> {
         out: out.to_owned(),
         record,
     })
+}
+
+/// The QEMU engine files a translated gate runs with on `host` for guest `isa`: the engine `.so`, the boot executable and the cpuinfo probe (atld_run `with_qemu_engine`).
+pub struct QemuEngine {
+    pub so: PathBuf,
+    pub boot: PathBuf,
+    pub cpuinfo: PathBuf,
+}
+
+fn engine_key(isa: &str, part: &str) -> String {
+    format!("qemu-engine/{isa}/{part}")
+}
+
+/// The engine files of guest `isa` on `host`: the record's in a row (`test --prebuilt`), else built here (the standalone gate). Check's prebuild calls it once, after its cargo grant is released ([`Products::with_qemu_engine`]): it takes its own pool grants, which a held grant refuses (nested admission).
+pub fn qemu_engine(root: &Path, host: &str, isa: &str) -> Result<QemuEngine> {
+    if let Some(record) = prebuilt::installed() {
+        let get = |part: &str| -> Result<PathBuf> {
+            let key = engine_key(isa, part);
+            record.get(&key).map(Path::to_owned).with_context(|| {
+                format!("{key} not in the prebuilt record: check's prebuild builds it (gate_build.rs `qemu_engine`); a gate row runs no cargo")
+            })
+        };
+        return Ok(QemuEngine {
+            so: get("so")?,
+            boot: get("boot")?,
+            cpuinfo: get("cpuinfo")?,
+        });
+    }
+    let b = qemu::plan_on(root, isa, Some(host), None, true)?;
+    qemu::objects(root, &b)?;
+    let dir = b.dir.join("app-engine");
+    let so = {
+        // the engine's cargo is a build: it runs under a grant, as every cargo call does
+        let ws = Layout::of(root)?.workspace().to_owned();
+        let _grant = build_pool::acquire_quiet_stdout(&ws, root, Class::Cargo)?;
+        qemu_spike::engine_so_file(root, &b, &dir)?
+    };
+    let boot = qemu::boot_exe(root, &b, &dir)?;
+    let cpuinfo = qemu::cpuinfo_exe(root, &b, &dir)?;
+    Ok(QemuEngine { so, boot, cpuinfo })
 }
 
 /// atl-property-service's release binary in `out`: the record's in a row, else built here.

@@ -17,19 +17,35 @@ pub fn toolchain(ndk: &Path) -> PathBuf {
     ndk.join("toolchains/llvm/prebuilt/linux-x86_64")
 }
 
-/// The NDK sysroot's lib dir of APK ABI `abi` (libc++_shared.so): `sysroot/usr/lib/<triple>`, the triple the NDK's own `meta/abis.json` names for that ABI -- not the clang triple (armeabi-v7a: `arm-linux-androideabi`, clang `armv7a-linux-androideabi`).
-pub fn sysroot_lib(ndk: &Path, abi: &str) -> Result<PathBuf> {
+/// Field `field` of APK ABI `abi` in the NDK's own `meta/abis.json`.
+fn abi_meta(ndk: &Path, abi: &str, field: &str) -> Result<serde_json::Value> {
     let meta = ndk.join("meta/abis.json");
     let text =
         std::fs::read_to_string(&meta).with_context(|| format!("reading {}", meta.display()))?;
     let abis: serde_json::Value =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", meta.display()))?;
-    let triple = abis
-        .get(abi)
-        .and_then(|a| a.get("triple"))
-        .and_then(|t| t.as_str())
-        .with_context(|| format!("{}: no `triple` for ABI {abi}", meta.display()))?;
+    abis.get(abi)
+        .and_then(|a| a.get(field))
+        .cloned()
+        .with_context(|| format!("{}: no `{field}` for ABI {abi}", meta.display()))
+}
+
+/// The NDK sysroot's lib dir of APK ABI `abi` (libc++_shared.so): `sysroot/usr/lib/<triple>`, the triple the NDK's own `meta/abis.json` names for that ABI -- not the clang triple (armeabi-v7a: `arm-linux-androideabi`, clang `armv7a-linux-androideabi`).
+pub fn sysroot_lib(ndk: &Path, abi: &str) -> Result<PathBuf> {
+    let triple = abi_meta(ndk, abi, "triple")?;
+    let triple = triple
+        .as_str()
+        .context("abis.json: `triple` is no string")?;
     Ok(toolchain(ndk).join("sysroot/usr/lib").join(triple))
+}
+
+/// The lowest API level the NDK builds APK ABI `abi` for (`min_os_version`; riscv64: 37).
+pub fn min_api(ndk: &Path, abi: &str) -> Result<u32> {
+    let level = abi_meta(ndk, abi, "min_os_version")?;
+    let level = level
+        .as_u64()
+        .context("abis.json: `min_os_version` is no number")?;
+    Ok(u32::try_from(level)?)
 }
 
 /// The default NDK root.
@@ -109,7 +125,8 @@ mod tests {
         std::fs::write(
             ndk.join("meta/abis.json"),
             r#"{"armeabi-v7a": {"triple": "arm-linux-androideabi", "llvm_triple": "armv7-none-linux-androideabi"},
-               "arm64-v8a": {"triple": "aarch64-linux-android"}}"#,
+               "arm64-v8a": {"triple": "aarch64-linux-android"},
+               "riscv64": {"triple": "riscv64-linux-android", "min_os_version": 37}}"#,
         )
         .expect("abis.json");
         let lib = |abi| {
@@ -128,6 +145,8 @@ mod tests {
             Path::new("sysroot/usr/lib/aarch64-linux-android")
         );
         assert!(lib("mips").is_err());
+        assert_eq!(min_api(&ndk, "riscv64").expect("riscv64"), 37);
+        assert!(min_api(&ndk, "arm64-v8a").is_err());
         std::fs::remove_dir_all(&ndk).expect("cleanup");
     }
 }

@@ -167,6 +167,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["billing"], true, true),
     Row::new(&["signing-lineage"], true, true),
     Row::new(&["shader-cache"], true, true),
+    // results only: checksums of the CPU workloads, arm64 translated against the build machine's own; no time in it
+    Row::new(&["translation-cost"], true, true),
     Row::new(&["foreign-lib"], true, true),
     // atld on a host with only `lo` and a proxy: its own namespace and its own proxy process
     Row::new(&["host-proxy"], true, true),
@@ -658,6 +660,9 @@ pub fn run(root: &Path, host: &str, out: &Path, gpu_starved_ok: bool) -> Result<
             started.elapsed(),
         )
     };
+    // the translated gate's QEMU engine (gate_build.rs `qemu_engine`): after the grant above, which it cannot hold (it takes its own grants)
+    let engine = gate_build::qemu_engine(root, host, crate::translation_cost::GUEST)?;
+    let built = built.with_qemu_engine(crate::translation_cost::GUEST, &engine);
     let record_file = logs.join(RECORD_FILE);
     built.record().write(&record_file)?;
     let products = built.files();
