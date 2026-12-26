@@ -36,6 +36,7 @@ pub mod objects;
 pub mod overlay;
 pub mod sink;
 pub mod tilt;
+pub mod usage;
 pub mod vsync;
 
 #[cfg(feature = "converter")]
