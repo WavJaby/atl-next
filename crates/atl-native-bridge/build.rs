@@ -215,7 +215,7 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct); libvulkan (engine/vulkan.rs: the proc getters answer guest rows, never host pointers; the instance-level allocator-taking calls forward NULL; a debug create chained into vkCreateInstance is refused, the debug entries are not in libvulkan.map.txt). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
     "xaCreateEngine",
@@ -228,6 +228,12 @@ const PROXY_SHIMS: &[&str] = &[
     "ANativeActivity_hideSoftInput",
     "JNI_GetCreatedJavaVMs",
     "JNI_CreateJavaVM",
+    "vkGetInstanceProcAddr",
+    "vkGetDeviceProcAddr",
+    "vkCreateInstance",
+    "vkDestroyInstance",
+    "vkCreateAndroidSurfaceKHR",
+    "vkDestroySurfaceKHR",
 ];
 /// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `xaCreateEngine` (a [`PROXY_SHIMS`] row; engine/maxal.rs writes the null engine in the guest's word); `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs).
 const ILP32_PROXY_SHIMS: &[&str] = &[
@@ -651,6 +657,8 @@ const PROXY_LIBS: &[(&str, &str)] = &[
     ("libOpenSLES.so", "libOpenSLES"),
     // three functions (xaCreateEngine a refusing shim, engine/maxal.rs) and the XA_IID_* variables
     ("libOpenMAXAL.so", "libOpenMAXAL"),
+    // every map.txt symbol; the prototypes are vulkan.h's (PROTOTYPE_HEADERS), the host side AOSP's libvulkan over the stub HAL (gate_goals `NDK_FRONTS`, `NDK_PROXIED`); the Vulkan shims are in PROXY_SHIMS
+    ("libvulkan.so", "libvulkan"),
     // G6b: every Unity libunity.so NEEDs it; the host side is AOSP's libmediandk (gate_goals `NDK_PROXIED`)
     ("libmediandk.so", "libmediandk"),
     // aaudio-guest-route: Unity FMOD's AAudio output; host side AOSP libaaudio (gate_goals `NDK_FRONTS`, `NDK_PROXIED`)
@@ -729,6 +737,8 @@ const PROTOTYPE_HEADERS: &[&str] = &[
     "SLES/OpenSLES_Android.h",
     // the libOpenMAXAL functions
     "OMXAL/OpenMAXAL.h",
+    // the libvulkan functions and the Android surface (`VK_USE_PLATFORM_ANDROID_KHR`, set in the unit's first line)
+    "vulkan/vulkan.h",
 ];
 /// The NDK headers of the NDK proxies (libandroid, libnativewindow, libjnigraphics: C3; libmediandk: G6b), by include directory relative to the AOSP tree: each directory is an include path of both views, each header is included by the prototype unit and its declarations count (bindings_table `also`).
 /// Every public header of those libraries' NDK surface, so a stub gets a row whenever its prototype exists, not only the ones an app was seen importing (tr-first blocker 2). Left out: `hardware_buffer_aidl.h` and `native_window_aidl.h` (C++ inline helpers over libbinder's Parcel, no function of the proxies' stub lists).
@@ -871,6 +881,7 @@ const PROTOTYPE_INCLUDES: &[&str] = &[
     "frameworks/native/opengl/include",
     "libnativehelper/include_jni",
     "frameworks/wilhelm/include",
+    "external/vulkan-headers/include",
 ];
 /// Env var naming a header force-included into the guest prototype view only: the identity gate's deliberate break.
 const GUEST_INCLUDE_BREAK: &str = "ATL_NB_GL_GUEST_INCLUDE";
@@ -2342,7 +2353,9 @@ fn bindings_table(
     }
 
     let unit = out.join(format!("proxy_prototypes_{}.cc", guest.row.arch));
-    let mut text = String::from("#define EGL_EGLEXT_PROTOTYPES\n#define GL_GLEXT_PROTOTYPES\n");
+    let mut text = String::from(
+        "#define EGL_EGLEXT_PROTOTYPES\n#define GL_GLEXT_PROTOTYPES\n#define VK_USE_PLATFORM_ANDROID_KHR\n",
+    );
     let ndk_headers = NDK_HEADERS.iter().flat_map(|(_, hs)| hs.iter());
     for h in PROTOTYPE_HEADERS.iter().chain(ndk_headers) {
         text.push_str(&format!("#include <{h}>\n"));
@@ -2392,6 +2405,9 @@ fn bindings_table(
     let omxal = up.aosp(OMXAL_DIR);
     also.extend(XA_HEADERS.iter().map(|h| omxal.join(h)));
     buildscript::rerun_if_changed(&omxal);
+    let vulkan = up.aosp("external/vulkan-headers/include/vulkan");
+    headers_under(&vulkan, &mut also)?;
+    buildscript::rerun_if_changed(&vulkan);
     also.push(up.aosp(JNI_HEADER));
     buildscript::rerun_if_changed(&up.aosp(JNI_HEADER));
     let src = Source {
@@ -2434,7 +2450,11 @@ fn bindings_table(
     let mut classes: std::collections::BTreeMap<&str, atl_bridgegen::ilp32::Row> =
         std::collections::BTreeMap::new();
     let mut unclassified = Vec::new();
-    for (_, names) in &lists {
+    for (soname, names) in &lists {
+        // libvulkan on an ILP32 table: its structs have no 32-bit converters (vulkan.md V0), so its rows trap in the route loop below, unclassified
+        if !equal_model && *soname == "libvulkan.so" {
+            continue;
+        }
         for name in names {
             let (Some(g), Some(h)) = (guest_view.functions.get(name), host_ir.functions.get(name))
             else {
@@ -2558,6 +2578,13 @@ fn bindings_table(
             // a `...` prototype refuses before any lane route (`atl_bridgegen::jni::variadic_refusal`)
             if let Route::Refused(why) = route {
                 entries.push((name.clone(), trap(why)));
+                continue;
+            }
+            if !equal_model && *soname == "libvulkan.so" {
+                entries.push((
+                    name.clone(),
+                    trap("pending: ilp32 guest, Vulkan structs not converted (vulkan.md V0)"),
+                ));
                 continue;
             }
             let entry = if ilp32.is_some()

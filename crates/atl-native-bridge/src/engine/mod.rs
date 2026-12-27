@@ -38,6 +38,7 @@ pub mod sles;
 pub mod thread;
 mod va_list;
 pub mod vdso;
+mod vulkan;
 mod window;
 
 use std::path::PathBuf;

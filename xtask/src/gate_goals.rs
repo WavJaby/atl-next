@@ -104,8 +104,8 @@ pub const ANGLE_FRONTS: [&str; 3] = ["libEGL_angle", "libGLESv1_CM_angle", "libG
 pub const EXTRACTOR_PLUGINS: [&str; 3] = ["liboggextractor", "libwavextractor", "libmp4extractor"];
 /// Framework JNI libraries an app loads by name (`System.loadLibrary`): libsoundpool (SoundPool.java:119) and libmedia_jni (MediaPlayer.java:623), built as AOSP's source as-is. Their closures build with them; stage_art links every built `device/<module>/*.so` into the ART lib dir, which atld's LD_LIBRARY_PATH names, so no placement row is needed.
 pub const FRAMEWORK_JNI: [&str; 2] = ["libsoundpool", "libmedia_jni"];
-/// NDK libraries implemented by AOSP's own source as-is on the host: libOpenSLES and libOpenMAXAL (frameworks/wilhelm, one libwilhelm behind both) and libaaudio (frameworks/av/media/libaaudio, legacy AudioStreamTrack path), all over libaudioclient. Staged like [`FRAMEWORK_JNI`]: stage_art links every built `device/<module>/*.so` into the ART lib dir, so an app's `DT_NEEDED libOpenSLES.so` resolves there.
-pub const NDK_FRONTS: [&str; 3] = ["libOpenSLES", "libOpenMAXAL", "libaaudio"];
+/// NDK libraries implemented by AOSP's own source as-is on the host: libOpenSLES and libOpenMAXAL (frameworks/wilhelm, one libwilhelm behind both), libvulkan (frameworks/native/vulkan/libvulkan: the loader over the stub HAL, no driver, so no device) and libaaudio (frameworks/av/media/libaaudio, legacy AudioStreamTrack path), all over libaudioclient. Staged like [`FRAMEWORK_JNI`]: stage_art links every built `device/<module>/*.so` into the ART lib dir, so an app's `DT_NEEDED libOpenSLES.so` resolves there.
+pub const NDK_FRONTS: [&str; 4] = ["libOpenSLES", "libOpenMAXAL", "libvulkan", "libaaudio"];
 /// The platform shared libraries a package may `<uses-library>`: the `java_sdk_library`s of the pinned tree that AOSP's phone product installs (build/make/target/product base_system.mk, media_system.mk, generic_system.mk), by implementation module. atld_run's `platform_rows` places each jar and permission file.
 pub const PLATFORM_LIBRARIES: [&str; 10] = [
     "android.test.base.impl",
@@ -122,8 +122,8 @@ pub const PLATFORM_LIBRARIES: [&str; 10] = [
 /// The native-bridge guest's linker and main executable (NBS modules; `app_process64` = argv[1] of the guest linker, atl-native-bridge engine/mod.rs).
 pub const NB_LINKER: &str = "native_bridge_guest_linker";
 pub const NB_EXE: &str = "native_bridge_guest_app_process";
-/// The guest libraries `app_process64`'s closure needs (its and their `DT_NEEDED`), by module: NBS's guest libc and linker helpers, AOSP's guest libcutils / libutils / liblog (NBS `NATIVE_BRIDGE_ORIG_GUEST_LIBS`), the GL / window proxies (`libnative_bridge_guest_*`, installed under their stems) that route GL calls to the host fronts (GS2), AOSP's guest zlib and libstdc++ (C12: DT_NEEDED of the legacy fixture, not of app_process), and the NDK proxies libandroid, libandroid_runtime, libjnigraphics (C3: DT_NEEDED of the fixtures' asset and bitmap calls) and libmediandk (G6b: DT_NEEDED of every Unity libunity.so), the libOpenMAXAL proxy (a public library WeChat's libwxaudio.so NEEDs), the audio proxies libOpenSLES and libaaudio (Unity FMOD dlopens libaaudio first and fails init without it), the libnativehelper proxy (LN7-1b: a public library, its NDK `AFileDescriptor_*` bound to the ART root's host libnativehelper), and the vdso. libc++.so comes from the runtimes build (runtimes.rs `shared_libcxx`). Installed file names: atld_run `nb_lib_file`.
-pub const NB_GUEST_LIBS: [&str; 26] = [
+/// The guest libraries `app_process64`'s closure needs (its and their `DT_NEEDED`), by module: NBS's guest libc and linker helpers, AOSP's guest libcutils / libutils / liblog (NBS `NATIVE_BRIDGE_ORIG_GUEST_LIBS`), the GL / window proxies (`libnative_bridge_guest_*`, installed under their stems) that route GL calls to the host fronts (GS2), AOSP's guest zlib and libstdc++ (C12: DT_NEEDED of the legacy fixture, not of app_process), and the NDK proxies libandroid, libandroid_runtime, libjnigraphics (C3: DT_NEEDED of the fixtures' asset and bitmap calls) and libmediandk (G6b: DT_NEEDED of every Unity libunity.so), the libOpenMAXAL proxy (a public library WeChat's libwxaudio.so NEEDs), the libvulkan proxy (a public library every arm64 app that links Vulkan NEEDs: YouTube dies in onCreate without it), the audio proxies libOpenSLES and libaaudio (Unity FMOD dlopens libaaudio first and fails init without it), the libnativehelper proxy (LN7-1b: a public library, its NDK `AFileDescriptor_*` bound to the ART root's host libnativehelper), and the vdso. libc++.so comes from the runtimes build (runtimes.rs `shared_libcxx`). Installed file names: atld_run `nb_lib_file`.
+pub const NB_GUEST_LIBS: [&str; 27] = [
     "libnative_bridge_guest_libc",
     "libm",
     "libdl",
@@ -146,6 +146,7 @@ pub const NB_GUEST_LIBS: [&str; 26] = [
     "libnative_bridge_guest_libjnigraphics",
     "libnative_bridge_guest_libOpenSLES",
     "libnative_bridge_guest_libOpenMAXAL",
+    "libnative_bridge_guest_libvulkan",
     "libnative_bridge_guest_libaaudio",
     "libnative_bridge_guest_libmediandk",
     "libnative_bridge_guest_libnativehelper",
@@ -303,12 +304,13 @@ fn instrument_gate() -> Goals {
 }
 
 /// The NDK libraries with guest proxies (C3): the NativeBridge core loads their host side from SYSTEM_LIB (bindings.rs `Host::System`), atld_run places it there, and the `gl-proxies` step checks them beside the GL fronts.
-pub const NDK_PROXIED: [&str; 6] = [
+pub const NDK_PROXIED: [&str; 7] = [
     "libandroid",
     "libjnigraphics",
     "libmediandk",
     "libOpenSLES",
     "libOpenMAXAL",
+    "libvulkan",
     "libaaudio",
 ];
 

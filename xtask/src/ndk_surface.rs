@@ -111,6 +111,10 @@ pub const FRONT_SCRIPTS: &[(&str, &str)] = &[
         "frameworks/wilhelm/src/libOpenMAXAL.map.txt",
     ),
     (
+        "libvulkan",
+        "frameworks/native/vulkan/libvulkan/libvulkan.map.txt",
+    ),
+    (
         "libaaudio",
         "frameworks/av/media/libaaudio/src/libaaudio.map.txt",
     ),

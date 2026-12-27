@@ -19,6 +19,8 @@ const GL_LIBS: &[&str] = &[
     "libGLESv1_CM.so",
     "libEGL.so",
 ];
+/// libvulkan's rows: answered by vkGetInstanceProcAddr / vkGetDeviceProcAddr only (engine/vulkan.rs), never by eglGetProcAddress.
+pub(super) const VK_LIB: &str = "libvulkan.so";
 /// Named-trap slots: one per distinct name a fallback trapped. Past them the lookup aborts naming the name; each slot is one pool thunk, the pool holds about 2k free after init (`qemu/place.rs`).
 const NAMED_TRAPS: usize = 32;
 
@@ -34,7 +36,7 @@ static ROWS: Mutex<BTreeMap<(String, String), Row>> = Mutex::new(BTreeMap::new()
 
 /// Records the exported entry of row (`lib`, `name`): the address a guest import of it resolves to. The intercept reports it for the entry before the stub (`INIT_INTERCEPTABLE_STUB_FUNCTION` calls twice); the QEMU gate reports its rows the same way.
 pub fn note_exported(lib: &str, name: &str, exported: usize) {
-    if !GL_LIBS.contains(&lib) {
+    if !GL_LIBS.contains(&lib) && lib != VK_LIB {
         return;
     }
     if let Ok(mut rows) = ROWS.lock() {
@@ -46,7 +48,7 @@ pub fn note_exported(lib: &str, name: &str, exported: usize) {
 
 /// Records the host address row (`lib`, `name`)'s stub is bound to, after the bind succeeded.
 pub fn note_bound(lib: &str, name: &str, host: usize) {
-    if !GL_LIBS.contains(&lib) {
+    if !GL_LIBS.contains(&lib) && lib != VK_LIB {
         return;
     }
     if let Ok(mut rows) = ROWS.lock() {
@@ -58,8 +60,17 @@ pub fn note_bound(lib: &str, name: &str, host: usize) {
 
 /// The address `name` answers from its row: the exported entry of the first of [`GL_LIBS`] holding it bound.
 fn row_address(name: &str) -> Option<usize> {
+    row_address_in(GL_LIBS, name)
+}
+
+/// The guest address of libvulkan's row `name` (vkGetInstanceProcAddr's answer); None for a name with no bound row.
+pub(super) fn vk_row_address(name: &str) -> Option<usize> {
+    row_address_in(&[VK_LIB], name)
+}
+
+fn row_address_in(libs: &[&str], name: &str) -> Option<usize> {
     let rows = ROWS.lock().ok()?;
-    GL_LIBS.iter().find_map(|lib| {
+    libs.iter().find_map(|lib| {
         let row = rows.get(&((*lib).to_owned(), name.to_owned()))?;
         let host = row.host.filter(|_| row.exported != 0)?;
         // deliberate break (`--features break-egl_raw`): the host's own address, which the guest would run on its guest FS
