@@ -3064,13 +3064,12 @@ mod tests {
         use crate::host_art::staged_public_list;
         // atl-bionic linker.rs PUBLIC_SONAMES' public names; not a dependency: the crate would put a second bionic state in the test binary
         const MAPPED: [&str; 4] = ["libc.so", "libdl.so", "libm.so", "libstdc++.so"];
-        const U1_MISSES: [&str; 9] = [
+        const U1_MISSES: [&str; 8] = [
             "libamidi.so",
             "libc.so",
             "libcamera2ndk.so",
             "libdl.so",
             "libm.so",
-            "libOpenMAXAL.so",
             "libRS.so",
             "libstdc++.so",
             "libwebviewchromium_plat_support.so",

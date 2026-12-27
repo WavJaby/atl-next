@@ -107,6 +107,10 @@ pub fn script(map: &str) -> Result<Surface> {
 pub const FRONT_SCRIPTS: &[(&str, &str)] = &[
     ("libOpenSLES", "frameworks/wilhelm/src/libOpenSLES.map.txt"),
     (
+        "libOpenMAXAL",
+        "frameworks/wilhelm/src/libOpenMAXAL.map.txt",
+    ),
+    (
         "libaaudio",
         "frameworks/av/media/libaaudio/src/libaaudio.map.txt",
     ),

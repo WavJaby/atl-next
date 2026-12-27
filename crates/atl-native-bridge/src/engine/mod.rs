@@ -21,6 +21,7 @@ pub mod image;
 mod intercepts;
 pub mod jni;
 mod jni_copies;
+mod maxal;
 mod native_activity;
 mod ndk;
 mod netdb;
