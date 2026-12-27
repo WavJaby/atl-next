@@ -215,14 +215,18 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
     "eglGetProcAddress",
     "android_getaddrinfofornetwork",
+    "JNI_GetCreatedJavaVMs",
+    "JNI_CreateJavaVM",
 ];
 /// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle).
 const ILP32_PROXY_SHIMS: &[&str] = &[
+    "JNI_GetCreatedJavaVMs",
+    "JNI_CreateJavaVM",
     "android_getaddrinfofornetwork",
     "ANativeWindow_lock",
     "ANativeWindow_unlockAndPost",
@@ -695,6 +699,8 @@ const HANDLE_TYPEDEFS: &[(&str, &str)] = &[
 ];
 /// The prototypes of the proxy libraries: EGL and the GLES 1.x / 2.x / 3.x headers with their extensions (AOSP's Khronos headers), parsed once per view.
 const PROTOTYPE_HEADERS: &[&str] = &[
+    // libnativehelper's invocation API (JNI_GetCreatedJavaVMs, JNI_CreateJavaVM, JNI_GetDefaultJavaVMInitArgs): its prototypes, the only free functions jni.h declares
+    "jni.h",
     "EGL/egl.h",
     "EGL/eglext.h",
     "GLES/gl.h",
@@ -1910,6 +1916,21 @@ const ILP32_WORD_ARRAYS_TRAPPED: &[(&str, usize, &str)] = &[
         4,
         "multinetwork.h: an addrinfo list, the libc converter's",
     ),
+    (
+        "JNI_GetCreatedJavaVMs",
+        0,
+        "jni.h: JavaVM** out array, the guest VM written by the shim (engine/jni.rs)",
+    ),
+    (
+        "JNI_CreateJavaVM",
+        0,
+        "jni.h: JavaVM** out slot; the shim never writes it (engine/jni.rs)",
+    ),
+    (
+        "JNI_CreateJavaVM",
+        1,
+        "jni.h: JNIEnv** out slot; the shim never writes it (engine/jni.rs)",
+    ),
 ];
 
 /// An ILP32 converted row's lane maps and its lanes literal ([`ilp32_maps`]).
@@ -2339,6 +2360,8 @@ fn bindings_table(
     let sles = up.aosp(SLES_DIR);
     also.extend(SL_HEADERS.iter().map(|h| sles.join(h)));
     buildscript::rerun_if_changed(&sles);
+    also.push(up.aosp(JNI_HEADER));
+    buildscript::rerun_if_changed(&up.aosp(JNI_HEADER));
     let src = Source {
         path: &unit,
         lang: Lang::Cxx,

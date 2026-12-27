@@ -71,6 +71,9 @@ const KINDS: [&str; 6] = [
 /// The other libraries: the package context's loader, and the loader without a library path.
 const OTHERS: [&str; 2] = ["context", "bare"];
 
+/// atl_foreign.c's invocation report as ART answers (java_vm_ext.cc): one vm, the caller's own; a zero-size buffer gets count 0; a second VM is JNI_ERR (-1), 1.1 JNI_EVERSION (-3), default args JNI_ERR.
+const INVOCATION: &str = "rc=0 count=1 own=1 past=1 zero-rc=0 zero-count=0 zero-kept=1 second=-1 outs-kept=1 version-1.1=-3 defaults=-1";
+
 /// The text after `AtlForeignLib: <what>` on its log line.
 fn answer<'a>(log: &'a str, what: &str) -> Option<&'a str> {
     let key = format!("AtlForeignLib: {what}");
@@ -85,6 +88,10 @@ fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
         "the owner's library is found in its APK".to_owned(),
         answer(log, "library ") == Some(&format!("{apk}!/lib/{abi}/{LIB}")),
     )];
+    rows.push((
+        "libnativehelper's invocation API answers as ART's".to_owned(),
+        answer(log, "invocation: ") == Some(INVOCATION),
+    ));
     let loads = ["stored context".to_owned(), "extracted bare".to_owned()]
         .into_iter()
         .chain(
@@ -155,6 +162,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 .args(jni_fixture::CFLAGS)
                 .arg(root.join(FIXTURE).join("atl_foreign.c"))
                 .arg(format!("-Wl,-soname,{name}"))
+                .arg("-ldl")
                 .arg("-o")
                 .arg(&lib),
             "NDK clang foreign library",
@@ -259,6 +267,7 @@ mod tests {
     /// The caller's lines of a good arm64 run.
     const GOOD: &str = r#"library owner.apk!/lib/arm64-v8a/libatlforeign-bare.so
 stored context: value 4711
+invocation: rc=0 count=1 own=1 past=1 zero-rc=0 zero-count=0 zero-kept=1 second=-1 outs-kept=1 version-1.1=-3 defaults=-1
 stored path: value 4711
 stored dex: value 4711
 stored last: value 4711

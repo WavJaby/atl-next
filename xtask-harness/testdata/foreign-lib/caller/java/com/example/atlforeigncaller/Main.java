@@ -42,6 +42,7 @@ public class Main extends Activity {
             Log.i(TAG, "library " + found);
             String stored = found.substring(0, found.lastIndexOf('/'));
             run("stored context", context.getClassLoader(), "atlforeign-context");
+            Log.i(TAG, "invocation: " + context.getClassLoader().loadClass(OWNER + ".Lib").getMethod("invocation").invoke(null));
             loaders("stored", apk, stored);
             loaders("extracted", apk, extracted(apk, stored));
             run("stored compressed", new PathClassLoader(apk, stored, BOOT), deflated(found));

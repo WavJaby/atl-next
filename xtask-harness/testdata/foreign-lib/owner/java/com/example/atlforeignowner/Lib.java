@@ -16,4 +16,7 @@ public final class Lib {
     }
 
     private static native int value();
+
+    /** What libnativehelper's invocation API answers this process (atl_foreign.c); after a `load`. */
+    public static native String invocation();
 }
