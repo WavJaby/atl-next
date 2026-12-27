@@ -10,7 +10,7 @@ use atl_engine_api::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::engine::Down;
 use crate::engine::Engine as _;
 use crate::engine::bindings::QEMU_THUNKS as THUNKS;
-use crate::engine::dispatch::{TARGETS, down_params, down_ret};
+use crate::engine::dispatch::{HOST, TARGETS, down_params, down_ret, stack_words};
 use crate::engine::image::{Image, write_sealed};
 use crate::engine::objects::{Class, Sig};
 
@@ -155,6 +155,9 @@ pub(in crate::engine) struct DownSlot {
     pub(in crate::engine) target: usize,
     pub(in crate::engine) kind: Down,
     pub(in crate::engine) params: Box<[Class]>,
+    /// stack words the arguments take on the host's side and on the guest's
+    pub(in crate::engine) host_stack: usize,
+    pub(in crate::engine) guest_stack: usize,
     pub(in crate::engine) ret: u8,
 }
 
@@ -174,6 +177,8 @@ pub fn down(target: usize, kind: Down, shorty: Option<&[u8]>) -> Result<usize, S
     let slot: &'static DownSlot = Box::leak(Box::new(DownSlot {
         target,
         kind,
+        host_stack: stack_words(&params, HOST),
+        guest_stack: stack_words(&params, super::arch().rules()),
         params: params.into_boxed_slice(),
         ret: down_ret(shorty),
     }));

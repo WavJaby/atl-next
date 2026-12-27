@@ -4,15 +4,15 @@
 
 use std::fmt::Write;
 
-use crate::down::{
-    DownBackend, FP_AT, HOST_STACK_WORDS, HostAbi, LANES, RET_AT, STACK_AT, zeroed_offsets,
-};
+use crate::down::{DownBackend, FP_REGS, HostAbi};
 
-/// LP64D integer argument registers a0..a7, all stored into `regs`.
+/// LP64D integer argument registers a0..a7, all stored.
 const INT_REGS: usize = 8;
 
-/// The entry's frame: the lanes, then saved s0 and ra; a multiple of 16 (psABI stack alignment).
-const FRAME: usize = LANES + 16;
+/// Bytes of the stored argument registers: a0..a7, then fa0..fa7.
+const REGS: usize = 8 * (INT_REGS + FP_REGS);
+/// The entry's frame: the registers, then saved s0 and ra; a multiple of 16 (psABI stack alignment).
+const FRAME: usize = REGS + 16;
 const _: () = assert!(FRAME.is_multiple_of(16));
 
 /// The shell template, then the entry's label: `t1` = the shell's own address, so the literals are `16(t1)` / `24(t1)`; `t1` then carries the slot pointer into the entry.
@@ -45,40 +45,32 @@ pub const DOWN: DownBackend = DownBackend {
     entries_asm: down_entries_asm,
 };
 
-/// Assembly for the down-shell template and entry. The template (`atl_nb_down_shell`, down.rs [`crate::down::SHELL_LEN`] bytes) is `auipc t1, 0; ld t0, 16(t1); ld t1, 24(t1); jr t0`, then the literals entry (+16) and slot (+24): PC-relative, so a copy anywhere works (after an instruction-cache flush). The entry builds the call's lanes on its frame (regs[0..8] = a0..a7, fp[0..8] = fa0..fa7 as stored by `fsd`, stack[0..8] = the eight words at the caller's sp, every other word 0), calls `atl_nb_down_dispatch(slot, lanes)`, and returns a0 = lanes.ret[0], fa0 = lanes.fp[0]. Uses t0, t1 and its frame; s0 (frame pointer = the caller's sp) and ra are saved and restored. `drop_stack` / `swap_v`: the breaks (down.rs [`DownBackend::entries_asm`]).
+/// Assembly for the down-shell template and entry. The template (`atl_nb_down_shell`, down.rs [`crate::down::SHELL_LEN`] bytes) is `auipc t1, 0; ld t0, 16(t1); ld t1, 24(t1); jr t0`, then the literals entry (+16) and slot (+24): PC-relative, so a copy anywhere works (after an instruction-cache flush). The entry stores a0..a7, then fa0..fa7 (`fsd`) on its frame and calls `atl_nb_down_dispatch(slot, frame, stack)`, stack = the caller's sp, where its stack arguments start; the answer is already in a0 and fa0 (psABI: a struct of one integer and one fp member). Uses t0, t1 and its frame; s0 (frame pointer = the caller's sp) and ra are saved and restored. `drop_stack` / `swap_v`: the breaks (down.rs [`DownBackend::entries_asm`]).
 pub fn down_entries_asm(drop_stack: bool, swap_v: bool) -> String {
     let mut s = String::from(TEMPLATE);
     write!(
         s,
-        "atl_nb_down_entry:\n    addi sp, sp, -{FRAME}\n    sd ra, {}(sp)\n    sd s0, {LANES}(sp)\n    addi s0, sp, {FRAME}\n",
-        LANES + 8
+        "atl_nb_down_entry:\n    addi sp, sp, -{FRAME}\n    sd ra, {}(sp)\n    sd s0, {REGS}(sp)\n    addi s0, sp, {FRAME}\n",
+        REGS + 8
     )
     .expect("writing to a String");
     for i in 0..INT_REGS {
         writeln!(s, "    sd a{i}, {}(sp)", 8 * i).expect("writing to a String");
     }
-    for at in zeroed_offsets(INT_REGS) {
-        writeln!(s, "    sd zero, {at}(sp)").expect("writing to a String");
-    }
-    for i in 0..8 {
+    for i in 0..FP_REGS {
         let src = if swap_v && i < 2 { 1 - i } else { i };
-        writeln!(s, "    fsd fa{src}, {}(sp)", FP_AT + 8 * i).expect("writing to a String");
+        writeln!(s, "    fsd fa{src}, {}(sp)", 8 * (INT_REGS + i)).expect("writing to a String");
     }
     // the caller's first stack argument is at its sp (= s0); `drop_stack` starts one word later
-    let first = 8 * usize::from(drop_stack);
-    for i in 0..HOST_STACK_WORDS {
-        writeln!(
-            s,
-            "    ld t0, {}(s0)\n    sd t0, {}(sp)",
-            first + 8 * i,
-            STACK_AT + 8 * i
-        )
-        .expect("writing to a String");
-    }
+    let stack = if drop_stack {
+        "addi a2, s0, 8"
+    } else {
+        "mv a2, s0"
+    };
     write!(
         s,
-        "    mv a0, t1\n    mv a1, sp\n    call atl_nb_down_dispatch\n    ld a0, {RET_AT}(sp)\n    fld fa0, {FP_AT}(sp)\n    ld s0, {LANES}(sp)\n    ld ra, {}(sp)\n    addi sp, sp, {FRAME}\n    ret\n.option pop\n",
-        LANES + 8
+        "    mv a0, t1\n    mv a1, sp\n    {stack}\n    call atl_nb_down_dispatch\n    ld s0, {REGS}(sp)\n    ld ra, {}(sp)\n    addi sp, sp, {FRAME}\n    ret\n.option pop\n",
+        REGS + 8
     )
     .expect("writing to a String");
     s
@@ -88,7 +80,7 @@ pub fn down_entries_asm(drop_stack: bool, swap_v: bool) -> String {
 mod tests {
     use super::*;
 
-    /// No break: the whole text, written out by hand from the psABI and the 4.0 `atl_lanes` layout (regs at 0, fp at 128, stack at 256, ret at 384, 400 bytes; frame 416 with s0 at 400, ra at 408); the template's literals at +16 / +24 = four 4-byte instructions past `auipc`'s own address. Expected text is a literal, never the emitter's output.
+    /// No break: the whole text, written out by hand from the psABI (a0..a7 at 0, fa0..fa7 at 64, s0 at 128, ra at 136, frame 144; the first stack argument at the caller's sp = s0); the template's literals at +16 / +24 = four 4-byte instructions past `auipc`'s own address. Expected text is a literal, never the emitter's output.
     #[test]
     fn template_and_entry_are_the_psabi_sequence() {
         let want = "\
@@ -107,10 +99,10 @@ atl_nb_down_shell:
     .quad 0
 atl_nb_down_shell_end:
 atl_nb_down_entry:
-    addi sp, sp, -416
-    sd ra, 408(sp)
-    sd s0, 400(sp)
-    addi s0, sp, 416
+    addi sp, sp, -144
+    sd ra, 136(sp)
+    sd s0, 128(sp)
+    addi s0, sp, 144
     sd a0, 0(sp)
     sd a1, 8(sp)
     sd a2, 16(sp)
@@ -119,72 +111,21 @@ atl_nb_down_entry:
     sd a5, 40(sp)
     sd a6, 48(sp)
     sd a7, 56(sp)
-    sd zero, 64(sp)
-    sd zero, 72(sp)
-    sd zero, 80(sp)
-    sd zero, 88(sp)
-    sd zero, 96(sp)
-    sd zero, 104(sp)
-    sd zero, 112(sp)
-    sd zero, 120(sp)
-    sd zero, 192(sp)
-    sd zero, 200(sp)
-    sd zero, 208(sp)
-    sd zero, 216(sp)
-    sd zero, 224(sp)
-    sd zero, 232(sp)
-    sd zero, 240(sp)
-    sd zero, 248(sp)
-    sd zero, 384(sp)
-    sd zero, 392(sp)
-    fsd fa0, 128(sp)
-    fsd fa1, 136(sp)
-    fsd fa2, 144(sp)
-    fsd fa3, 152(sp)
-    fsd fa4, 160(sp)
-    fsd fa5, 168(sp)
-    fsd fa6, 176(sp)
-    fsd fa7, 184(sp)
-    ld t0, 0(s0)
-    sd t0, 256(sp)
-    ld t0, 8(s0)
-    sd t0, 264(sp)
-    ld t0, 16(s0)
-    sd t0, 272(sp)
-    ld t0, 24(s0)
-    sd t0, 280(sp)
-    ld t0, 32(s0)
-    sd t0, 288(sp)
-    ld t0, 40(s0)
-    sd t0, 296(sp)
-    ld t0, 48(s0)
-    sd t0, 304(sp)
-    ld t0, 56(s0)
-    sd t0, 312(sp)
-    ld t0, 64(s0)
-    sd t0, 320(sp)
-    ld t0, 72(s0)
-    sd t0, 328(sp)
-    ld t0, 80(s0)
-    sd t0, 336(sp)
-    ld t0, 88(s0)
-    sd t0, 344(sp)
-    ld t0, 96(s0)
-    sd t0, 352(sp)
-    ld t0, 104(s0)
-    sd t0, 360(sp)
-    ld t0, 112(s0)
-    sd t0, 368(sp)
-    ld t0, 120(s0)
-    sd t0, 376(sp)
+    fsd fa0, 64(sp)
+    fsd fa1, 72(sp)
+    fsd fa2, 80(sp)
+    fsd fa3, 88(sp)
+    fsd fa4, 96(sp)
+    fsd fa5, 104(sp)
+    fsd fa6, 112(sp)
+    fsd fa7, 120(sp)
     mv a0, t1
     mv a1, sp
+    mv a2, s0
     call atl_nb_down_dispatch
-    ld a0, 384(sp)
-    fld fa0, 128(sp)
-    ld s0, 400(sp)
-    ld ra, 408(sp)
-    addi sp, sp, 416
+    ld s0, 128(sp)
+    ld ra, 136(sp)
+    addi sp, sp, 144
     ret
 .option pop
 ";
@@ -195,8 +136,8 @@ atl_nb_down_entry:
     #[test]
     fn breaks_move_one_lane_each() {
         let d = down_entries_asm(true, false);
-        assert!(d.contains("    ld t0, 8(s0)\n    sd t0, 256(sp)\n"));
+        assert!(d.contains("    mv a1, sp\n    addi a2, s0, 8\n    call"));
         let v = down_entries_asm(false, true);
-        assert!(v.contains("    fsd fa1, 128(sp)\n    fsd fa0, 136(sp)\n"));
+        assert!(v.contains("    fsd fa1, 64(sp)\n    fsd fa0, 72(sp)\n"));
     }
 }

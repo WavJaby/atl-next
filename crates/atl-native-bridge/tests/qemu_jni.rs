@@ -3,7 +3,7 @@
 //! The fake records what each call got and answers with spec values: GetVersion gives JNI_VERSION_1_6 (jni.h), CallStaticIntMethod(a, b) gives a * 10 + b, so a swapped pair shows as 32, not 23. Each `...` call reaches its `...A` slot (the route the engine places by the method's shorty): the fake checks every jvalue against fixture.c's argument list and answers its EXPECT value.
 //! Driver: run without `ATL_QJ_CASE`, it first runs each refusal case in a child process (QEMU starts once per process), then the plain case in this process. A refusal case must abort by name: SIGABRT and its message on stderr.
 //! Env (xtask qemu_jni.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_NB_BOOT (the engine boot executable, crates/atl-qemu-boot), ATL_NB_JNIEXE (fixture.c, PIE), ATL_NB_LINKER, ATL_NB_VDSO (the arm64 NB images; `<nb>/libnative_bridge_guest_libc` among the guest library directories).
-//! Checks: (s) started; (v) GetVersion returned JNI_VERSION_1_6; (e) all 11 calls reached the fake, each with the host env it was given; (c) FindClass and GetStaticMethodID got the names and the handles they issued, CallStaticIntMethod's `...A` got (cls, mid, 2, 3), and the fixture got 23; (j) GetJavaVM, a special with its own host thunk, returned the guest vm of the fake vm; (t) NewStringUTF and GetStringUTFChars round-tripped "abc"; (d) SetDoubleField got 2.5, CallStaticDoubleMethod's `...A` got its ten jvalues and returned DOUBLE_EXPECT; (f) CallStaticFloatMethod's `...A` got 7 and returned FLOAT_EXPECT; (a) glibc atof, bound with result class Fp, returned ATOF_EXPECT in v0; (p) glibc snprintf, bound through `qemu::bind` and called from the guest with a double vararg, wrote SNPRINTF_EXPECT (the `%al` row); (V) CallStaticDoubleMethodV, CallLongMethodV, CallNonvirtualIntMethodV and NewObjectV with 19 mixed arguments through a guest va_list reached the `...A` slots with each jvalue right, and their results came back; CallStaticDoubleMethod with the same 19 arguments as `...` reached its `...A` slot with each jvalue right, and its result came back; (r) a reserved slot, (l) a va_list entry with no shorty source, (g) a forged id past the table: each refused by name. Q6-4 down calls, each through `qemu::down` with the host env or vm: (o) JNI_OnLoad returned JNI_VERSION_1_6 and got the guest vm and the reserved pointer; (m) nativeMix (14 arguments, a double result) got the guest env and class and returned MIX_EXPECT; (x) nativeScale (a float result) got the guest env and class and returned SCALE_EXPECT; (n) 3,000 down shells are made and the 1st, 1,025th and last return their own answers (growable shells; break `down_cap` = the retired 1,024 pool turns it red); (R) a down call of 15 integers is refused by name in its child.
+//! Checks: (s) started; (v) GetVersion returned JNI_VERSION_1_6; (e) all 11 calls reached the fake, each with the host env it was given; (c) FindClass and GetStaticMethodID got the names and the handles they issued, CallStaticIntMethod's `...A` got (cls, mid, 2, 3), and the fixture got 23; (j) GetJavaVM, a special with its own host thunk, returned the guest vm of the fake vm; (t) NewStringUTF and GetStringUTFChars round-tripped "abc"; (d) SetDoubleField got 2.5, CallStaticDoubleMethod's `...A` got its ten jvalues and returned DOUBLE_EXPECT; (f) CallStaticFloatMethod's `...A` got 7 and returned FLOAT_EXPECT; (a) glibc atof, bound with result class Fp, returned ATOF_EXPECT in v0; (p) glibc snprintf, bound through `qemu::bind` and called from the guest with a double vararg, wrote SNPRINTF_EXPECT (the `%al` row); (V) CallStaticDoubleMethodV, CallLongMethodV, CallNonvirtualIntMethodV and NewObjectV with 19 mixed arguments through a guest va_list reached the `...A` slots with each jvalue right, and their results came back; CallStaticDoubleMethod with the same 19 arguments as `...` reached its `...A` slot with each jvalue right, and its result came back; (r) a reserved slot, (l) a va_list entry with no shorty source, (g) a forged id past the table: each refused by name. Q6-4 down calls, each through `qemu::down` with the host env or vm: (o) JNI_OnLoad returned JNI_VERSION_1_6 and got the guest vm and the reserved pointer; (m) nativeMix (14 arguments, a double result) got the guest env and class and returned MIX_EXPECT; (x) nativeScale (a float result) got the guest env and class and returned SCALE_EXPECT; (n) 3,000 down shells are made and the 1st, 1,025th and last return their own answers (growable shells; break `down_cap` = the retired 1,024 pool turns it red); (W) down calls of 24 to 269 arguments, each argument as the guest recorded it.
 //! Output: `qemu-jni: (x) ok` per check, `(x) FAIL <why>` otherwise, exit 0 when all pass.
 #![expect(
     clippy::disallowed_types,
@@ -183,14 +183,8 @@ static STR_CHARS: &[u8] = b"abc\0";
 const REFUSE_RESERVED: i64 = 1;
 const REFUSE_VALIST: i64 = 2;
 const REFUSE_FORGED: i64 = 3;
-/// The R-1 case (`downstack`): not a fixture value; its child refuses a down call of `R1_INTS` integers before the guest runs it.
-const REFUSE_DOWN_STACK: i64 = 4;
 /// REFUSE_TABLE_WRITE (fixture.c): the guest writes a slot of its env function table, which is read-only.
 const REFUSE_TABLE_WRITE: i64 = 5;
-/// AAPCS64's integer argument registers x0..x7 (LP64D's a0..a7): the words a call places before its stack.
-const INT_ARG_REGS: usize = 8;
-/// The first count whose stack words (`R1_INTS - INT_ARG_REGS`) exceed the 16-word lane window on LP64D and AAPCS64; SysV (six registers) overflows at 23 already, so one count serves all three hosts. `R1Fn` and the call in the `downstack` branch take this many words: keep them in step.
-const R1_INTS: usize = INT_ARG_REGS + atl_engine_api::LANE_STACK + 1;
 /// The refusal cases: name (`ATL_QJ_CASE`), the check letter, the value `qj_run` takes for it, the signal the child dies of, and the words its stderr must carry (empty: none).
 const CASES: &[(&str, char, i64, i32, &str)] = &[
     (
@@ -213,13 +207,6 @@ const CASES: &[(&str, char, i64, i32, &str)] = &[
         REFUSE_FORGED,
         libc::SIGABRT,
         "past the JNINativeInterface table",
-    ),
-    (
-        "downstack",
-        'R',
-        REFUSE_DOWN_STACK,
-        libc::SIGABRT,
-        "more stack words than the lane image carries",
     ),
     ("tablewrite", 'w', REFUSE_TABLE_WRITE, libc::SIGSEGV, ""),
 ];
@@ -283,6 +270,9 @@ struct Expected {
     on_load: u64,
     mix: u64,
     scale: u64,
+    /// check (W): its functions, in [`wide_calls`]' order, and the array they record in
+    wide: [u64; 4],
+    wide_seen: u64,
 }
 static EXPECTED: OnceLock<Expected> = OnceLock::new();
 
@@ -372,6 +362,13 @@ fn expected(exe: &Path) -> Result<Expected, String> {
         on_load: address(ON_LOAD)?,
         mix: address(MIX)?,
         scale: address(SCALE)?,
+        wide: [
+            address("nativeWide24")?,
+            address("nativeWide25")?,
+            address("nativeWide39")?,
+            address("wide269")?,
+        ],
+        wide_seen: address("qj_wide")?,
     })
 }
 
@@ -380,38 +377,146 @@ fn bind_down(addr: u64, bias: u64, kind: Down, shorty: Option<&[u8]>) -> usize {
     qemu::down(bias.wrapping_add(addr) as usize, kind, shorty).expect("a free down shell")
 }
 
-/// The C prototypes of the down calls: JNI_OnLoad(JavaVM*, void*); nativeMix(JNIEnv*, jclass, then its 12 parameters); nativeScale(JNIEnv*, jclass, jfloat, jint); the R-1 call of 1 result and R1_INTS integers.
+/// The C prototypes of the down calls: JNI_OnLoad(JavaVM*, void*); nativeMix(JNIEnv*, jclass, then its 12 parameters); nativeScale(JNIEnv*, jclass, jfloat, jint).
 type OnLoadFn = extern "C" fn(usize, usize) -> i32;
 type MixFn =
     extern "C" fn(usize, usize, i32, f64, i64, i32, f64, i64, i32, f64, i64, i32, f64, i64) -> f64;
 type ScaleFn = extern "C" fn(usize, usize, f32, i32) -> f32;
-type R1Fn = extern "C" fn(
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-) -> usize;
+
+/// Check (W)'s arguments in order: argument k of each class has a value no other argument has, and [`Args::seen`] keeps the 64 bits fixture.c's recorder must hold for it.
+#[derive(Default)]
+struct Args {
+    seen: Vec<i64>,
+    /// the shorty letters of the arguments taken
+    letters: Vec<u8>,
+    /// a JNI method's env and class, last first
+    fixed: Vec<usize>,
+}
+
+impl Args {
+    /// The next of `fixed`, which the recorder leaves out.
+    fn p(&mut self) -> usize {
+        self.fixed.pop().unwrap_or_default()
+    }
+    fn take(&mut self, letter: u8, bits: i64) -> i64 {
+        self.letters.push(letter);
+        self.seen.push(bits);
+        self.seen.len() as i64
+    }
+    /// both halves of the word set
+    fn j(&mut self) -> i64 {
+        let v = (self.seen.len() as i64 + 1) * 0x1_0000_0001;
+        self.take(b'J', v);
+        v
+    }
+    /// negative: the guest must extend it itself
+    fn i(&mut self) -> i32 {
+        let v = -(self.seen.len() as i32) - 1;
+        self.take(b'I', i64::from(v));
+        v
+    }
+    fn d(&mut self) -> f64 {
+        let v = self.seen.len() as f64 + 0.5;
+        self.take(b'D', v.to_bits() as i64);
+        v
+    }
+    fn f(&mut self) -> f32 {
+        let v = self.seen.len() as f32 + 0.25;
+        self.take(b'F', i64::from(v.to_bits()));
+        v
+    }
+}
+
+/// The C type of an [`Args`] method's letter.
+macro_rules! arg_type {
+    (p) => {
+        usize
+    };
+    (j) => {
+        i64
+    };
+    (d) => {
+        f64
+    };
+    (i) => {
+        i32
+    };
+    (f) => {
+        f32
+    };
+}
+
+/// Calls `$entry` with the [`Args`] `$a`, one of its methods per letter: the first list, the second four times over per `.`, the third. The letters are the C prototype too, so the call and the shorty `$a` collects cannot differ. A dry pass with `$entry` 0 only fills `$a`.
+macro_rules! wide_call {
+    ($entry:expr, $a:ident, [$($p:ident)*] {. $($r:tt)*} [$($x:ident)*] [$($t:ident)*]) => {
+        wide_call!($entry, $a, [$($p)*] {$($r)*} [$($x)* $($x)* $($x)* $($x)*] [$($t)*])
+    };
+    ($entry:expr, $a:ident, [$($p:ident)*] {} [$($x:ident)*] [$($t:ident)*]) => {{
+        if $entry == 0 {
+            $($a.$p();)* $($a.$x();)* $($a.$t();)*
+            0
+        } else {
+            // SAFETY: a down shell bound with the shorty these letters gave in the dry pass, so this is its prototype
+            let f = unsafe {
+                std::mem::transmute::<
+                    usize,
+                    extern "C" fn($(arg_type!($p),)* $(arg_type!($x),)* $(arg_type!($t)),*) -> i32,
+                >($entry)
+            };
+            f($($a.$p(),)* $($a.$x(),)* $($a.$t()),*)
+        }
+    }};
+}
+
+/// (W): down calls past a trap's sixteen stack words, each argument compared with what the guest recorded: 24 and 25 integers (env and class among them; 16 and 17 AAPCS64 words), Arena of Valor's 37 integers and 2 doubles (29; it aborted on a bounded shell), and 269 of cyclic J D I F (253: more than a legal arm64 method has, so a plain call).
+fn wide_calls(x: &Expected, bias: u64, env: usize) -> Result<(), String> {
+    type Call = fn(usize, &mut Args) -> i32;
+    let calls: [(&str, Down, Call); 4] = [
+        (
+            "nativeWide24",
+            Down::Env,
+            |e, a| wide_call!(e, a, [p p] {.} [j j j j j] [j j]),
+        ),
+        (
+            "nativeWide25",
+            Down::Env,
+            |e, a| wide_call!(e, a, [p p] {.} [j j j j j] [j j j]),
+        ),
+        (
+            "nativeWide39",
+            Down::Env,
+            |e, a| wide_call!(e, a, [p p] {.} [j j j j j j j j] [j j j d d]),
+        ),
+        (
+            "wide269",
+            Down::Plain,
+            |e, a| wide_call!(e, a, [] {. . .} [j d i f] [j d i f j d i f j d i f j]),
+        ),
+    ];
+    for ((name, kind, call), at) in calls.into_iter().zip(x.wide) {
+        let mut dry = Args::default();
+        call(0, &mut dry);
+        let shorty = [&b"I"[..], &dry.letters].concat();
+        let entry = bind_down(at, bias, kind, Some(&shorty));
+        let mut a = Args {
+            fixed: vec![CLASS, env],
+            ..Args::default()
+        };
+        let n = call(entry, &mut a);
+        if usize::try_from(n) != Ok(a.seen.len()) {
+            return Err(format!("{name}: returned {n}, not {}", a.seen.len()));
+        }
+        let got = bias.wrapping_add(x.wide_seen) as *const i64;
+        for (k, want) in a.seen.iter().enumerate() {
+            // SAFETY: fixture.c's qj_wide[WIDE_MAX], in the loaded guest image (identity addresses); every count here is at most WIDE_MAX, and the guest call that wrote it has returned
+            let got = unsafe { got.add(k).read_volatile() };
+            if got != *want {
+                return Err(format!("{name}: argument {k} is {got:#x}, not {want:#x}"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Counts a call, and counts it in `ENV_BAD` when its env is not the host env the fake gave (the route must pass the host object).
 fn seen(env: usize) {
@@ -701,20 +806,6 @@ fn started(r: Result<Guest, String>) -> u64 {
     if refuse != REFUSE_VALIST {
         set_method_shorty(method_shorty);
     }
-    if refuse == REFUSE_DOWN_STACK {
-        // R-1 (Q6-4): R1_INTS integers take eight registers and seventeen stack words (LP64D, AAPCS64) or nineteen (SysV, six registers), each more than the shell's window of sixteen: the shell refuses the call by name before the guest runs it
-        let mut shorty = vec![b'I'; R1_INTS + 1];
-        shorty[0] = b'V';
-        let entry = bind_down(x.on_load, bias, Down::Plain, Some(&shorty));
-        // SAFETY: `entry` is a down shell with R1_INTS integer parameters (R1Fn); the shell refuses the call and the process aborts, so the guest never runs it
-        let r1 = unsafe { std::mem::transmute::<usize, R1Fn>(entry) };
-        let _ = r1(
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25,
-        );
-        println!("qemu-jni: FAIL refusal case {refuse} returned: the down call was not refused");
-        return 1;
-    }
     let mut out = [0i64; OUT_WORDS];
     // the forged-id case calls the stub of a JNI id past the env table
     out[7] = if refuse == REFUSE_FORGED {
@@ -769,6 +860,7 @@ fn started(r: Result<Guest, String>) -> u64 {
             );
         });
     }
+    let wide = wide_calls(x, bias, fake.env);
     let many = many_shells(bias.wrapping_add(x.scale) as usize, fake.env);
     // SAFETY: `run` is qj_run (ELF symbol plus the load bias), a function of a JNIEnv*, a long long[OUT_WORDS] and a long long (fixture.c); `env` is this thread's guest env and `out` stays writable for the call.
     unsafe { guest.call(run, env, out.as_mut_ptr() as usize, refuse as usize) };
@@ -991,6 +1083,7 @@ fn started(r: Result<Guest, String>) -> u64 {
             ))
         },
     );
+    ok &= check('W', wide);
     ok &= check('n', many);
     u64::from(!(ok && REFUSALS_OK.load(Ordering::Relaxed)))
 }
