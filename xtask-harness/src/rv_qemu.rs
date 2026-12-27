@@ -11,7 +11,8 @@
 //! 3. unwind (testdata/rv-qemu/unwind_vlenb.cpp, `<out>/device/libunwindstack`): an unwind from a signal's ucontext, as ART's fatal-signal dump starts one, stores the probed vlenb (0 without V: libunwindstack patch 0002) and reaches `main`.
 //! 4. units: the lib unit tests of [`UNIT_CRATES`] cross-built for the host's Rust target (`cross::cargo_target`) and run under the model.
 //! 5. engine: the translator's code generator for this host (testdata/rv-qemu/tcg_neon.c, an arm64 guest program, under the host's `qemu-aarch64`: the PIC build whose objects the engine `.so` links): NEON results equal scalar ones. QEMU takes its vector path only where V is probed, so the V models are the ones that exercise it; the log control is check 2's (V instructions exactly with V).
-//! 6. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
+//! 6. misaligned (testdata/rv-qemu/tcg_misaligned.c under the same `qemu-aarch64`, once as it is and once with slow_unaligned.c preloaded, which makes hwprobe rate misaligned access slow): loads, stores and page-boundary faults match a byte-wise reference in both, and the generated code tests addresses for alignment only when rated slow.
+//! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -159,6 +160,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let ndk = crate::ndk::default_ndk(root)?;
     let neon = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_neon.c")], &work.join("tcg_neon"))?;
+    let misaligned = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?.static_exe(
+        &[&fx.join("tcg_misaligned.c")],
+        &work.join("tcg_misaligned"),
+    )?;
+    let slow_unaligned = work.join("slow_unaligned.so");
+    tc.compile_c(
+        &fx.join("slow_unaligned.c"),
+        &slow_unaligned,
+        &["-shared", "-fPIC", "-ldl"].map(str::to_owned),
+    )?;
 
     let baseline_cpu = match args.r#break.as_deref() {
         Some("baseline") => "rv64".to_owned(),
@@ -212,6 +223,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             check("zlib", run.zlib(model, &zlib, &work, p.v)?);
             check("unwind", run.unwind(model, &unwind, p.vlenb)?);
             check("engine", run.engine(model, &engine, &neon, &work, p.v)?);
+            check(
+                "misaligned",
+                run.misaligned(model, &engine, &misaligned, &slow_unaligned, &work)?,
+            );
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -515,6 +530,38 @@ impl Runner {
         Ok(engine_result(&output, &asm, v))
     }
 
+    fn misaligned(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+        slow_unaligned: &Path,
+        work: &Path,
+    ) -> Result<Result<String, String>> {
+        let mut runs = Vec::new();
+        for slow in [false, true] {
+            let log = work.join(format!(
+                "misaligned-{}-{slow}.asm",
+                model.cpu.replace([',', '='], "-")
+            ));
+            let mut cmd = self.command(model, None);
+            if slow {
+                cmd.arg("-E")
+                    .arg(format!("LD_PRELOAD={}", slow_unaligned.display()));
+            }
+            // the engine's guest CPU on a host without 16-byte atomics
+            cmd.arg(engine)
+                .args(["-cpu", "cortex-a76", "-d", "out_asm", "-D"])
+                .arg(&log)
+                .arg(guest);
+            let output = self.output(cmd, "the misaligned check")?;
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let asm = std::fs::read_to_string(&log).unwrap_or_default();
+            runs.push((output.status.success(), text, alignment_tests(&asm)));
+        }
+        Ok(misaligned_result(&runs))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -635,6 +682,39 @@ fn zlib_result(output: &Output, asm: &str, v: bool) -> Result<String, String> {
                 .join(", ")
         )),
     }
+}
+
+/// Tests of an address against 8-byte alignment in the generated code: `andi ..,7` then `bnez`.
+fn alignment_tests(asm: &str) -> usize {
+    let lines: Vec<&str> = asm.lines().collect();
+    lines
+        .windows(2)
+        .filter(|w| {
+            w[0].contains(" andi ") && w[0].trim_end().ends_with(",7") && w[1].contains(" bnez ")
+        })
+        .count()
+}
+
+/// Check 6, over the runs where the host rates misaligned access fast, then slow: the guest's reference checks pass in both, and only the slow one makes the generated code test addresses (the fast one holds the tests the guest code itself asks for).
+fn misaligned_result(runs: &[(bool, String, usize)]) -> Result<String, String> {
+    for (rating, (ok, text, _)) in ["fast", "slow"].iter().zip(runs) {
+        if !ok || !text.trim_end().ends_with(" 0 failures") {
+            let first = text.lines().take(3).collect::<Vec<_>>().join("; ");
+            return Err(format!("rated {rating}: {first}"));
+        }
+    }
+    let [(_, verdict, fast), (_, _, slow)] = runs else {
+        return Err("two runs expected".to_owned());
+    };
+    if slow <= fast {
+        return Err(format!(
+            "{slow} alignment tests rated slow, {fast} rated fast: nothing was split"
+        ));
+    }
+    Ok(format!(
+        "{}; alignment tests {fast} rated fast, {slow} rated slow",
+        verdict.trim_end()
+    ))
 }
 
 /// Check 5: every fixture line `ok`, and the engine's generated code holds V instructions exactly when V=1 (`in_asm` logs the blocks the outer QEMU translates, the inner one's generated code among them).
@@ -786,6 +866,21 @@ mod tests {
                 .contains("no V instruction")
         );
         assert!(zlib_result(&ok, asm, false).is_err());
+    }
+
+    #[test]
+    fn misaligned_needs_the_split_and_clean_checks() {
+        let asm = "0x0:  0074ff13          andi                    t5,s1,7\n\
+                   0x4:  060f1e63          bnez                    t5,124\n\
+                   0x8:  0004b903          ld                      s2,0(s1)\n\
+                   0xc:  0014ff13          andi                    t5,s1,1\n\
+                   0x10: 060f1e63          bnez                    t5,124\n";
+        assert_eq!(alignment_tests(asm), 1);
+        let ok = "misaligned: 2 checks, 0 failures".to_owned();
+        let bad = "FAIL: ldr x +1\nmisaligned: 2 checks, 1 failures".to_owned();
+        assert!(misaligned_result(&[(true, ok.clone(), 0), (true, ok.clone(), 9)]).is_ok());
+        assert!(misaligned_result(&[(true, ok.clone(), 3), (true, ok.clone(), 3)]).is_err());
+        assert!(misaligned_result(&[(true, ok.clone(), 0), (false, bad, 9)]).is_err());
     }
 
     #[test]

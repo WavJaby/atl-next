@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sun, 27 Dec 2026 20:26:59 +0800
+Subject: [PATCH] tcg/riscv64: split misaligned guest accesses where the host
+ traps
+
+Where a misaligned scalar access traps to be emulated, the one host load
+or store that generated code makes for a guest access costs about a
+thousand aligned ones (SiFive P550: 839 ns against 1.45 ns for the same
+bytes as two words).  A trap handled in firmware is invisible to user
+space, so no site can be learned: test every access that may be
+misaligned.
+
+Ask riscv_hwprobe for the kernel's rating.  Unless it says "fast" or has
+none, the backend tests the address against the access size, and a
+misaligned one takes the slow path, whose helper uses aligned pieces that
+keep what MO_ATOM_* promises.  Elsewhere the generated code is the same.
+
+Upstream-Status: Pending
+Patch-Reason: the generated host access is internal to QEMU, which no launcher, loader or environment can change.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/ldst_atomicity.c.inc      | 22 +++++++++++++++++++---
+ accel/tcg/user-exec.c               |  2 +-
+ host/include/riscv64/host/cpuinfo.h |  2 ++
+ tcg/riscv64/tcg-target.c.inc        |  7 +++++++
+ util/cpuinfo-riscv.c                | 28 ++++++++++++++++++++++++++++
+ 5 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/ldst_atomicity.c.inc b/accel/tcg/ldst_atomicity.c.inc
+index f5b828900921dd3d8f3b61a9ef7944c45b3bd20a..d6245d997d500ce5e90e962f5fad44d1c22782fe 100644
+--- a/accel/tcg/ldst_atomicity.c.inc
++++ b/accel/tcg/ldst_atomicity.c.inc
+@@ -755,6 +755,22 @@ static uint64_t store_whole_le16(void *pv, int size, Int128 val_le)
+     return int128_gethi(val_le) >> (sz - 64);
+ }
+ 
++/*
++ * A misaligned store that needs no atomicity.  On riscv64 the compiler
++ * makes memcpy byte stores in an order of its own: store in ascending order,
++ * so that a fault reports the first byte that cannot be written.
++ */
++static inline void store_misaligned(void *pv, uint64_t val, int size)
++{
++#ifdef __riscv
++    for (int i = 0; i < size; i++) {
++        ((volatile uint8_t *)pv)[i] = val >> (8 * i);
++    }
++#else
++    memcpy(pv, (uint8_t *)&val + HOST_BIG_ENDIAN * (8 - size), size);
++#endif
++}
++
+ /**
+  * store_atom_2:
+  * @p: host address
+@@ -776,7 +792,7 @@ static void store_atom_2(CPUState *cpu, uintptr_t ra,
+ 
+     atmax = required_atomicity(cpu, pi, memop);
+     if (atmax == MO_8) {
+-        stw_he_p(pv, val);
++        store_misaligned(pv, val, 2);
+         return;
+     }
+ 
+@@ -827,7 +843,7 @@ static void store_atom_4(CPUState *cpu, uintptr_t ra,
+     atmax = required_atomicity(cpu, pi, memop);
+     switch (atmax) {
+     case MO_8:
+-        stl_he_p(pv, val);
++        store_misaligned(pv, val, 4);
+         return;
+     case MO_16:
+         store_atom_4_by_2(pv, val);
+@@ -893,7 +909,7 @@ static void store_atom_8(CPUState *cpu, uintptr_t ra,
+     atmax = required_atomicity(cpu, pi, memop);
+     switch (atmax) {
+     case MO_8:
+-        stq_he_p(pv, val);
++        store_misaligned(pv, val, 8);
+         return;
+     case MO_16:
+         store_atom_8_by_2(pv, val);
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index 326da5272af67d2c58e60519ad309994a1f8ee78..7e1e0853f4d3df1b78c0cd94a59c5817fa622765 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -1013,7 +1013,7 @@ static void *cpu_mmu_lookup(CPUState *cpu, vaddr addr,
+      * Read its first byte before, so that a fault reports @addr, as the
+      * single host access of an insn that is not split does.
+      */
+-    if (type == MMU_DATA_LOAD && (mop & MO_ATOM_MASK) == MO_ATOM_SUBALIGN) {
++    if (type == MMU_DATA_LOAD && (addr & ((1 << (mop & MO_SIZE)) - 1))) {
+         (void)*(volatile uint8_t *)ret;
+     }
+     return ret;
+diff --git a/host/include/riscv64/host/cpuinfo.h b/host/include/riscv64/host/cpuinfo.h
+index 1f047051a32541361eb1fd1af2f9ee4c1a9f25b9..cc2d30d90b7f091995e5be538fabe7b6f0cd32db 100644
+--- a/host/include/riscv64/host/cpuinfo.h
++++ b/host/include/riscv64/host/cpuinfo.h
+@@ -13,6 +13,8 @@
+ #define CPUINFO_ZICOND          (1u << 4)
+ #define CPUINFO_ZVE64X          (1u << 5)
+ #define CPUINFO_ZBKB            (1u << 6)
++/* The kernel rates a misaligned scalar access as not fast. */
++#define CPUINFO_SLOW_UNALIGNED  (1u << 7)
+ 
+ /* Initialized with a constructor. */
+ extern unsigned cpuinfo;
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 4e1c68785d3bbfbbe86b807aca2dd32a631c6462..6f8143fe6396faa3ac2b156cbf88036f97414e93 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -1763,6 +1763,13 @@ static TCGLabelQemuLdst *prepare_host_addr(TCGContext *s, TCGReg *pbase,
+ 
+     aa = atom_and_align_for_opc(s, opc, MO_ATOM_IFALIGN, false);
+     a_mask = (1u << aa.align) - 1;
++    /*
++     * Where a misaligned host access traps, test the address and let the
++     * slow path helper use aligned pieces.
++     */
++    if (cpuinfo & CPUINFO_SLOW_UNALIGNED) {
++        a_mask |= (1u << (opc & MO_SIZE)) - 1;
++    }
+ 
+     if (tcg_use_softmmu) {
+         unsigned s_bits = opc & MO_SIZE;
+diff --git a/util/cpuinfo-riscv.c b/util/cpuinfo-riscv.c
+index 8c48b1ea91f435dbae93d3351837430ead9ecfae..1a40d961b2e71c60ac8e84abd5ee3b317fbd0746 100644
+--- a/util/cpuinfo-riscv.c
++++ b/util/cpuinfo-riscv.c
+@@ -172,6 +172,34 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
+         riscv_lg2_vlenb = ctz32(vlenb);
+     }
+ 
++#ifdef RISCV_HWPROBE_KEY_CPUPERF_0
++    {
++        /*
++         * Where misaligned scalar accesses trap to be emulated, one costs
++         * about 1000 aligned ones.  The kernel measures them and rates such
++         * a trap "slow" when firmware handles it, "emulated" when it does.
++         * No key or "unknown" (old kernel) leaves the code as without this.
++         */
++        struct riscv_hwprobe pair = { .key = RISCV_HWPROBE_KEY_CPUPERF_0 };
++        unsigned perf = 0;
++
++        if (syscall(__NR_riscv_hwprobe, &pair, 1, 0, NULL, 0) == 0
++            && pair.key >= 0) {
++            perf = pair.value & RISCV_HWPROBE_MISALIGNED_MASK;
++        }
++#ifdef RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF
++        pair.key = RISCV_HWPROBE_KEY_MISALIGNED_SCALAR_PERF;
++        if (syscall(__NR_riscv_hwprobe, &pair, 1, 0, NULL, 0) == 0
++            && pair.key >= 0) {
++            perf = pair.value;
++        }
++#endif
++        if (perf != 0 && perf != RISCV_HWPROBE_MISALIGNED_FAST) {
++            info |= CPUINFO_SLOW_UNALIGNED;
++        }
++    }
++#endif /* RISCV_HWPROBE_KEY_CPUPERF_0 */
++
+     info |= CPUINFO_ALWAYS;
+     cpuinfo = info;
+     return info;
