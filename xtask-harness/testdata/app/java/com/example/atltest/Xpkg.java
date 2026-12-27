@@ -31,10 +31,12 @@ public final class Xpkg {
     private static final int REQUEST_SENDER = 33;
     private static final int REQUEST_TASK = 34;
     private static final int REQUEST_AGAIN = 35;
-    /** Starts of PeerAgain for a result, one after the other: the second is the same Task's second sheet in the peer process (row xpkg-again). */
+    /** Starts of PeerAgain for a result, the second after the first's window closed: the same Task shown again by the same process (row xpkg-again). */
     private static final int AGAIN_STARTS = 2;
     /** Until the second start of the launch intent; the peer's activity stays longer (PeerTask.SHOWN_MS). */
     private static final long AGAIN_MS = 2000;
+    /** From a sheet's result to the next sheet: the result comes before the sheet's destroy, and a start before that destroy reuses its window (measured: 38 ms after the finish) instead of opening one. Too short only fails the row. */
+    private static final long CLOSED_MS = 2000;
 
     static void start(Activity main) {
         main.startActivity(new Intent(main, Caller.class));
@@ -135,7 +137,7 @@ public final class Xpkg {
             if (data != null && data.hasExtra("third")) extra += "/" + data.getStringExtra("third");
             event("s" + requestCode + ":" + resultCode + ":" + extra);
             if (requestCode == REQUEST_AGAIN && ++againResults < AGAIN_STARTS) {
-                startAgain();
+                new Handler(Looper.getMainLooper()).postDelayed(this::startAgain, CLOSED_MS);
             } else if (requestCode == REQUEST_AGAIN) {
                 Log.i("AtlTest", "xpkg-again: results=" + againResults);
                 finish();

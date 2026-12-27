@@ -12,10 +12,10 @@ import android.widget.TextView;
 
 /**
  * A visible sheet of the caller's Task, in the process of PeerTask (":task"): Xpkg.Caller starts it for a result twice (app.rs row xpkg-again). It shows for a moment, returns RESULT_OK and
- * finishes itself. The second start is a second OPEN_TASK of the same Task in a process that still holds PeerTask's Task, so the process's window for it must open again.
+ * finishes itself. Its destroy closes the process's window of the caller's Task (CLOSE_TASK: PeerTask's Task keeps the process alive); the second start is a second OPEN_TASK of that Task, so the window must open again.
  */
 public class PeerAgain extends Activity {
-    /** Long enough to present its first scene; the sheet closes before the caller's result starts the second one. */
+    /** Long enough to present its first scene. */
     private static final long SHOWN_MS = 1000;
 
     @Override

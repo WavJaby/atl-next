@@ -1298,23 +1298,48 @@ const XPKG_LINES: [Line; 5] = [
     },
 ];
 
-/// xpkg-again: the caller starts PeerAgain for a result twice, after PeerTask has its own Task open in the peer's ":task" process; each sheet is a sheet of the caller's Task, a second OPEN_TASK
-/// of it in that process after the first sheet closed. Both results arrive (XPKG_LINES, `results=2`), and the process opens the caller's Task's window twice and presents each: a window
-/// the process refuses is silent otherwise, and results alone prove nothing (each sheet finishes itself, window or not). The PeerTask window and the two sheets make three of each line.
+/// xpkg-again: the caller starts PeerAgain for a result twice, the second after the first's window closed, while PeerTask's own Task keeps the peer's ":task" process alive. The process must open the
+/// caller's Task's window, present and close it, twice over: the order proves the close came between the opens (a second sheet started earlier reuses the window and proves nothing). Results alone
+/// (XPKG_LINES, `results=2`) prove nothing either: each sheet finishes itself, window or not.
 fn xpkg_again_failures(task_log: &str) -> Vec<String> {
-    let count = |needle: &str| task_log.lines().filter(|l| l.contains(needle)).count();
     let mut whys = Vec::new();
-    for (needle, want) in [
-        ("AtlPeer: again created ", 2),
-        ("opening the window of task ", 3),
-        ("first present", 3),
-    ] {
-        let n = count(needle);
-        if n != want {
-            whys.push(format!(
-                "xpkg-again: {n} lines {needle:?} in the task process, want {want}"
-            ));
-        }
+    // one process for all three activities: a new process starts with no closed Task
+    let pids: Vec<&str> = ["AtlPeer: task created pid=", "AtlPeer: again created pid="]
+        .iter()
+        .flat_map(|p| task_log.lines().filter_map(move |l| l.split_once(p)))
+        .map(|(_, pid)| pid.trim())
+        .collect();
+    if pids.len() != 3 || pids.iter().any(|p| *p != pids[0]) {
+        whys.push(format!(
+            "xpkg-again: PeerTask and the two sheets were created in pids {pids:?}, want three times the same"
+        ));
+    }
+    let task = task_log.lines().find_map(|l| {
+        l.split_once("opening the window of task ")?
+            .1
+            .strip_suffix(" as a child window")
+    });
+    let Some(task) = task else {
+        whys.push("xpkg-again: the task process opened no child window".to_owned());
+        return whys;
+    };
+    let steps = [
+        (
+            "open",
+            format!("opening the window of task {task} as a child window"),
+        ),
+        ("present", format!("ui: task {task} first present ")),
+        ("close", format!("ui: task {task} closed")),
+    ];
+    let seen: Vec<&str> = task_log
+        .lines()
+        .filter_map(|l| steps.iter().find(|(_, s)| l.contains(s)).map(|(n, _)| *n))
+        .collect();
+    let want = ["open", "present", "close", "open", "present", "close"];
+    if seen != want {
+        whys.push(format!(
+            "xpkg-again: the task process's window of task {task} did {seen:?}, want {want:?}"
+        ));
     }
     whys
 }
@@ -1495,29 +1520,47 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
             added("PeerBgTarget")
         ));
     }
-    // one handle request per child window the Task's other process opens: the visible and the sender activity are started one after the other, and whether the first's destroy closes the child
-    // window before the second starts is the machine's timing, so one window serves both or two open in turn (1 or 2), each with its own answer
+    // the host is asked for its window's handle once per Task (Tasks::ask_handle), whatever the number of child windows that use the answer
     let exported = count(services, " handle exported");
     let none = count(services, " handle none");
-    let children = count(services, "child window in pid");
-    if exported + none != children || !(1..=2).contains(&children) {
+    if exported + none != 1 {
         whys.push(format!(
-            "xpkg: {} handle answers and {children} `child window in pid` lines in the services log, want equal, 1 or 2",
+            "xpkg: {} handle answers in the services log, want one",
             exported + none
         ));
     }
-    // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to the child, none leaves it unparented and counted
-    if count(peer, "window parent applied") != exported {
+    // child windows per process, in the order of their first: the main process's visible and sender activity are started one after the other, and whether the first's destroy closes the child window
+    // before the second starts is the machine's timing (1 or 2); the ":task" process opens one per PeerAgain sheet (2, row xpkg-again)
+    let mut children: Vec<(&str, usize)> = Vec::new();
+    for pid in services.lines().filter_map(|l| {
+        let (_, rest) = l.split_once("child window in pid ")?;
+        rest.split(',').next()
+    }) {
+        match children.iter_mut().find(|(p, _)| *p == pid) {
+            Some((_, n)) => *n += 1,
+            None => children.push((pid, 1)),
+        }
+    }
+    if !matches!(children[..], [(_, 1 | 2), (_, 2)]) {
         whys.push(format!(
-            "xpkg: the host exported {exported} handles but the child windows logged {} `window parent applied`",
-            count(peer, "window parent applied")
+            "xpkg: child windows by pid {children:?} in the services log, want 1 or 2 in the first and 2 in the second"
         ));
     }
-    if count(services, "parent none (unparented)") != none {
-        whys.push(
-            "xpkg: handles answered none, but the child windows are not all counted unparented"
-                .to_owned(),
-        );
+    let children: usize = children.iter().map(|(_, n)| n).sum();
+    // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to every child, none leaves each unparented and counted
+    let applied = count(peer, "window parent applied");
+    let want_applied = if exported > 0 { children } else { 0 };
+    if applied != want_applied {
+        whys.push(format!(
+            "xpkg: {exported} handles exported, {children} child windows, {applied} logged `window parent applied`, want {want_applied}"
+        ));
+    }
+    let unparented = count(services, "parent none (unparented)");
+    if unparented != children - want_applied {
+        whys.push(format!(
+            "xpkg: {unparented} of {children} child windows counted unparented, want {}",
+            children - want_applied
+        ));
     }
     // the IntentSender start reached the services once, as the PendingIntent's creator
     let starts = count(services, &format!("intent sender start {FIXTURE_PACKAGE} "));
@@ -7107,27 +7150,30 @@ mod tests {
         assert_eq!(dex_load_failures("").len(), 1);
     }
 
-    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle request, one child window, the parent applied
-    /// when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
-    /// xpkg-again: the second sheet needs its own open and present lines (counts of 2, 3, 3); each short count is its own reason.
+    /// xpkg-again: open, present, close, twice, in one process that also shows PeerTask's Task; a refused second open, a reused window and a restarted process each fail.
     #[test]
-    fn xpkg_again_needs_both_opens_and_presents() {
-        let task = [
-            "AtlPeer: again created pid=1",
-            "atl-composer: ui: opening the window of task 3 as a child window",
-            "atl-composer: ui: task 3 first present after_open_ms=5",
-            "AtlPeer: again created pid=2",
-            "atl-composer: ui: opening the window of task 3 as a child window",
-            "atl-composer: ui: task 3 first present after_open_ms=6",
-        ];
-        let base = "atl-composer: ui: opening the window of task 1\natl-composer: ui: task 1 first present after_open_ms=4\n";
-        let full = format!("{}{base}", task.join("\n"));
+    fn xpkg_again_needs_a_close_between_two_opens() {
+        let base = "AtlPeer: task created pid=1\n\
+                    atl-composer: ui: opening the window of task 1\n\
+                    atl-composer: ui: task 1 first present after_open_ms=4\n";
+        let created = "AtlPeer: again created pid=1\n";
+        let shown = "atl-composer: ui: opening the window of task 3 as a child window\n\
+                     atl-composer: ui: task 3 first present after_open_ms=5\n";
+        let closed = "atl-composer: ui: task 3 closed\n";
+        let sheet = format!("{created}{shown}{closed}");
+        let full = format!("{base}{sheet}{sheet}atl-composer: ui: task 1 closed\n");
         assert_eq!(xpkg_again_failures(&full), Vec::<String>::new());
-        // the refused second open: the process logs no open and no present for it
-        let refused: String = full.lines().take(3).map(|l| format!("{l}\n")).collect();
-        assert_eq!(xpkg_again_failures(&refused).len(), 3);
+        let refused = format!("{base}{sheet}{created}");
+        assert_eq!(xpkg_again_failures(&refused).len(), 1);
+        let reused = format!("{base}{created}{shown}{created}{closed}");
+        assert_eq!(xpkg_again_failures(&reused).len(), 1);
+        let restarted = format!("{base}{sheet}{}", sheet.replace("pid=1", "pid=2"));
+        assert_eq!(xpkg_again_failures(&restarted).len(), 1);
+        assert_eq!(xpkg_again_failures("").len(), 2);
     }
 
+    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle answer, one child window, plus the two of the
+    /// xpkg-again sheets, the parent applied to each when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
     #[test]
     fn xpkg_needs_each_callee_fact() {
         let peer = "I AtlPeer: process created pid=7\n\
@@ -7144,6 +7190,8 @@ mod tests {
                     I AtlPeer: task created pid=11\n\
                     I AtlPeer: task resumed\n\
                     atl-composer: ui: task 4 first present after_open_ms=1\n\
+                    atl-composer: ui: window parent applied task 3\n\
+                    atl-composer: ui: window parent applied task 3\n\
                     I AtlPeer: process created pid=13\n\
                     I AtlPeer: bg blocked starting\n\
                     I AtlPeer: bg blocked returned\n\
@@ -7156,12 +7204,14 @@ mod tests {
                         services: activity start makes task 4 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerTask\")) opener=0\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerTask type 1 attrs 1x1\n\
                         services: task 4 to front (opener 0)\n\
+                        services: task 3: child window in pid 11, parent exported\n\
+                        services: task 3: child window in pid 11, parent exported\n\
                         services: activity start aborted (background activity start blocked (the calling uid has no visible activity)): component=Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) flags=0x10000000 request_code=-1 caller=com.example.atlpeer uid=10124 pid=8 at=1.0\n\
                         services: activity start makes task 5 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) opener=0\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerBgTarget type 1 attrs 1x1\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no window of the visible, sender or new-Task activity, no handle, no IntentSender start, no new Task, no abort, no allowed start's Task and window
-        assert_eq!(xpkg_failures(peer, "").len(), 10);
+        // no window of the visible, sender or new-Task activity, no handle answer, no child window (yet three applied parents), no IntentSender start, no new Task, no abort, no allowed start's Task and window
+        assert_eq!(xpkg_failures(peer, "").len(), 11);
         // the blocked background start threw (START_CANCELED made an exception) or reached its target; the abort or the allowed start's Task missing or doubled
         let threw = peer.replace(
             "bg blocked returned",
@@ -7183,9 +7233,8 @@ mod tests {
         let twice_sent = format!("{services}{services}");
         assert!(!xpkg_failures(peer, &twice_sent).is_empty());
         // the visible and the sender activity each open a child window when the first's destroy closed the window before the second started
-        let two_windows = format!(
-            "{services}services: task 3 handle exported\nservices: task 3: child window in pid 9, parent exported\n"
-        );
+        let two_windows =
+            format!("{services}services: task 3: child window in pid 9, parent exported\n");
         let two_applied = format!("{peer}atl-composer: ui: window parent applied task 3\n");
         assert_eq!(xpkg_failures(&two_applied, &two_windows).len(), 0);
         assert_eq!(xpkg_failures(peer, &two_windows).len(), 1);
