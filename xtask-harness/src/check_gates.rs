@@ -170,6 +170,9 @@ pub const ROWS: &[Row] = &[
     // results only: checksums of the CPU workloads, arm64 translated against the build machine's own; no time in it
     Row::new(&["translation-cost"], true, true),
     Row::new(&["foreign-lib"], true, true),
+    // android.app.NativeActivity on the identity engine and translated: arm64 runs on the engine the prebuild makes for translation-cost; arm is run by hand (no second engine build)
+    Row::new(&["native-activity"], true, true),
+    Row::new(&["native-activity", "--fixture-arch", "arm64"], true, true),
     // atld on a host with only `lo` and a proxy: its own namespace and its own proxy process
     Row::new(&["host-proxy"], true, true),
     Row::new(&["keystore"], true, true),

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test native-activity`: an app with no Java whose activity is android.app.NativeActivity (atl_native.c). The create function is renamed (`func_name`): the app picks it, so the bridge cannot go by the NDK's default name. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlnativeactivity"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:targetSdkVersion="36" />
+
+    <application android:label="ATL native activity" android:hasCode="false" android:extractNativeLibs="false">
+        <activity android:name="android.app.NativeActivity" android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <meta-data android:name="android.app.lib_name" android:value="atlnative" />
+            <meta-data android:name="android.app.func_name" android:value="atl_activity_create" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

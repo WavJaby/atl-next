@@ -355,6 +355,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("translation-cost", runtime_gralloc),
     // no window; a `--fixture-arch` caller's guest is its own graph (build_state `foreign_out`)
     ("foreign-lib", runtime),
+    // its fixture draws with ANativeWindow_lock
+    ("native-activity", runtime_gralloc),
     // the WebView's activity renders through hwui
     ("host-proxy", runtime_gralloc),
     ("composer", runtime_gralloc),

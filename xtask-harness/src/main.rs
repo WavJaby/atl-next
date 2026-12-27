@@ -54,6 +54,7 @@ mod instrument;
 mod jni_fixture;
 mod keystore;
 mod manifest;
+mod native_activity;
 mod native_load;
 mod nb_identity;
 mod nb_isa;
@@ -340,6 +341,8 @@ enum Test {
     TranslationCost(translation_cost::Args),
     /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name.
     ForeignLib(foreign_lib::Args),
+    /// An app whose activity is android.app.NativeActivity (xtask-harness/testdata/native-activity): its renamed create function, the callbacks of its lifecycle, window and input, and the five `ANativeActivity_*` functions; the library's ISA is the host's, or `--fixture-arch`'s, translated. `--break-state` must turn it red.
+    NativeActivity(native_activity::Args),
     /// Account access between packages whose signing keys rotated (xtask-harness/testdata/signing-lineage): four signers, each an authenticator and a client of the others; a withdrawn capability and an unrelated key stay refused.
     SigningLineage(signing_lineage::Args),
     /// AOSP's GL fronts (USE_SLOW_BINDING) dispatch each thread's GL calls through its own hooks table, libEGL -> libGLESv2, via atl-bionic's `__get_tls()`; prints the per-call cost.
@@ -495,6 +498,9 @@ fn main() -> Result<ExitCode> {
         Command::Test {
             test: Test::ForeignLib(args),
         } => foreign_lib::run(&root, &args),
+        Command::Test {
+            test: Test::NativeActivity(args),
+        } => native_activity::run(&root, &args),
         Command::Test {
             test: Test::SigningLineage(args),
         } => signing_lineage::run(&root, &args),
@@ -769,6 +775,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::ShaderCache(_) => "shader-cache",
             Test::TranslationCost(_) => "translation-cost",
             Test::ForeignLib(_) => "foreign-lib",
+            Test::NativeActivity(_) => "native-activity",
             Test::SigningLineage(_) => "signing-lineage",
             Test::Parcel(_) => "parcel",
             Test::Provider(_) => "provider",

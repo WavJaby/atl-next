@@ -1629,6 +1629,20 @@ impl Runtime {
         Ok(self)
     }
 
+    /// The NativeBridge core built with deliberate break `feature` (`atl-native-bridge/break-<name>`; a gate's red run): atld is given a staging dir of its own, so the shipped library is untouched.
+    pub fn with_native_bridge_break(mut self, root: &Path, feature: &str) -> Result<Self> {
+        let dir = xtask::cdylib::stage_with(
+            root,
+            &self.out,
+            "atl-native-bridge",
+            "native-bridge-broken/lib",
+            atl_native_bridge::LIBRARY,
+            &[feature],
+        )?;
+        self.install.set(Input::NativeBridgeLibDir, dir);
+        Ok(self)
+    }
+
     /// The provisioning break (`test app --provision-break`): the run places no Provision ([`provision_rows`]), so nothing sets DEVICE_PROVISIONED and USER_SETUP_COMPLETE.
     pub fn without_provision(mut self) -> Self {
         let at = format!("/{PROVISION}");
