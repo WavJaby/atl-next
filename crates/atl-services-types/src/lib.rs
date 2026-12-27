@@ -19,3 +19,4 @@ pub mod screen_layout;
 pub mod size_buckets;
 pub mod system_config;
 pub mod system_packages;
+pub mod usage;

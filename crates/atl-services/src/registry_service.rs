@@ -13,12 +13,14 @@ use binder::{
 
 use crate::activity::ActivityManager;
 use crate::input::KeyMaps;
+use crate::process_control::UsageMeter;
 use crate::sensor::SensorHub;
 use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks};
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, GET_COMPOSER, GET_DISPLAY, KEY_MAP, REGISTER, REMOVE_TASK, REPORT_MONITOR,
-    SENSOR_STATUS, SET_BOUNDS, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, encode_sensor_status,
+    SENSOR_STATUS, SET_BOUNDS, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, USAGE,
+    encode_sensor_status,
 };
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::permission::{SHELL_UID, SYSTEM_UID};
@@ -75,6 +77,8 @@ pub trait ICompositorRegistry: Interface {
 
     /// SENSOR_STATUS: the sensor service's listed sensors now; none without the service.
     fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode>;
+    /// USAGE: the run's use as the caller's app sees it (atl-services-types `usage::Report`, JSON).
+    fn usage(&self, caller_pid: i32) -> Result<String, StatusCode>;
 
     /// TASK_HANDLE once its arguments are read: the process `caller_pid` (the Task's host) exported Task `task`'s window as `handle` (None: no handle). Others are refused.
     fn task_handle(
@@ -105,6 +109,7 @@ fn method_name(code: TransactionCode) -> Option<&'static str> {
         (GET_DISPLAY, "GET_DISPLAY"),
         (TASK_HANDLE, "TASK_HANDLE"),
         (SENSOR_STATUS, "SENSOR_STATUS"),
+        (USAGE, "USAGE"),
     ]
     .into_iter()
     .find_map(|(c, n)| (c == code).then_some(n))
@@ -209,6 +214,9 @@ fn dispatch(
         })?;
         return reply.write(&status);
     }
+    if code == USAGE {
+        return reply.write(&service.usage(ThreadState::get_calling_pid())?);
+    }
     if code == TASK_HANDLE {
         let task: i32 = data.read()?;
         let handle: Option<String> = data.read()?;
@@ -260,6 +268,10 @@ impl ICompositorRegistry for BpCompositorRegistry {
     }
 
     fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode> {
+        Err(StatusCode::INVALID_OPERATION)
+    }
+
+    fn usage(&self, _: i32) -> Result<String, StatusCode> {
         Err(StatusCode::INVALID_OPERATION)
     }
 
@@ -324,6 +336,10 @@ impl ICompositorRegistry for Binder<BnCompositorRegistry> {
     fn sensors(&self) -> Result<Vec<SensorStatus>, StatusCode> {
         self.0.sensors()
     }
+
+    fn usage(&self, caller_pid: i32) -> Result<String, StatusCode> {
+        self.0.usage(caller_pid)
+    }
 }
 
 struct Registry {
@@ -335,6 +351,8 @@ struct Registry {
     key_maps: Arc<KeyMaps>,
     /// the sensor service's hub, served by SENSOR_STATUS; None without the service
     sensors: Option<Arc<SensorHub>>,
+    /// atld's usage reader, served by USAGE
+    meter: Arc<dyn UsageMeter>,
 }
 
 impl Interface for Registry {}
@@ -356,6 +374,13 @@ impl Registry {
 }
 
 impl ICompositorRegistry for Registry {
+    fn usage(&self, caller_pid: i32) -> Result<String, StatusCode> {
+        self.meter.usage(caller_pid).map_err(|e| {
+            atl_diag::set_cause(&format!("usage: {e}"));
+            StatusCode::UNKNOWN_ERROR
+        })
+    }
+
     fn key_map(&self, device_id: i32) -> Result<Vec<u8>, StatusCode> {
         Ok(self.key_maps.of(device_id).unwrap_or_default().to_vec())
     }
@@ -516,6 +541,7 @@ pub fn new_binder(
     activities: ActivityManager,
     key_maps: Arc<KeyMaps>,
     sensors: Option<Arc<SensorHub>>,
+    meter: Arc<dyn UsageMeter>,
 ) -> SpIBinder {
     BnCompositorRegistry::new_binder(
         Registry {
@@ -524,6 +550,7 @@ pub fn new_binder(
             activities,
             key_maps,
             sensors,
+            meter,
         },
         BinderFeatures::default(),
     )

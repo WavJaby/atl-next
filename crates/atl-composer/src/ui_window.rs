@@ -28,7 +28,6 @@ use crate::overlay::{self, Overlay};
 use crate::splash::StartingWindow;
 use crate::start::Process;
 use crate::task_reports::TaskReports;
-use crate::usage;
 
 /// One Task's session on the display thread: the process's shared parts (compositor, input thread, toolkit), the Task's mailbox and reports, and its window once wired.
 struct Session {
@@ -95,10 +94,7 @@ fn set_overlay_shown(task: i32, window: &PlatformWindow, show: bool) {
     OVERLAYS.with_borrow_mut(|o| {
         let state = o.entry(task).or_default();
         if show {
-            state.show(
-                || spawn_refresh(task),
-                || (usage::read_self(), overlay::gl_driver()),
-            );
+            state.show(|| spawn_refresh(task), overlay::gl_driver);
         } else {
             state.hide();
         }
@@ -121,23 +117,22 @@ fn paint_overlay(task: i32, window: &PlatformWindow) {
     }
 }
 
-/// The refresh thread of a shown overlay: each window period it reads the process's usage (usage.rs) and the GL driver's report, off the display thread, then asks the display thread to record it and repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
-/// It also asks for the sensors once per period, through [`spawn_sensor_asks`].
+/// The refresh thread of a shown overlay: each window period it reads the GL driver's report, off the display thread, then asks the display thread to record it and repaint the rows (the idle row needs time, not a frame). Dropping the sender ends it.
+/// It also asks for the sensors and the usage once per period, through [`spawn_asks`].
 fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        let sensors = spawn_sensor_asks(task);
-        let _ = sensors.try_send(());
+        let asks = spawn_asks(task);
+        let _ = asks.try_send(());
         while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_nanos(PERIOD_NS))
         {
-            // full: the last ask is still unanswered, its row goes `n/a` by age
-            let _ = sensors.try_send(());
-            let reading = usage::read_self();
+            // full: the last ask is still unanswered, its rows go `n/a` by age
+            let _ = asks.try_send(());
             let gl = overlay::gl_driver();
             with_window(task, move |window| {
                 OVERLAYS.with_borrow_mut(|o| {
                     if let Some(state) = o.get_mut(&task).filter(|s| s.visible()) {
-                        state.sample(reading.as_ref(), gl);
+                        state.record_gl(gl);
                     }
                 });
                 paint_overlay(task, window);
@@ -147,17 +142,19 @@ fn spawn_refresh(task: i32) -> mpsc::Sender<()> {
     tx
 }
 
-/// A thread making one SENSOR_STATUS call per message: the call blocks without a timeout, so it is off the refresh thread, whose other rows must not wait for the services. The next refresh paints the answer.
-fn spawn_sensor_asks(task: i32) -> mpsc::SyncSender<()> {
+/// A thread making one SENSOR_STATUS and one USAGE call per message: the calls block without a timeout, so it is off the refresh thread, whose other rows must not wait for the services. The next refresh paints the answer.
+fn spawn_asks(task: i32) -> mpsc::SyncSender<()> {
     let (tx, rx) = mpsc::sync_channel::<()>(1);
     std::thread::spawn(move || {
         while rx.recv().is_ok() {
             let answer = crate::start::sensor_status();
             let tilt_deg = overlay::tilt_deg();
+            let usage = crate::start::usage();
             with_window(task, move |_| {
                 OVERLAYS.with_borrow_mut(|o| {
                     if let Some(state) = o.get_mut(&task).filter(|s| s.visible()) {
                         state.record_sensors(answer, tilt_deg, Instant::now());
+                        state.record_usage(Instant::now());
                     }
                 });
             });

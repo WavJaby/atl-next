@@ -89,6 +89,7 @@ mod inherit;
 mod installed_code;
 mod package_cache;
 mod processes;
+mod usage;
 use processes::Processes;
 use serde::Deserialize;
 
@@ -2066,6 +2067,18 @@ fn property_area(
 }
 
 /// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
+/// Each live app process's cgroup leaf and package, for the usage reader.
+fn usage_apps(processes: &Arc<Processes<AppRecord>>) -> usage::Apps {
+    let processes = Arc::clone(processes);
+    Box::new(move || {
+        let mut apps = BTreeMap::new();
+        processes.each(|_, _, app| {
+            apps.insert(app.process.group.dir().to_owned(), app.package.clone());
+        });
+        apps
+    })
+}
+
 struct AppRecord {
     process: AppProcess,
     package: String,
@@ -2218,7 +2231,9 @@ struct Host {
     /// test only: each app's launcher gets `--break-mix` (the audio gate's third break)
     break_mix: bool,
     /// the live app processes: the zygote's children the services started and may kill, by host pid (binderd tags them with it)
-    processes: Processes<AppRecord>,
+    processes: Arc<Processes<AppRecord>>,
+    /// the debug overlays' usage reader
+    meter: usage::Meter,
     /// `--idle-exit`, resolved (control `idle-exit` replaces it), and since when nothing is in use. `ending` is set under its lock when the clock ends the run, so a request either restarts it or finds the run ending
     clock: Mutex<IdleClock>,
     /// why the run ends: the `--run-class` command's exit or an explicit stop
@@ -2781,6 +2796,19 @@ impl Host {
             .with_context(|| format!("pid {pid} is not a live process the services started"))
     }
 
+    /// The run's use as the app of process `pid` sees it (usage.rs).
+    fn usage(&self, pid: i32) -> Result<Response> {
+        let mut package = None;
+        self.processes.each(|host_pid, _, app| {
+            if host_pid == pid {
+                package = Some(app.package.clone());
+            }
+        });
+        let package = package.with_context(|| format!("pid {pid} is not a live app process"))?;
+        let report = serde_json::to_string(&self.meter.report(&package))?;
+        Ok(Response::Usage { report })
+    }
+
     /// Kills every live app process (the run's end), as AOSP kills an app process: its cgroup leaf, then removes the leaves once empty (their exit messages may not come: the zygote ends too).
     fn kill_apps(&self) {
         self.processes.each(|pid, killed, app| {
@@ -3185,6 +3213,7 @@ fn serve_control(host: Arc<Host>, fd: std::os::fd::OwnedFd) {
 fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static {
     move |request| {
         let outcome = match request {
+            Request::Usage { pid } => host.usage(pid),
             Request::Start(req) => host.start_app(&req).map(|pid| Response::Started { pid }),
             Request::Kill { pid } => host.kill(pid).map(|()| Response::Killed),
             Request::ProgramPid { pid } => host
@@ -4346,6 +4375,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         ));
         runtime
     };
+    let processes = Arc::new(Processes::default());
     let host = Arc::new(Host {
         seapp: load_seapp(&placed)?,
         app_env,
@@ -4364,7 +4394,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,
         break_mix: a.break_mix,
-        processes: Processes::default(),
+        meter: usage::Meter::new(usage_apps(&processes))?,
+        processes,
         clock: Mutex::new(IdleClock::new(resolve_idle_exit(a.idle_exit.unwrap_or(
             IdleExitArg::Value(if a.ui.is_some() {
                 IdleExit::Now

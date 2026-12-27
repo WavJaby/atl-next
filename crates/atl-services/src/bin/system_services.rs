@@ -385,6 +385,7 @@ fn main() -> Result<()> {
     // the connectivity service asks atld for the host's network on this connection (control `Network`)
     let network_control = Arc::clone(&control);
     let disk_control = Arc::clone(&control);
+    let usage_meter = Arc::clone(&control);
     // the package list: the system packages are scanned now through the host's file work (atl_services::install); the boot's sessions are installed once the table exists (Installer::boot), before any service answers
     let config = install::Config {
         abis: a.abis.clone(),
@@ -1293,6 +1294,7 @@ fn main() -> Result<()> {
             activity.clone(),
             key_maps,
             sensors,
+            usage_meter,
         ),
     )
     .context("addService compositor registry")?;

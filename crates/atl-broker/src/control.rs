@@ -186,6 +186,10 @@ pub enum Request {
     },
     /// The data root filesystem size and free space (statvfs; StorageStatsManager getTotalBytes / getFreeBytes). Answered [`Response::DiskSpace`].
     DiskSpace,
+    /// The run's CPU, RAM, VRAM and GPU use as the app of process `pid` sees it, for its debug overlay. Answered [`Response::Usage`].
+    Usage {
+        pid: i32,
+    },
     /// installd getAppSize over `packages`, summed. Answered [`Response::Sizes`].
     AppSize {
         packages: Vec<SizedPackage>,
@@ -280,7 +284,8 @@ impl Request {
             | Request::LauncherSync { .. }
             | Request::Use { .. }
             | Request::Network
-            | Request::DiskSpace => Lane::Inline,
+            | Request::DiskSpace
+            | Request::Usage { .. } => Lane::Inline,
         }
     }
 }
@@ -380,6 +385,10 @@ pub enum Response {
     },
     Sizes {
         sizes: AppSizes,
+    },
+    /// atl-services-types `usage::Report` as JSON; `null` before the first reading.
+    Usage {
+        report: String,
     },
     Error {
         message: String,
