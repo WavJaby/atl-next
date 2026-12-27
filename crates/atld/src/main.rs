@@ -2834,6 +2834,13 @@ impl Host {
         })
     }
 
+    /// Control `stop`: the end has begun before its `ok` goes out, not when the main loop wakes, so a `start` sent after that `ok` is answered [`ENDING`]. Under the clock lock, as [`Host::idle_end`].
+    fn stop(&self) {
+        let _clock = self.clock();
+        self.ending.store(true, Ordering::Release);
+        let _ = self.done.send(End::Stop);
+    }
+
     /// Runs `answer` as a request in flight: in use until it returns. [`ENDING`] once the run's end has begun.
     fn request(&self, answer: impl FnOnce() -> String) -> String {
         {
@@ -3036,7 +3043,7 @@ fn serve_run_control(host: Arc<Host>, listener: UnixListener) {
         let reply = match line.split_once(' ').unwrap_or((line, "")) {
             ("stop", "") => {
                 log(format_args!("control: stop"));
-                let _ = host.done.send(End::Stop);
+                host.stop();
                 "ok".to_owned()
             }
             ("start", component) if !component.is_empty() => {
