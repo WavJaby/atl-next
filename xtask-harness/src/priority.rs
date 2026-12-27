@@ -118,13 +118,28 @@ fn nices(threads: &Threads, comm: &str) -> BTreeSet<i32> {
         .collect()
 }
 
+/// The nices judged for `comm`. A frame-chain name is also carried by the threads that thread started (they inherit its comm, and whatever nice it had then), so only the chain's own thread counts: the oldest, i.e. the lowest tid.
+fn judged(threads: &Threads, comm: &str) -> BTreeSet<i32> {
+    if !FRAME.contains(&comm) {
+        return nices(threads, comm);
+    }
+    threads
+        .get(comm)
+        .into_iter()
+        .flatten()
+        .min_by_key(|&&(tid, _)| tid)
+        .map(|&(_, nice)| nice)
+        .into_iter()
+        .collect()
+}
+
 /// Waits until `atl-display` reads `nice` and every sound thread exists; the threads then (at `limit`, whatever they read).
 fn at_display_nice(atld: u32, nice: i32, limit: Instant) -> Threads {
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let now = threads(atld);
         let ready = SOUND.iter().all(|c| now.contains_key(*c))
-            && nices(&now, "atl-display") == BTreeSet::from([nice]);
+            && judged(&now, "atl-display") == BTreeSet::from([nice]);
         if ready || Instant::now() > limit {
             // the members of the chain are raised one syscall after another: read once more
             std::thread::sleep(Duration::from_millis(500));
@@ -137,7 +152,7 @@ fn at_display_nice(atld: u32, nice: i32, limit: Instant) -> Threads {
 fn check(phase: &str, threads: &Threads, want: &[(&str, i32)]) -> bool {
     let mut ok = true;
     for &(comm, nice) in want {
-        let got = nices(threads, comm);
+        let got = judged(threads, comm);
         let pass = got == BTreeSet::from([nice]);
         ok &= pass;
         println!(
