@@ -43,7 +43,8 @@ use binder::{ExceptionCode, Interface, Status, ThreadState};
 
 use crate::package_state::{
     COMPONENT_ENABLED_STATE_DEFAULT, COMPONENT_ENABLED_STATE_DISABLED,
-    COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED,
+    COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED, COMPONENT_ENABLED_STATE_DISABLED_USER,
+    COMPONENT_ENABLED_STATE_ENABLED, MATCH_DISABLED_UNTIL_USED_COMPONENTS,
 };
 use crate::packages::{GET_META_DATA, PackageRecord, PackageTable, Packages, Permissions};
 use crate::shell_command::run_package;
@@ -3242,7 +3243,13 @@ mod tests {
             state.user_state().component("a", "a.Pub"),
             COMPONENT_ENABLED_STATE_DISABLED
         );
-        assert_eq!(events.sends.lock().expect("sends").len(), 1);
+        // a.R is not exported: its PACKAGE_CHANGED goes to a's uid alone; a.Pub is exported: a second one to every receiver (BroadcastHelper :351-437).
+        // The package gets one force stop.
+        let sends = events.sends.lock().expect("sends");
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0].1, Some(10_001));
+        assert_eq!(sends[1].1, None);
+        drop(sends);
         assert_eq!(*events.stopped.lock().expect("stopped"), ["a"]);
     }
 
