@@ -50,6 +50,7 @@ pub(crate) mod ffi {
         fn track_flush_if_needed(track: Pin<&mut Track>);
         fn track_frames_ready(track: Pin<&mut Track>) -> u64;
         fn track_frames_flushed(track: Pin<&mut Track>) -> i64;
+        fn track_frames_ready_unflushed(track: &Track) -> u64;
         fn track_frames_released(track: Pin<&mut Track>) -> i64;
         fn track_client_gain(track: Pin<&mut Track>, left: &mut f32, right: &mut f32);
         fn track_shaper_gain(track: Pin<&mut Track>, frame: i64) -> f32;

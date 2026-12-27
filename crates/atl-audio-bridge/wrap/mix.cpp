@@ -184,6 +184,10 @@ uint64_t track_frames_ready(Track& track) {
     return track.proxy->framesReady();
 }
 
+uint64_t track_frames_ready_unflushed(const Track& track) {
+    return track.proxy->framesReadySafe();
+}
+
 int64_t track_frames_flushed(Track& track) {
     return track.proxy->framesFlushed();
 }

@@ -6,7 +6,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::{Mutex, MutexGuard};
 
-use atl_audio_bridge::{Control, Mapping, Track as Server};
+use atl_audio_bridge::{Control, Counts, Mapping, Track as Server};
 use atl_audioflinger_stubs::aidl::android::media::IAudioTrack::{BnAudioTrack, IAudioTrack};
 use av_types_aidl::mangled::{
     _7_android_5_media_17_VolumeShaperState as VolumeShaperState,
@@ -232,7 +232,34 @@ struct Track {
     state: Mutex<State>,
 }
 
+/// One line per state change of a track (none per quantum): what a play's start/stop/pause/flush sequence was and where the server side stood after each call.
+fn log_change(name: i32, call: &str, from: State, to: State, counts: Option<Counts>) {
+    if let Some(Counts {
+        released,
+        ready,
+        flushed,
+    }) = counts
+    {
+        tracing::info!(
+            "audio-track: id={name} call={call} state={from:?}->{to:?} released={released} ready={ready} flushed={flushed}"
+        );
+    }
+}
+
 impl Track {
+    /// Sets the state, applies `call` in the mix and logs the change.
+    fn change(&self, state: &mut State, to: State, call: Control) {
+        let from = std::mem::replace(state, to);
+        let counts = output::control(&self.mixer, self.name, call);
+        let call = match call {
+            Control::Start => "start",
+            Control::Stop => "stop",
+            Control::Pause => "pause",
+            Control::Flush => "flush",
+        };
+        log_change(self.name, call, from, to, counts);
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // a poisoned lock still holds a plain enum
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -242,7 +269,9 @@ impl Track {
 impl Drop for Track {
     fn drop(&mut self) {
         // the mixer lets go of the track's server side before the region goes
-        output::remove_track(&self.mixer, self.name);
+        let state = *self.state();
+        let counts = output::remove_track(&self.mixer, self.name);
+        log_change(self.name, "remove", state, state, counts);
     }
 }
 
@@ -272,8 +301,7 @@ impl IAudioTrack for Track {
         atl_diag::answered(INTERFACE, "start");
         let mut state = self.state();
         if *state != State::Active {
-            *state = State::Active;
-            output::control(&self.mixer, self.name, Control::Start);
+            self.change(&mut state, State::Active, Control::Start);
         }
         Ok(NO_ERROR)
     }
@@ -283,8 +311,7 @@ impl IAudioTrack for Track {
         atl_diag::answered(INTERFACE, "stop");
         let mut state = self.state();
         if matches!(*state, State::Active | State::Paused) {
-            *state = State::Stopped;
-            output::control(&self.mixer, self.name, Control::Stop);
+            self.change(&mut state, State::Stopped, Control::Stop);
         }
         Ok(())
     }
@@ -294,8 +321,7 @@ impl IAudioTrack for Track {
         atl_diag::answered(INTERFACE, "pause");
         let mut state = self.state();
         if *state == State::Active {
-            *state = State::Paused;
-            output::control(&self.mixer, self.name, Control::Pause);
+            self.change(&mut state, State::Paused, Control::Pause);
         }
         Ok(())
     }
@@ -305,8 +331,7 @@ impl IAudioTrack for Track {
         atl_diag::answered(INTERFACE, "flush");
         let mut state = self.state();
         if *state != State::Active {
-            *state = State::Idle;
-            output::control(&self.mixer, self.name, Control::Flush);
+            self.change(&mut state, State::Idle, Control::Flush);
         }
         Ok(())
     }
