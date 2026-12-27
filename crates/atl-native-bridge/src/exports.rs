@@ -244,9 +244,9 @@ unsafe fn shorty_arg(shorty: *const c_char) -> Option<Vec<u8>> {
     (!shorty.is_null()).then(|| unsafe { CStr::from_ptr(shorty) }.to_bytes().to_vec())
 }
 
-/// The trampoline of guest function `f`, or null with the reason for `getError`.
-fn trampoline(f: usize, kind: Down, shorty: Option<&[u8]>) -> *mut c_void {
-    loader::trampoline(f, kind, shorty)
+/// The trampoline of guest function `f` (looked up as `name`, if it was), or null with the reason for `getError`.
+fn trampoline(f: usize, name: Option<&CStr>, kind: Down, shorty: Option<&[u8]>) -> *mut c_void {
+    loader::trampoline(f, name, kind, shorty)
         .map_err(fail)
         .map_or(std::ptr::null_mut(), |t| t as *mut c_void)
 }
@@ -492,7 +492,7 @@ pub unsafe fn getTrampolineWithJNICallType(
     let shorty = unsafe { shorty_arg(shorty) };
     loader::symbol(handle as usize, name).map_or(std::ptr::null_mut(), |f| {
         let (kind, shorty) = down_kind(Some(name), shorty.as_deref(), jni_call_type);
-        trampoline(f, kind, shorty)
+        trampoline(f, Some(name), kind, shorty)
     })
 }
 
@@ -509,7 +509,7 @@ pub unsafe fn getTrampolineForFunctionPointer(
     // SAFETY: the header's contract.
     let shorty = unsafe { shorty_arg(shorty) };
     let (kind, shorty) = down_kind(None, shorty.as_deref(), jni_call_type);
-    trampoline(method as usize, kind, shorty)
+    trampoline(method as usize, None, kind, shorty)
 }
 
 /// Whether `method` is guest code: inside an object the guest linker loaded.

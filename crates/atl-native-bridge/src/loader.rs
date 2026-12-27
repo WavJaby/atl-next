@@ -343,10 +343,20 @@ pub fn symbol(handle: usize, name: &CStr) -> Option<usize> {
 }
 
 /// A host-callable trampoline into guest function `f` taking a first argument of `kind`, with ART's JNI `shorty` (None for JNI_OnLoad / JNI_OnUnload). One per function, kind and shorty (`Active::down` deduplicates): ART may ask again for the same symbol.
-/// A refusal is also counted with its reason (atl-diag `refused`, key `native-bridge.trampoline`): ART reports a null trampoline without calling `getError`, so the reason would otherwise reach no log.
-pub fn trampoline(f: usize, kind: Down, shorty: Option<&[u8]>) -> Result<usize, String> {
-    active().down(f, kind, shorty).inspect_err(|e| {
-        atl_diag::count(atl_diag::REFUSED, "native-bridge.trampoline", Some(e));
+/// A refusal is also counted with its reason (atl-diag `refused`, key `native-bridge.trampoline`): ART reports a null trampoline without calling `getError`, so the reason would otherwise reach no log. The reason names the function by `name`, the symbol it was looked up by (a JNI symbol spells its Java class and method), or by its address: `RegisterNatives` passes no name.
+pub fn trampoline(
+    f: usize,
+    name: Option<&CStr>,
+    kind: Down,
+    shorty: Option<&[u8]>,
+) -> Result<usize, String> {
+    active().down(f, kind, shorty).map_err(|e| {
+        let e = match name {
+            Some(name) => format!("{}: {e}", name.to_string_lossy()),
+            None => format!("guest function {f:#x}: {e}"),
+        };
+        atl_diag::count(atl_diag::REFUSED, "native-bridge.trampoline", Some(&e));
+        e
     })
 }
 
