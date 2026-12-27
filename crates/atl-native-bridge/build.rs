@@ -215,15 +215,25 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`). `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
     "eglGetProcAddress",
     "android_getaddrinfofornetwork",
+    "ANativeActivity_finish",
+    "ANativeActivity_setWindowFormat",
+    "ANativeActivity_setWindowFlags",
+    "ANativeActivity_showSoftInput",
+    "ANativeActivity_hideSoftInput",
 ];
-/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle).
+/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs).
 const ILP32_PROXY_SHIMS: &[&str] = &[
     "android_getaddrinfofornetwork",
+    "ANativeActivity_finish",
+    "ANativeActivity_setWindowFormat",
+    "ANativeActivity_setWindowFlags",
+    "ANativeActivity_showSoftInput",
+    "ANativeActivity_hideSoftInput",
     "ANativeWindow_lock",
     "ANativeWindow_unlockAndPost",
     "AAsset_getBuffer",
@@ -2990,6 +3000,10 @@ fn bindings_table(
     if qemu && equal_model {
         code.push_str(&sl_layout);
     }
+    // engine/native_activity.rs reads a 64-bit guest's from the arm64 table, a 32-bit one's from the arm table
+    if qemu {
+        code.push_str(&activity_layout_rs(guest_view)?);
+    }
     Ok((code, ilp32_rows))
 }
 
@@ -3060,9 +3074,76 @@ fn sl_layout_rs(host: &atl_bridgegen::ir::ArchView) -> Result<String> {
     Ok(out)
 }
 
+/// The members of `ANativeActivity` and of `ANativeActivityCallbacks` (native_activity.h), in order: engine/native_activity.rs indexes its layouts by them.
+const ACTIVITY_MEMBERS: &[&str] = &[
+    "callbacks",
+    "vm",
+    "env",
+    "clazz",
+    "internalDataPath",
+    "externalDataPath",
+    "sdkVersion",
+    "instance",
+    "assetManager",
+    "obbPath",
+];
+const ACTIVITY_CALLBACKS: &[&str] = &[
+    "onStart",
+    "onResume",
+    "onSaveInstanceState",
+    "onPause",
+    "onStop",
+    "onDestroy",
+    "onWindowFocusChanged",
+    "onNativeWindowCreated",
+    "onNativeWindowResized",
+    "onNativeWindowRedrawNeeded",
+    "onNativeWindowDestroyed",
+    "onInputQueueCreated",
+    "onInputQueueDestroyed",
+    "onContentRectChanged",
+    "onConfigurationChanged",
+    "onLowMemory",
+];
+
+/// The two records' layouts in a table's guest view: size, then each member's byte offset.
+fn activity_layout_rs(guest: &atl_bridgegen::ir::ArchView) -> Result<String> {
+    let mut out = String::new();
+    for (record, konst, members) in [
+        ("ANativeActivity", "ACTIVITY_LAYOUT", ACTIVITY_MEMBERS),
+        (
+            "ANativeActivityCallbacks",
+            "ACTIVITY_CALLBACKS_LAYOUT",
+            ACTIVITY_CALLBACKS,
+        ),
+    ] {
+        let r = guest
+            .records
+            .get(record)
+            .with_context(|| format!("no record {record}"))?;
+        let names: Vec<&str> = r.fields.iter().map(|f| f.name.as_str()).collect();
+        ensure!(
+            names == members,
+            "{record}: members {names:?}, native_activity.rs mirrors {members:?}"
+        );
+        let at: Vec<String> = std::iter::once(r.size)
+            .chain(r.fields.iter().map(|f| f.offset))
+            .map(|v| v.to_string())
+            .collect();
+        out.push_str(&format!(
+            "/// `{record}` in this table's guest view: size, then each member's byte offset.\npub const {konst}: [u64; {}] = [{}];\n",
+            at.len(),
+            at.join(", ")
+        ));
+    }
+    Ok(out)
+}
+
 /// A break is the cargo feature `break-<name>` (Cargo.toml: one per [`BREAKS`] row), enabled on the command line only. Cargo keys the build script and the crate by features, so a break is its own build and a plain build never reruns for one. The cfg reaches this package only; a global RUSTFLAGS cfg reached every crate and failed unrelated builds.
 /// The deliberate breaks: name -> the cfg it turns on. A break is a gate failing on purpose: red with it, green without.
 const BREAKS: &[(&str, &str)] = &[
+    // engine/native_activity.rs: onSaveInstanceState answers nothing (native-activity gate, the recreated activity's state)
+    ("activity_no_state", "atl_nb_activity_no_state"),
     // the app gate's `glesPbuffer` (engine/vdso.rs): glClear's stub bound to the front's raw address, no crossing
     ("gl_direct", "atl_nb_gl_direct"),
     // the app gate's `jitUpCall` (engine::identity): GS = the record, not ART's Thread*, while an up call's host target runs

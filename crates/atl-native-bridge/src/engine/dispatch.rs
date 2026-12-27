@@ -468,6 +468,13 @@ fn down_body(d: &DownSlot, host: &mut AtlLanes) {
     if d.kind == Down::Env && rules.word_bits != AAPCS64.word_bits {
         local_refs(&d.params, host);
     }
+    // a NativeActivity's saved state is the framework's heap: a 32-bit guest reads a copy, given back after the call, as the framework's own buffer is (android_app_NativeActivity.cpp loadNativeCode_native)
+    let saved = (d.kind == Down::Activity && rules.word_bits != AAPCS64.word_bits)
+        .then(|| window_copy(host.regs[1] as usize, host.regs[2] as usize))
+        .flatten();
+    if let Some((at, _)) = saved {
+        host.regs[1] = at as u64;
+    }
     // the first argument of a JNI method, of JNI_OnLoad or of an SL callback is a host env, vm or interface: the guest's own object stands for it (jni.rs, sles.rs), and it is the first integer; an slObjectCallback's 6th is the 6th integer. Rewritten in the host's lanes before placement, so a 32-bit guest's placement sees the guest object (guest-addressable), never the host's
     #[cfg(not(atl_nb_down_noenv))]
     {
@@ -486,6 +493,9 @@ fn down_body(d: &DownSlot, host: &mut AtlLanes) {
     if let Some(h) = scoped {
         super::handles::release(h);
     }
+    if let Some((at, len)) = saved {
+        super::active().release(at, len);
+    }
     let class = match d.ret {
         b'V' => Class::Void,
         c => shorty_class(c).unwrap_or_else(|| {
@@ -503,6 +513,19 @@ fn down_body(d: &DownSlot, host: &mut AtlLanes) {
         (a.x0, a.v0)
     };
     (host.ret[0], host.fp[0]) = host_result(class, x, v, HOST);
+}
+
+/// A guest-addressable copy of the `len` host bytes at `from`, as (address, length); None for NULL or none.
+fn window_copy(from: usize, len: usize) -> Option<(usize, usize)> {
+    if from == 0 || len == 0 {
+        return None;
+    }
+    let at = super::active()
+        .reserve(len, (libc::PROT_READ | libc::PROT_WRITE) as u32)
+        .unwrap_or_else(|e| unsupported(&format!("NativeActivity: saved state: {e}")));
+    // SAFETY: the caller's `len` readable bytes into a fresh window of as many.
+    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, at as *mut u8, len) };
+    Some((at, len))
 }
 
 // The shells' frame is an `atl_lanes`: bridgegen's offsets (down.rs, written into the shells' asm) must be the struct's.
@@ -623,7 +646,8 @@ pub(in crate::engine) fn down_params(
         (Down::Vm, None) => return Ok(vec![Class::Ptr, Class::Ptr]),
         (Down::Env, Some(s)) => (&[Class::Ptr, Class::Ptr], s),
         // an ILP32 callback with a host object first: that object is the shorty's first `L`
-        (Down::Plain | Down::Handle(_), Some(s)) => (&[], s),
+        // a NativeActivity's create function too: its arguments are all in the shorty (exports.rs `ACTIVITY_SHORTY`)
+        (Down::Plain | Down::Handle(_) | Down::Activity, Some(s)) => (&[], s),
         // an SL callback: the interface first, then the shorty's (sles.rs gives one per callback type)
         (Down::Itf(_), Some(s)) => (&[Class::Ptr], s),
         (kind, shorty) => {
@@ -1275,6 +1299,10 @@ mod place_tests {
             Ok(vec![Class::Ptr, Class::Ptr])
         );
         assert!(down_params(Down::Env, None).is_err());
+        assert_eq!(
+            down_params(Down::Activity, Some(&b"VLLL"[..])),
+            Ok(vec![Class::Ptr, Class::Ptr, Class::Ptr])
+        );
         assert!(down_params(Down::Vm, Some(&b"V"[..])).is_err());
         assert!(down_params(Down::Env, Some(&b"QI"[..])).is_err());
     }

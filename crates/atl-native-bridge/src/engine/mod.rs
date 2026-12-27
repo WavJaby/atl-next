@@ -21,6 +21,7 @@ pub mod image;
 mod intercepts;
 pub mod jni;
 mod jni_copies;
+mod native_activity;
 mod ndk;
 mod netdb;
 pub mod objects;
@@ -62,6 +63,8 @@ pub enum Down {
     Itf(objects::TableId),
     /// ILP32 callback (build.rs `ILP32_CALLBACKS`): its first argument a host object of this handle type -> the guest's handle for it ([`handles::scoped`]), freed when the callback returns if issued for it. QEMU only: identity guests are LP64 and never get this kind.
     Handle(&'static str),
+    /// a NativeActivity's create function: its first argument the host `ANativeActivity*` -> the guest's copy (native_activity.rs `adopt`); a 32-bit guest's saved state, the second, -> a copy it can address
+    Activity,
 }
 
 impl Down {
@@ -72,6 +75,7 @@ impl Down {
             Down::Env => *first = jni::guest_env(*first),
             Down::Vm => *first = jni::guest_vm(*first),
             Down::Itf(t) => sles::down_args(t, first, sixth),
+            Down::Activity => *first = native_activity::adopt(*first),
         }
     }
 

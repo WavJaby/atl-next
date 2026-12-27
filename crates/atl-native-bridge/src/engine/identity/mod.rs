@@ -687,9 +687,12 @@ pub fn bind(target: usize) -> Option<usize> {
     Some(base + i * encodings::SLOT)
 }
 
+/// [`Down::Activity`]'s kind word: past every interface table's, and positive as the stub's sign-extending `push` needs.
+const ACTIVITY_CODE: u32 = i32::MAX as u32;
+
 /// The identity stub's encoding of a [`Down`] kind.
 impl Down {
-    /// The kind word a down stub pushes for [`attach_entry`]: 0 plain, 1 env, 2 vm, 3 + table for an interface.
+    /// The kind word a down stub pushes for [`attach_entry`]: 0 plain, 1 env, 2 vm, 3 + table for an interface, [`ACTIVITY_CODE`] a NativeActivity.
     pub const fn code(self) -> u32 {
         match self {
             Down::Plain => 0,
@@ -698,6 +701,7 @@ impl Down {
             Down::Itf(t) => 3 + t as u32,
             // ILP32 only (QEMU): `identity::down` refuses it before a stub is made
             Down::Handle(_) => u32::MAX,
+            Down::Activity => ACTIVITY_CODE,
         }
     }
 
@@ -707,6 +711,7 @@ impl Down {
             0 => Down::Plain,
             1 => Down::Env,
             2 => Down::Vm,
+            c if c == ACTIVITY_CODE as usize => Down::Activity,
             c => Down::Itf(c - 3),
         }
     }
@@ -938,6 +943,7 @@ mod tests {
             (Down::Env, 1),
             (Down::Vm, 2),
             (Down::Itf(7), 10),
+            (Down::Activity, 0x7fff_ffff),
         ] {
             let s = down_stub(target, kind);
             assert_eq!(s[0], 0x68);

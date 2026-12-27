@@ -370,6 +370,20 @@ fn shim(name: &str) -> Option<usize> {
         "android_getaddrinfofornetwork" => {
             super::netdb::getaddrinfo_for_network as *const () as usize
         }
+        // libandroid, build.rs `PROXY_SHIMS`: the guest's `ANativeActivity*` back to the host's struct
+        "ANativeActivity_finish" => super::native_activity::finish as *const () as usize,
+        "ANativeActivity_setWindowFormat" => {
+            super::native_activity::set_window_format as *const () as usize
+        }
+        "ANativeActivity_setWindowFlags" => {
+            super::native_activity::set_window_flags as *const () as usize
+        }
+        "ANativeActivity_showSoftInput" => {
+            super::native_activity::show_soft_input as *const () as usize
+        }
+        "ANativeActivity_hideSoftInput" => {
+            super::native_activity::hide_soft_input as *const () as usize
+        }
         // ILP32 only, build.rs `ILP32_PROXY_SHIMS`: the locked buffer through a guest-addressable window copy
         "ANativeWindow_lock" => super::window::lock as *const () as usize,
         "ANativeWindow_unlockAndPost" => super::window::unlock_and_post as *const () as usize,

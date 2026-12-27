@@ -206,14 +206,32 @@ pub unsafe fn getTrampoline(
     unsafe { getTrampolineWithJNICallType(handle, name, shorty, len, kJNICallTypeRegular) }
 }
 
-/// What a JNI function's first argument is: ART calls `JNI_OnLoad` and `JNI_OnUnload` with a JavaVM (java_vm_ext.cc, through the trampoline lookup with no shorty); `@CriticalNative` methods get no env; every other method a JNIEnv.
-fn down_kind(name: Option<&CStr>, jni_call_type: u32) -> Down {
+/// The shorty a NativeActivity's create function is placed by: `void (ANativeActivity*, void* savedState, size_t savedStateSize)`, the size a pointer-wide word (native_activity.h).
+const ACTIVITY_SHORTY: &[u8] = b"VLLL";
+
+/// Whether a lookup with no shorty is one of AOSP's other native loaders', not a NativeActivity's: the Vulkan loader's layer entry points (libvulkan layers_extensions.cpp: `vk*` and `<layer>Get{Instance,Device}ProcAddr`) and the GLES layer loader's (libEGL egl_layers.h: `AndroidGLESLayer_*`). The bridge gives them no trampoline.
+fn loader_lookup(name: &[u8]) -> bool {
+    name.starts_with(b"vk")
+        || name.ends_with(b"GetInstanceProcAddr")
+        || name.ends_with(b"GetDeviceProcAddr")
+        || name.starts_with(b"AndroidGLESLayer_")
+}
+
+/// What a guest function's first argument is, and the shorty it is placed by. ART calls `JNI_OnLoad` and `JNI_OnUnload` with a JavaVM (java_vm_ext.cc, through the trampoline lookup with no shorty); `@CriticalNative` methods get no env; every other method, a JNIEnv.
+/// A named lookup with no shorty that is none of those is a NativeActivity's create function, whose name the app chooses (`android.app.func_name`; android_app_NativeActivity.cpp loadNativeCode_native).
+fn down_kind<'s>(
+    name: Option<&CStr>,
+    shorty: Option<&'s [u8]>,
+    jni_call_type: u32,
+) -> (Down, Option<&'s [u8]>) {
     if name == Some(c"JNI_OnLoad") || name == Some(c"JNI_OnUnload") {
-        Down::Vm
+        (Down::Vm, shorty)
+    } else if shorty.is_none() && name.is_some_and(|n| !loader_lookup(n.to_bytes())) {
+        (Down::Activity, Some(ACTIVITY_SHORTY))
     } else if jni_call_type == kJNICallTypeCriticalNative {
-        Down::Plain
+        (Down::Plain, shorty)
     } else {
-        Down::Env
+        (Down::Env, shorty)
     }
 }
 
@@ -473,7 +491,8 @@ pub unsafe fn getTrampolineWithJNICallType(
     // SAFETY: the header's contract.
     let shorty = unsafe { shorty_arg(shorty) };
     loader::symbol(handle as usize, name).map_or(std::ptr::null_mut(), |f| {
-        trampoline(f, down_kind(Some(name), jni_call_type), shorty.as_deref())
+        let (kind, shorty) = down_kind(Some(name), shorty.as_deref(), jni_call_type);
+        trampoline(f, kind, shorty)
     })
 }
 
@@ -489,11 +508,8 @@ pub unsafe fn getTrampolineForFunctionPointer(
 ) -> *mut c_void {
     // SAFETY: the header's contract.
     let shorty = unsafe { shorty_arg(shorty) };
-    trampoline(
-        method as usize,
-        down_kind(None, jni_call_type),
-        shorty.as_deref(),
-    )
+    let (kind, shorty) = down_kind(None, shorty.as_deref(), jni_call_type);
+    trampoline(method as usize, kind, shorty)
 }
 
 /// Whether `method` is guest code: inside an object the guest linker loaded.
@@ -508,6 +524,29 @@ pub unsafe fn isNativeBridgeFunctionPointer(method: *const c_void) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NativeActivity's lookup, by the NDK's default name and by an app's own; ART's and the loaders' lookups with no shorty stay what they were.
+    #[test]
+    fn a_named_lookup_with_no_shorty_is_a_native_activity() {
+        let kind = |name: &CStr| down_kind(Some(name), None, kJNICallTypeRegular);
+        for name in [c"ANativeActivity_onCreate", c"atl_activity_create"] {
+            assert_eq!(kind(name), (Down::Activity, Some(&b"VLLL"[..])));
+        }
+        assert_eq!(kind(c"JNI_OnLoad"), (Down::Vm, None));
+        assert_eq!(kind(c"JNI_OnUnload"), (Down::Vm, None));
+        for name in [
+            c"vkEnumerateInstanceLayerProperties",
+            c"VK_LAYER_xGetInstanceProcAddr",
+            c"VK_LAYER_xGetDeviceProcAddr",
+            c"AndroidGLESLayer_Initialize",
+        ] {
+            assert_eq!(kind(name), (Down::Env, None));
+        }
+        assert_eq!(
+            down_kind(None, Some(b"V"), kJNICallTypeRegular),
+            (Down::Env, Some(&b"V"[..]))
+        );
+    }
 
     #[test]
     fn load_diag_names_no_directory() {
