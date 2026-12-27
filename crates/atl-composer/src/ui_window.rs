@@ -228,7 +228,7 @@ fn closed_before_open(task: i32) -> bool {
     if !CLOSED.with_borrow(|c| c.contains(&task)) {
         return false;
     }
-    tracing::info!("atl-composer: ui: task {task} open refused: closed before its window opened");
+    tracing::info!("atl-composer: ui: task {task} not opened: closed before its window opened");
     atl_diag::count("ui-window", "open-task", Some("refused closed"));
     true
 }

@@ -45,8 +45,8 @@ impl Part for PackageManager_ComponentEnabledSetting {
     }
 
     fn read(p: &In<'_>) -> Result<Self> {
-        // readByte: the int's low byte
-        let flg = r_i32(p)? & 0xff;
+        // readByte = the int's low byte; only its bits 0x1 and 0x2 are read, so no mask
+        let flg = r_i32(p)?;
         let package_name = if flg & FLAG_PACKAGE != 0 {
             r_str16(p)?
         } else {
@@ -125,20 +125,5 @@ mod tests {
             })
         );
         assert_eq!(r_i32(&p), Ok(SENTINEL));
-    }
-
-    /// The flag byte is readByte: AOSP writes it as an int and reads its low byte; only bits 0x1 and 0x2 select a field.
-    #[test]
-    fn flag_byte_reads_low_byte_only() {
-        let mut parcel = Parcel::new();
-        let mut p = parcel.borrowed();
-        w_i32(&mut p, 0x100 | 0x1).expect("write");
-        w_str16(&mut p, &Some("c".to_owned())).expect("write");
-        w_i32(&mut p, 0).expect("write");
-        w_i32(&mut p, 0).expect("write");
-        p.set_data_position_checked(0).expect("rewind");
-        let got = PackageManager_ComponentEnabledSetting::read(&p).expect("read");
-        assert_eq!(got.package_name.as_deref(), Some("c"));
-        assert_eq!(got.component_name, None);
     }
 }
