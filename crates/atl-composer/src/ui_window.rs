@@ -154,7 +154,7 @@ fn spawn_asks(task: i32) -> mpsc::SyncSender<()> {
                 OVERLAYS.with_borrow_mut(|o| {
                     if let Some(state) = o.get_mut(&task).filter(|s| s.visible()) {
                         state.record_sensors(answer, tilt_deg, Instant::now());
-                        state.record_usage(Instant::now());
+                        state.record_usage(usage, Instant::now());
                     }
                 });
             });

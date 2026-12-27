@@ -157,6 +157,15 @@ fn scope_text(s: &Scope, cores: u32) -> String {
     )
 }
 
+/// The log form of a scope: `cpu=<cores>` (`-` without a rate) and `ram=<MiB>`, the numbers the overlay shows.
+fn scope_log(s: &Scope) -> String {
+    let cpu = match s.cpu {
+        Rate::Pct(p) => format!("{:.3}", p / 100.0),
+        Rate::Waiting | Rate::Refused => "-".to_owned(),
+    };
+    format!("cpu={cpu} ram={}", s.ram_bytes >> 20)
+}
+
 /// The busiest engine of the scope.
 fn gpu_text(gpu: &Gpu) -> String {
     match gpu {
@@ -486,8 +495,16 @@ impl Overlay {
         self.gl = gl;
     }
 
-    /// The services' usage answer, got at `at`.
+    /// The services' usage answer, got at `at`; a report is logged as one `diag: overlay usage` line (the overlay stage reads it).
     pub fn record_usage(&mut self, answer: Result<Option<Report>, String>, at: Instant) {
+        if let Ok(Some(r)) = &answer {
+            tracing::info!(
+                "diag: overlay usage app {} | atld {} | all {}",
+                scope_log(&r.app),
+                scope_log(&r.atld),
+                scope_log(&r.all)
+            );
+        }
         self.usage = Usage {
             answer: Some(answer),
             since: Some(at),
