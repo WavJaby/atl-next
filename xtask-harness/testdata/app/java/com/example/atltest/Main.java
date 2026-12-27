@@ -436,6 +436,41 @@ public class Main extends Activity {
         }
     }
 
+    /**
+     * The webview-frames line (app.rs WEBVIEW_FRAMES): a client that records and cancels everything it is asked, on a page with an https iframe, then (after the load) a script-made about:blank
+     * iframe and a custom-scheme one. Chromium asks a subframe for the custom scheme only. Read NAV_SETTLE_MS after the script made them.
+     */
+    private void webViewFrames() {
+        try {
+            final android.webkit.WebView w = new android.webkit.WebView(this);
+            final java.util.TreeMap<String, Boolean> asked = new java.util.TreeMap<String, Boolean>();
+            final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+            w.getSettings().setJavaScriptEnabled(true);
+            w.setWebViewClient(new android.webkit.WebViewClient() {
+                boolean finished;
+                @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view, android.webkit.WebResourceRequest r) {
+                    asked.put(r.getUrl().toString(), r.isForMainFrame());
+                    return true;
+                }
+                @Override public void onPageFinished(final android.webkit.WebView view, String url) {
+                    if (finished) return;
+                    finished = true;
+                    view.evaluateJavascript("['about:blank','atl-test://frame'].forEach(function(u){var f=document.createElement('iframe');f.src=u;document.body.appendChild(f)})", null);
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            Log.i("AtlTest", "webview-frames: asked=" + asked.keySet() + " main=" + asked.values());
+                            view.destroy();
+                        }
+                    }, NAV_SETTLE_MS);
+                }
+            });
+            mNavViews.add(w);
+            w.loadDataWithBaseURL(NAV_BASE, "<html><body><iframe src='https://127.0.0.1:49151/frame'></iframe></body></html>", "text/html", null, null);
+        } catch (Throwable e) {
+            Log.i("AtlTest", "webview-frames: threw=" + e);
+        }
+    }
+
     /** Keeps the navigation rows' WebViews reachable until their lines are logged. */
     private final java.util.List<android.webkit.WebView> mNavViews = new java.util.ArrayList<>();
 
@@ -1400,6 +1435,7 @@ public class Main extends Activity {
                         webViewNavigation("webview-override", "atl-test://done?x=1", true, false);
                         webViewNavigation("webview-scheme", "atl-test://fail", false, false);
                         webViewNavigation("webview-http", "http://127.0.0.1:49151/next", false, true);
+                        webViewFrames();
                         webViewThreads();
                         webViewReenter();
                         webViewSlowCallback();

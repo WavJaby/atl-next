@@ -169,7 +169,7 @@ const REMOTE_SKIPPED: [(&str, &str); 4] = [
         "atld ends at the target's limit (timeout), not at the gate's stop, so the exit rows have nothing to compare",
     ),
     (
-        "webview-ua, webview-settings, webview-create-window, webview-cookie-set, webview-cookie-web, webview-download, webview-scale, webview-override, webview-scheme, webview-http, webview-threads, webview-reenter, webview-bridge-views, webview-bridge-latency, webview-slow-callback, webview-looper-thread, webview-classloader",
+        "webview-ua, webview-settings, webview-create-window, webview-cookie-set, webview-cookie-web, webview-download, webview-scale, webview-override, webview-scheme, webview-http, webview-frames, webview-threads, webview-reenter, webview-bridge-views, webview-bridge-latency, webview-slow-callback, webview-looper-thread, webview-classloader",
         "WebKitSettings needs a GDK display: no compositor on a headless run",
     ),
     (
@@ -1032,6 +1032,14 @@ const WEBVIEW_HTTP: Line = Line {
     ),
     timing: Timing::Async,
 };
+/// Main.webViewFrames' line (Chromium AwContentRendererClient::HandleNavigation): in subframes only the custom scheme is asked, not http(s) or about:. `main=` is printed, not judged: WebKitGTK
+/// names the frame from 2.56 (false there), below it the request says main.
+const WEBVIEW_FRAMES: Line = Line {
+    row: "webview-frames",
+    prefix: "AtlTest: webview-frames: ",
+    want: Want::Prefix("asked=[atl-test://frame] main="),
+    timing: Timing::Async,
+};
 /// Main.webViewThreads' line (display-thread S2, WTC S5 row 1): every client callback of a main-Looper WebView runs on the WebView's Looper (`wv`: WebView.checkThread's thread; CTS
 /// WebViewSyncLoader.pumpMessages waits for load callbacks by looping that Looper; evaluateJavascript's callback "on the UI thread", WebView.java:878); the @JavascriptInterface method runs on a
 /// background thread (WebView.java:1915), named `JavaBridge` as in Chromium's provider (the name: Chromium, not AOSP; the AOSP part is "not the WebView's Looper", no `:wv` suffix).
@@ -1642,7 +1650,7 @@ struct Line {
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
 /// provisioned: Main.provisioned polls Settings.Global.DEVICE_PROVISIONED and Settings.Secure.USER_SETUP_COMPLETE until both read 1, which AOSP's Provision writes once it has run (the boot's
 /// HOME start). `--provision-break` places no Provision: both stay 0 and the line never comes.
-const LOG_LINES: [Line; 43] = [
+const LOG_LINES: [Line; 44] = [
     Line {
         row: "provisioned",
         prefix: "AtlTest: provisioned: ",
@@ -1777,6 +1785,7 @@ const LOG_LINES: [Line; 43] = [
     WEBVIEW_OVERRIDE,
     WEBVIEW_SCHEME,
     WEBVIEW_HTTP,
+    WEBVIEW_FRAMES,
     WEBVIEW_THREADS,
     WEBVIEW_REENTER,
     WEBVIEW_BRIDGE_VIEWS,

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use atl_platform_ui_api::abi::{
     self, BytesOut, CookieList, CookieView, EvalResultView, ReplyAbi, SendCallback, Str,
@@ -20,7 +21,9 @@ use atl_platform_ui_api::abi::{
 use atl_platform_ui_api::webview::{
     Cookie, CookiePolicy, LoadError, NavigationReply, PromptReply, WebSetting,
 };
+use libloading::os::unix::{Library, RTLD_NOW};
 use webkit6::glib;
+use webkit6::glib::translate::ToGlibPtr;
 use webkit6::prelude::*;
 
 static VTABLE: WebViewVtable = WebViewVtable {
@@ -273,7 +276,7 @@ struct Events {
 }
 
 /// A parked popup's first navigation: the one whose URI equals what `create` received is held until adoption (`held`); adopted before it came -> `released`, it proceeds when it comes.
-/// No frame evidence in WebKitGTK's API (`frame_name` None for main and injected subframe alike, a34 gate f2), so the URI match is the identity.
+/// No frame evidence in WebKitGTK's API below 2.56 (`frame_name` None for main and injected subframe alike, a34 gate f2), so the URI match is the identity.
 struct Park {
     uri: String,
     held: Option<webkit6::PolicyDecision>,
@@ -429,6 +432,33 @@ fn scheme(uri: &str) -> Option<String> {
     ok.then(|| s.to_ascii_lowercase())
 }
 
+/// Whether the navigation targets the main frame, as the engine says (webkit_navigation_action_get_target_frame_info, WebKitGTK 2.56, probed by symbol); None below it: NavigationAction
+/// carries no frame there. A null target frame = a new window's own.
+fn targets_main_frame(action: &webkit6::NavigationAction) -> Option<bool> {
+    type TargetFrame = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type IsMainFrame = unsafe extern "C" fn(*mut c_void) -> glib::ffi::gboolean;
+    static API: OnceLock<Option<(TargetFrame, IsMainFrame)>> = OnceLock::new();
+    let api = API.get_or_init(|| {
+        // SAFETY: the soname this module links, already loaded: no new initializer runs.
+        let lib = unsafe { Library::open(Some("libwebkitgtk-6.0.so.4"), RTLD_NOW) }.ok()?;
+        // SAFETY: the signatures are WebKitNavigationAction.h's and WebKitFrameInfo.h's (2.56).
+        let target =
+            unsafe { lib.get::<TargetFrame>(b"webkit_navigation_action_get_target_frame_info\0") };
+        // SAFETY: as above.
+        let is_main = unsafe { lib.get::<IsMainFrame>(b"webkit_frame_info_is_main_frame\0") };
+        let api = Some((*target.ok()?, *is_main.ok()?));
+        // the pointers outlive this handle
+        std::mem::forget(lib);
+        api
+    });
+    let (target, is_main) = (*api)?;
+    let ptr = ToGlibPtr::<*const webkit6::ffi::WebKitNavigationAction>::to_glib_none(action).0;
+    // SAFETY: `ptr` is `action`'s, alive here; the frame info is owned by the action (transfer none).
+    let frame = unsafe { target(ptr.cast_mut().cast()) };
+    // SAFETY: a non-null frame info of the live action.
+    Some(frame.is_null() || unsafe { is_main(frame) } != 0)
+}
+
 /// A navigation-action decision: held (WebKit waits on a decision whose ref is held and neither `use` nor `ignore` was called) and reported as NAVIGATION, unless it is not the app's to decide
 /// ([`WebEvent::Navigation`](atl_platform_ui_api::webview::WebEvent::Navigation) lists them) -> WebKit's default. The reply ignores it (taken), or uses it; a scheme no engine loader takes is
 /// ignored and reported as a LOAD_FAILED of kind UnsupportedScheme instead, so the page stays (Chromium shows an error for it; WebKit would start a load and show its error page).
@@ -455,16 +485,31 @@ fn navigation_policy(ev: &Rc<Events>, decision: &webkit6::PolicyDecision) -> boo
         action.is_user_gesture(),
         action.navigation_type(),
     );
-    ev.navigating.take();
-    if !redirect && ev.provider_load.replace(false) {
-        ev.navigating.replace(Some(uri));
+    let scheme = scheme(&uri).unwrap_or_default();
+    let main_frame = targets_main_frame(&action);
+    // Chromium never asks for http, https or about in a subframe (AwContentRendererClient::HandleNavigation). Without frame evidence every about: is taken for a subframe's: the captcha
+    // and ad iframes navigate to it, a page's top frame rarely does
+    let not_asked = match main_frame {
+        Some(true) => false,
+        Some(false) => matches!(scheme.as_str(), "http" | "https" | "about"),
+        None => scheme == "about",
+    };
+    if not_asked {
         return false;
     }
-    let scheme = scheme(&uri).unwrap_or_default();
+    let main_frame_or_unknown = main_frame != Some(false);
+    if main_frame_or_unknown {
+        ev.navigating.take();
+        if !redirect && ev.provider_load.replace(false) {
+            ev.navigating.replace(Some(uri));
+            return false;
+        }
+    }
     let engine_loads = ENGINE_SCHEMES.contains(&scheme.as_str());
-    // an engine-loaded document (http(s), and the about:blank / data: iframes ad pages make: Battle Cats TW's AdMob client cancelled two `about:` ones, 2026-11-18) while the page loads;
+    // without frame evidence, an engine-loaded document (http(s), data: iframes) while the page loads is taken for a subframe's first load;
     // a custom scheme is always the app's to decide (WebViewClient javadoc: "may be called for subframes and with non-HTTP(S) schemes")
-    let subframe_load = engine_loads
+    let subframe_load = main_frame.is_none()
+        && engine_loads
         && !gesture
         && !redirect
         && kind == webkit6::NavigationType::Other
@@ -488,13 +533,14 @@ fn navigation_policy(ev: &Rc<Events>, decision: &webkit6::PolicyDecision) -> boo
             if taken.is_some() {
                 d.ignore();
             } else if engine_loads {
-                if let Some(ev) = ev.upgrade() {
+                if let Some(ev) = ev.upgrade().filter(|_| main_frame_or_unknown) {
                     ev.navigating.replace(Some(nav_uri));
                 }
                 d.use_();
             } else {
                 d.ignore();
-                if let Some(ev) = ev.upgrade() {
+                // LoadFailed names the main frame only: a subframe's refusal is not reported
+                if let Some(ev) = ev.upgrade().filter(|_| main_frame_or_unknown) {
                     // Chromium's net error text for the case (net_error_list.h UNKNOWN_URL_SCHEME), which WebResourceError.getDescription shows
                     ev.emit(
                         web_event::LOAD_FAILED,
@@ -508,7 +554,10 @@ fn navigation_policy(ev: &Rc<Events>, decision: &webkit6::PolicyDecision) -> boo
             }
         });
     });
-    let mut flags = web_event::FLAG_MAIN_FRAME;
+    let mut flags = 0;
+    if main_frame_or_unknown {
+        flags |= web_event::FLAG_MAIN_FRAME;
+    }
     if redirect {
         flags |= web_event::FLAG_REDIRECT;
     }
