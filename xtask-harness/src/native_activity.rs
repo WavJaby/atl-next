@@ -138,13 +138,15 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         "--host {}: no identity engine (arches.toml), so the app needs a foreign --fixture-arch",
         args.host
     );
+    // one work dir per ISA: both rows of check_gates.rs run at the same time
+    let key = format!("{GATE}-{isa}");
     let rt = Runtime::new(
         root,
         GATE,
         &args.host,
         args.out.as_deref(),
         args.java_out.as_deref(),
-        GATE,
+        &key,
         args.verbose,
     )?
     // the fixture draws through ANativeWindow_lock, and the input script starts after its first frame
@@ -165,7 +167,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         Some(p) => p.clone(),
         None => default_ndk(root)?,
     };
-    let work = rt.out.join(GATE).join(isa);
+    let work = rt.out.join(&key);
     std::fs::create_dir_all(&work)?;
     let t = NdkTarget::new(root, &ndk, isa, API)?;
     let lib = work.join(LIB);
