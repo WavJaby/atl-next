@@ -2198,6 +2198,12 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
         "aaudioFloatProbe",
         "aaudio open 0 start 0 calls 1 frames 1 bad 0 stop 0 close 0",
     ),
+    // atl_jni_test.c openmaxalProbe: the guest finds the libOpenMAXAL proxy; 3 functions and 41 IDs of libOpenMAXAL.map.txt, each ID wilhelm's (OpenSLES_IID.cpp). engine: XA_RESULT_SUCCESS, 6 interfaces (classes.cpp Engine_interfaces with USE_PROFILES=0: Object, DynamicInterfaceManagement, Engine, XAEngine, AndroidEffectCapabilities, XAVideoDecoderCapabilities), the 4th XA_IID_ENGINE, past the end XA_RESULT_PARAMETER_INVALID (2).
+    // create: XA_RESULT_FEATURE_UNSUPPORTED (12) with a null engine (engine/maxal.rs), a null pEngine 2. Red before the proxy: "openmaxal dlopen null"
+    (
+        "openmaxalProbe",
+        "openmaxal functions 3 iids 41 bad - engine 0 6 45c58f40 2 create 12 1 2",
+    ),
     // net-bp (engine/netdb.rs; atl_jni_test.c resolverProbe): getaddrinfo / freeaddrinfo / getnameinfo / gai_strerror through the bridge on both engines; the failures carry bionic's EAI_* codes (service 9, numerichost 8), the loop is 1000 lookups with every node freed; herr 1 = a failed gethostbyname left HOST_NOT_FOUND or TRY_AGAIN in the guest's h_errno
     (
         "resolverProbe",
