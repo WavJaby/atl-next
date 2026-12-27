@@ -599,7 +599,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 53] = [
         Some("post={post} coarse=0 noted=0 noted-foreign=2 own=ok foreign=SecurityException"),
     ),
 ];
-/// The fixture's package and its desktop id (atl-launch `app_id`: `atl.<package>`): the freedesktop `Notify` arguments name both.
+/// The fixture's package and its desktop id (atl-platform-types `app_id`: `atl.<package>`): the freedesktop `Notify` arguments name both.
 const FIXTURE_PACKAGE: &str = "com.example.atltest";
 const FIXTURE_APP_ID: &str = "atl.com.example.atltest";
 /// The desktop calls of the notification rows, as the fake desktop service must receive them, local runs only (a remote run has no private bus):

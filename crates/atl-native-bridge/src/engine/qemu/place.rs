@@ -62,22 +62,16 @@ pub(super) fn init_pool(arch: Arch) -> Result<(), String> {
         Arch::Arm => {
             let len = std::mem::size_of_val(&pool::ARM_POOL);
             let base = CROSSING.map_window(len, PROT_READ | PROT_EXEC)?;
-            let host_prot = |prot| {
-                // SAFETY: the window just made, len bytes; only its host protection changes, QEMU's page marks stay read + exec.
-                (unsafe { libc::mprotect(base as *mut libc::c_void, len, prot) } == 0)
-                    .then_some(())
-                    .ok_or_else(|| "qemu crossing: mprotect of the arm pool failed".to_owned())
-            };
-            host_prot(libc::PROT_READ | libc::PROT_WRITE)?;
-            // SAFETY: base is a writable window of len bytes; the source is the generated static of that length.
+            // SAFETY: base is the window just made; the source is the generated static of that length.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pool::ARM_POOL.as_ptr().cast::<u8>(),
-                    base as *mut u8,
-                    len,
-                );
-            }
-            host_prot(libc::PROT_READ)?;
+                crate::engine::fill_window(base, len, || {
+                    std::ptr::copy_nonoverlapping(
+                        pool::ARM_POOL.as_ptr().cast::<u8>(),
+                        base as *mut u8,
+                        len,
+                    );
+                })
+            }?;
             Placed {
                 base,
                 placeholder: pool::ARM_PLACEHOLDER,

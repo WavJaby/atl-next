@@ -23,7 +23,7 @@ pub struct Launch {
     /// The app's instruction set (arches.toml row key), as zygote's `--instruction-set` carries it from the package's `primaryCpuAbi`; the broker passes it for every app process, the bridge's
     /// ISA (lib.rs `native_bridge_options`). None: a process of no package; ART runs its own ISA.
     pub instruction_set: Option<String>,
-    /// The package the process runs, as atld started it: names the process's audio stream to the desktop (`atl_launch::app_id`). None: a process of no package.
+    /// The package the process runs, as atld started it: names the process's audio stream to the desktop (`atl_platform_types::app_id`). None: a process of no package.
     pub package: Option<String>,
     /// The audio server's socket atld grants (read-only at this path in the sandbox): the PCM output connects there, and nothing else is looked up. None: none granted; the process starts without audio and its tracks fail.
     pub pipewire_socket: Option<PathBuf>,

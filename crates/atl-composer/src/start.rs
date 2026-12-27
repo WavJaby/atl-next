@@ -423,7 +423,7 @@ pub(crate) fn open(
     // Titled by the package until the first activity's setTaskDescription (onApplyThemeResource, in its create) brings the task label (UI agent TASK_TITLE): resolving that needs the app's Java side.
     let attributes = WindowAttributes {
         title: spec.package.clone(),
-        app_id: Some(atl_launch::app_id(&spec.package).map_err(|e| e.to_string())?),
+        app_id: Some(atl_platform_types::app_id(&spec.package).map_err(|e| e.to_string())?),
         size: spec.size,
         scale: spec.scale,
         parent: spec.parent.clone(),

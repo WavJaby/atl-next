@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use atl_broker::control::{LAUNCHER_ICON_DIR, LauncherActivityEntry, launcher_icon_file};
+use atl_data_root::holder::IdleExit;
 use atl_launch::{Gpu, Settings};
 use atl_platform_host::{
     LauncherApp, LauncherEntries, LauncherEntry, LauncherPrefs, PlatformLauncherEntries,
@@ -21,6 +22,20 @@ use crate::log;
 
 /// The size of the icons the installer is asked for: the one hicolor dir the writer fills (256x256/apps).
 pub const ICON_PX: u32 = 256;
+/// The user's `apps.toml`; None: no config dir.
+fn settings_file() -> Option<PathBuf> {
+    user_config_dir().map(|d| d.join("apps.toml"))
+}
+
+/// `[background] idle_exit`: atld's `--idle-exit setting`, what `atl start` sends.
+pub fn idle_exit_setting() -> Result<IdleExit> {
+    let settings = match settings_file() {
+        Some(p) => Settings::load(&p)?,
+        None => Settings::default(),
+    };
+    Ok(settings.background.idle_exit)
+}
+
 /// The most an icon file may hold: four times a raw RGBA [`ICON_PX`] square, above any PNG of it.
 const ICON_MAX: u64 = 4 * 4 * (ICON_PX as u64) * (ICON_PX as u64);
 
@@ -45,7 +60,7 @@ impl Desktop {
         }
         Ok(Self {
             writer: home.map(PlatformLauncherEntries::new),
-            settings: user_config_dir().map(|d| d.join("apps.toml")),
+            settings: settings_file(),
             data_root: data_root.to_owned(),
             atl,
         })
@@ -123,7 +138,7 @@ impl Desktop {
             .collect();
         let count = entries.len();
         let app = LauncherApp {
-            app_id: atl_launch::app_id(package)?,
+            app_id: atl_platform_types::app_id(package)?,
             package: package.to_owned(),
             category: app_category(category, flags.cast_unsigned()),
             stamp,

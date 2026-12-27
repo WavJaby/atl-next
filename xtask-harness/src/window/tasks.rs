@@ -22,8 +22,8 @@ pub const STAYS_FIXTURE: &str = "xtask-harness/testdata/window-tasks-stay";
 
 /// The composer's line at a window's first scene of the app (ui_window.rs `first_present`).
 const FIRST_PRESENT: &str = "first present after_open_ms=";
-/// atld's line at the end of the last app process (the run goes on).
-const LAST_APP_ENDED: &str = "atld: last app ended";
+/// atld's line once no window (or anything else) is left in use (the run goes on).
+const LAST_APP_ENDED: &str = "atld: nothing in use";
 const TOUCH_UP: &str = "touch action=1 ";
 
 /// What the probe saw beside the wire record.

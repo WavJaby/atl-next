@@ -185,26 +185,43 @@ const REFUSE_VALIST: i64 = 2;
 const REFUSE_FORGED: i64 = 3;
 /// The R-1 case (`downstack`): not a fixture value; its child refuses a down call of `R1_INTS` integers before the guest runs it.
 const REFUSE_DOWN_STACK: i64 = 4;
+/// REFUSE_TABLE_WRITE (fixture.c): the guest writes a slot of its env function table, which is read-only.
+const REFUSE_TABLE_WRITE: i64 = 5;
 /// AAPCS64's integer argument registers x0..x7 (LP64D's a0..a7): the words a call places before its stack.
 const INT_ARG_REGS: usize = 8;
 /// The first count whose stack words (`R1_INTS - INT_ARG_REGS`) exceed the 16-word lane window on LP64D and AAPCS64; SysV (six registers) overflows at 23 already, so one count serves all three hosts. `R1Fn` and the call in the `downstack` branch take this many words: keep them in step.
 const R1_INTS: usize = INT_ARG_REGS + atl_engine_api::LANE_STACK + 1;
-/// The refusal cases: name (`ATL_QJ_CASE`), the check letter, the value `qj_run` takes for it, and the words its named abort must carry.
-const CASES: &[(&str, char, i64, &str)] = &[
-    ("reserved", 'r', REFUSE_RESERVED, "is reserved"),
-    ("valist", 'l', REFUSE_VALIST, "gave no getMethodShorty"),
+/// The refusal cases: name (`ATL_QJ_CASE`), the check letter, the value `qj_run` takes for it, the signal the child dies of, and the words its stderr must carry (empty: none).
+const CASES: &[(&str, char, i64, i32, &str)] = &[
+    (
+        "reserved",
+        'r',
+        REFUSE_RESERVED,
+        libc::SIGABRT,
+        "is reserved",
+    ),
+    (
+        "valist",
+        'l',
+        REFUSE_VALIST,
+        libc::SIGABRT,
+        "gave no getMethodShorty",
+    ),
     (
         "forged",
         'g',
         REFUSE_FORGED,
+        libc::SIGABRT,
         "past the JNINativeInterface table",
     ),
     (
         "downstack",
         'R',
         REFUSE_DOWN_STACK,
+        libc::SIGABRT,
         "more stack words than the lane image carries",
     ),
+    ("tablewrite", 'w', REFUSE_TABLE_WRITE, libc::SIGSEGV, ""),
 ];
 
 /// The refusal case this process runs (0: the plain run): `qj_run`'s third argument.
@@ -291,6 +308,29 @@ fn check(letter: char, result: Result<(), String>) -> bool {
             false
         }
     }
+}
+
+/// The guest env's function table (its word 0) is mapped without write permission, as ART's is const.
+fn table_read_only(env: usize) -> Result<(), String> {
+    // SAFETY: the guest env object, whose word 0 is its table (objects.rs `GuestObj`).
+    let table = unsafe { *(env as *const usize) };
+    let maps = std::fs::read_to_string("/proc/self/maps").map_err(|e| e.to_string())?;
+    let line = maps
+        .lines()
+        .find(|l| {
+            let range = l.split_whitespace().next().and_then(|r| r.split_once('-'));
+            range.is_some_and(|(a, b)| {
+                usize::from_str_radix(a, 16).is_ok_and(|a| a <= table)
+                    && usize::from_str_radix(b, 16).is_ok_and(|b| table < b)
+            })
+        })
+        .ok_or_else(|| format!("no mapping holds the table {table:#x}"))?;
+    let perms = line.split_whitespace().nth(1).unwrap_or_default();
+    if perms.contains('w') {
+        return Err(format!("the env function table is writable: {line}"));
+    }
+    println!("qemu-jni: env function table {table:#x}: {line}");
+    Ok(())
 }
 
 fn expected(exe: &Path) -> Result<Expected, String> {
@@ -631,6 +671,8 @@ fn started(r: Result<Guest, String>) -> u64 {
     // the guest env standing for the fake host env, made on this thread after BOOT (jni.rs `guest_env`)
     let env = guest_env(fake.env);
     let refuse = CASE.load(Ordering::Relaxed);
+    // checked in the plain run; a refusal child never gets past its call
+    let table_ok = refuse != 0 || check('b', table_read_only(env));
     // the runtime's shorty source, as ART gives it to `initialize`; the va_list refusal case runs without one
     if refuse != REFUSE_VALIST {
         set_method_shorty(method_shorty);
@@ -699,7 +741,7 @@ fn started(r: Result<Guest, String>) -> u64 {
         println!("qemu-jni: FAIL refusal case {refuse} returned: the call was not refused");
         return 1;
     }
-    let mut ok = true;
+    let mut ok = table_ok;
 
     ok &= check(
         'v',
@@ -918,21 +960,24 @@ fn started(r: Result<Guest, String>) -> u64 {
     u64::from(!(ok && REFUSALS_OK.load(Ordering::Relaxed)))
 }
 
-/// One refusal case in a child process: the child must abort (SIGABRT) with the case's named message on stderr. Prints the message as evidence, then the check line.
-fn refusal(exe: &Path, case: &str, letter: char, named: &str) -> bool {
+/// One refusal case in a child process: the child must die of the case's signal, its named message on stderr. Prints the message as evidence, then the check line.
+fn refusal(exe: &Path, case: &str, letter: char, signal: i32, named: &str) -> bool {
     let verdict = match Command::new(exe).env(CASE_ENV, case).output() {
         Err(e) => Err(format!("could not start the child: {e}")),
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).into_owned();
-            let line = err.lines().find(|l| l.contains(named)).map(str::to_owned);
+            let line = err
+                .lines()
+                .find(|l| !named.is_empty() && l.contains(named))
+                .map(str::to_owned);
             if let Some(line) = &line {
                 println!("qemu-jni: refused ({case}): {line}");
             }
-            if out.status.signal() == Some(libc::SIGABRT) && line.is_some() {
+            if out.status.signal() == Some(signal) && (named.is_empty() || line.is_some()) {
                 Ok(())
             } else {
                 Err(format!(
-                    "child exited {} (expected SIGABRT), stderr without {named:?}: {err}",
+                    "child exited {} (expected signal {signal}), stderr without {named:?}: {err}",
                     out.status
                 ))
             }
@@ -944,8 +989,8 @@ fn refusal(exe: &Path, case: &str, letter: char, named: &str) -> bool {
 /// Driver: every refusal case in its own child process; the verdict goes to `REFUSALS_OK`.
 fn driver(exe: &Path) {
     let mut ok = true;
-    for &(case, letter, _, named) in CASES {
-        ok &= refusal(exe, case, letter, named);
+    for &(case, letter, _, signal, named) in CASES {
+        ok &= refusal(exe, case, letter, signal, named);
     }
     REFUSALS_OK.store(ok, Ordering::Relaxed);
 }
@@ -1001,7 +1046,7 @@ fn main() -> ExitCode {
     // the driver's refusal children run first: each starts its own QEMU, and this process's QEMU start below ends the process
     match std::env::var(CASE_ENV) {
         Ok(name) => match CASES.iter().find(|c| c.0 == name) {
-            Some(&(_, _, n, _)) => CASE.store(n, Ordering::Relaxed),
+            Some(&(_, _, n, _, _)) => CASE.store(n, Ordering::Relaxed),
             None => {
                 println!("qemu-jni: FAIL unknown {CASE_ENV} {name:?}");
                 return ExitCode::from(2);

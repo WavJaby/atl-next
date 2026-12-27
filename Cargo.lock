@@ -152,10 +152,10 @@ dependencies = [
  "atl-codec-store",
  "atl-composer",
  "atl-gralloc",
- "atl-launch",
  "atl-looper",
  "atl-media-extractors",
  "atl-media-player",
+ "atl-platform-types",
  "atl-platform-ui",
  "atl-resource-manager",
  "atl-service-view",
@@ -289,10 +289,10 @@ dependencies = [
  "atl-gralloc",
  "atl-gralloc-dmabuf",
  "atl-ime",
- "atl-launch",
  "atl-libgui-parcel",
  "atl-libinput",
  "atl-looper",
+ "atl-platform-types",
  "atl-platform-ui",
  "atl-scene-buffer",
  "atl-service-view",
@@ -515,6 +515,7 @@ dependencies = [
  "atl-data-root",
  "atl-exec-fixture",
  "atl-platform-host",
+ "atl-platform-types",
  "atl-system-import",
  "clap",
  "serde",
@@ -654,6 +655,9 @@ dependencies = [
 [[package]]
 name = "atl-platform-types"
 version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "atl-platform-ui"
@@ -968,6 +972,7 @@ dependencies = [
  "atl-gralloc",
  "atl-launch",
  "atl-platform-host",
+ "atl-platform-types",
  "atl-platform-ui",
  "atl-property-service",
  "atl-sepolicy",

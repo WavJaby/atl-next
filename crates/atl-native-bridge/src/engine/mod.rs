@@ -188,6 +188,30 @@ fn decide(current: Option<Active>, isa: Option<&str>) -> Result<Active, String> 
     }
 }
 
+/// Fills the window `[at, at + len)` reserved without guest write permission ([`Active::reserve`]): host write permission for `fill` alone, host read only after it. QEMU's page marks stay as `reserve` set them, so a guest write faults. Under the deliberate break `table_writable` the window stays writable.
+///
+/// # Safety
+/// `at` is a window of at least `len` bytes that nothing else reads or writes during the call.
+pub(super) unsafe fn fill_window(at: usize, len: usize, fill: impl FnOnce()) -> Result<(), String> {
+    let protect = |prot| {
+        // SAFETY: caller contract: the window is ours, page aligned.
+        (unsafe { libc::mprotect(at as *mut libc::c_void, len, prot) } == 0)
+            .then_some(())
+            .ok_or_else(|| {
+                format!(
+                    "mprotect {at:#x}+{len:#x}: {}",
+                    std::io::Error::last_os_error()
+                )
+            })
+    };
+    protect(libc::PROT_READ | libc::PROT_WRITE)?;
+    fill();
+    if cfg!(atl_nb_table_writable) {
+        return Ok(());
+    }
+    protect(libc::PROT_READ)
+}
+
 impl Active {
     /// The engine's guest ISA (atl-android-paths `native_bridge_bin` / `native_bridge_lib` directory).
     pub fn guest_isa(self) -> &'static str {

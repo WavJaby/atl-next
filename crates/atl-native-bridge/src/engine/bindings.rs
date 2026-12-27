@@ -359,6 +359,9 @@ fn shim(name: &str) -> Option<usize> {
         "native_bridge___cxa_thread_atexit_impl" => {
             super::intercepts::cxa_thread_atexit_impl as *const () as usize
         }
+        // libnativehelper's invocation API (build.rs `PROXY_SHIMS`): the VM and env out-parameters are the guest's (jni.rs)
+        "JNI_GetCreatedJavaVMs" => super::jni::get_created_java_vms as *const () as usize,
+        "JNI_CreateJavaVM" => super::jni::create_java_vm as *const () as usize,
         // net-bp: both engines (build.rs `SHIMS`)
         "getaddrinfo" => super::netdb::getaddrinfo as *const () as usize,
         "freeaddrinfo" => super::netdb::freeaddrinfo as *const () as usize,
@@ -473,9 +476,13 @@ fn report(lib: &'static Lib, outcome: usize) {
 static HANDLES: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
 /// The handle of `host` for guest library `soname`; None when that host library is not there.
-/// A system library is loaded by path from SYSTEM_LIB (the GL fronts are placed there by `with_gl_driver`; the loaded copy is returned when the process already has it, same inode); the provider and glibc are already loaded (`RTLD_NOLOAD`: no constructors run).
+/// A system library (libnativehelper apart, below) is loaded by path from SYSTEM_LIB (the GL fronts are placed there by `with_gl_driver`; the loaded copy is returned when the process already has it, same inode); the provider and glibc are already loaded (`RTLD_NOLOAD`: no constructors run).
 fn handle(host: Host, soname: &str) -> Option<usize> {
     let (path, flags) = match host {
+        // the launcher's own copy, which holds the process's runtime (JniInvocation): it is in no SYSTEM_LIB, and a second copy would know no VM
+        Host::System if soname == "libnativehelper.so" => {
+            (soname.to_owned(), libc::RTLD_NOW | libc::RTLD_NOLOAD)
+        }
         Host::System => (
             format!("{}/{soname}", atl_android_paths::SYSTEM_LIB),
             libc::RTLD_NOW,

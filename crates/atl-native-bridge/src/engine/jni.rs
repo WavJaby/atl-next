@@ -11,8 +11,12 @@ use super::objects::{self, ENV as ENV_TABLE, Placed, VM as VM_TABLE, env, vm};
 use super::thread::write_word;
 use objects::host_slot;
 
-/// jni.h `JNI_OK`.
+/// jni.h `JNI_OK`, `JNI_ERR`, `JNI_EVERSION`.
 const JNI_OK: i32 = 0;
+const JNI_ERR: i32 = -1;
+const JNI_EVERSION: i32 = -3;
+/// jni.h `JNI_VERSION_1_2`, `1_4`, `1_6`: the versions ART's `JavaVMExt::IsBadJniVersion` takes (java_vm_ext.cc; 1.1 and every other value are bad).
+const JNI_VERSIONS: [i32; 3] = [0x0001_0002, 0x0001_0004, 0x0001_0006];
 
 /// Deliberate break `jni_swap` (dispatch.rs `call_object`): the one entry whose variadic lanes it exchanges. Other entries keep their order: GetStaticMethodID's x3 is its signature.
 #[cfg(atl_nb_jni_swap)]
@@ -88,6 +92,52 @@ pub fn guest_vm(host: usize) -> usize {
 }
 
 use objects::host_of;
+
+/// The host libnativehelper's `JNI_GetCreatedJavaVMs` (the launcher's loaded copy, bindings.rs `handle`): its JniInvocation forwards to the runtime the launcher created. Aborts when the library lacks it.
+fn host_created_java_vms() -> extern "C" fn(*mut usize, i32, *mut i32) -> i32 {
+    let p = super::bindings::system_symbol("libnativehelper.so", "JNI_GetCreatedJavaVMs")
+        .unwrap_or_else(|| super::unsupported("JNI_GetCreatedJavaVMs: no host libnativehelper.so"));
+    // SAFETY: the host's `jint JNI_GetCreatedJavaVMs(JavaVM**, jsize, jsize*)`, as jni.h declares it.
+    unsafe { std::mem::transmute(p) }
+}
+
+/// `jint JNI_GetCreatedJavaVMs(JavaVM** vms, jsize n, jsize* count)` (jni.h), the host library's answer: ART (java_vm_ext.cc) writes at most one vm and a count of 0 or 1, and writes nothing to a zero-size buffer. The vm is given as the guest vm, as GetJavaVM gives it. A one-word host buffer serves every `n`, since the host writes one word at most.
+pub(super) extern "C" fn get_created_java_vms(vms: usize, n: i32, count: usize) -> i32 {
+    let mut host = [0usize; 1];
+    let mut host_count = 0i32;
+    let rc = host_created_java_vms()(host.as_mut_ptr(), n, &mut host_count);
+    if rc == JNI_OK {
+        // SAFETY: the guest's `vms` holds `n` writable words and `count` a writable jsize (jni.h contract); a NULL pointer is not written.
+        unsafe {
+            if host_count > 0 && vms != 0 {
+                write_word(vms as *mut u8, guest_vm(host[0]));
+            }
+            if count != 0 {
+                (count as *mut i32).write_unaligned(host_count);
+            }
+        }
+    }
+    rc
+}
+
+/// `jint JNI_CreateJavaVM(JavaVM**, JNIEnv**, void*)` (jni.h), answered as ART's `JNI_CreateJavaVM` does (java_vm_ext.cc): JNI_EVERSION for a version it does not take, else JNI_ERR when a runtime exists (runtime.cc `Runtime::Create` refuses a second one). The launcher created this process's one runtime, so a guest's call takes the second answer and writes nothing. With no host VM there is no runtime to refuse by: refused by name.
+pub(super) extern "C" fn create_java_vm(_vm: usize, _env: usize, args: usize) -> i32 {
+    if args == 0 {
+        super::unsupported("JNI_CreateJavaVM with NULL arguments");
+    }
+    // SAFETY: the guest's JavaVMInitArgs starts with its jint version (jni.h); a guest passes it readable.
+    let version = unsafe { (args as *const i32).read_unaligned() };
+    if !JNI_VERSIONS.contains(&version) {
+        return JNI_EVERSION;
+    }
+    let mut host = [0usize; 1];
+    let mut host_count = 0i32;
+    host_created_java_vms()(host.as_mut_ptr(), 1, &mut host_count);
+    if host_count == 0 {
+        super::unsupported("JNI_CreateJavaVM with no host VM: no runtime to refuse by");
+    }
+    JNI_ERR
+}
 
 /// ART's `NativeBridgeRuntimeCallbacks::getMethodShorty(env, mid)` (native_bridge.h): a method's shorty, result first.
 pub type MethodShorty = unsafe extern "C" fn(usize, usize) -> *const std::ffi::c_char;

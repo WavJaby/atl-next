@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_data_root::holder::{
-    BIND_WAIT, ENDING, IdleExit, RELEASE_WAIT, REPLY_WAIT, holder, stop_command,
+    BIND_WAIT, ENDING, IdleExit, IdleExitArg, RELEASE_WAIT, REPLY_WAIT, holder, stop_command,
 };
 
 use crate::run::Target;
@@ -79,13 +79,13 @@ pub fn attach(data_root: &Path, target: &Target, given: &[String], waits: Waits)
     }
 }
 
-/// `atl start` on a held root: the running atld takes `value` (the one start setting that can change at run time). Its pid; None: no atld holds the root, an ending one waited out.
+/// `atl start` on a held root: the running atld takes `value` (the one start setting that can change at run time). Its pid and the policy now in force; None: no atld holds the root, an ending one waited out.
 pub fn set_idle_exit(
     data_root: &Path,
-    value: IdleExit,
+    value: IdleExitArg,
     given: &[String],
     waits: Waits,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, IdleExit)>> {
     loop {
         let Some(pid) = holder(data_root)? else {
             return Ok(None);
@@ -96,8 +96,13 @@ pub fn set_idle_exit(
             .with_context(|| format!("{held}: setting idle-exit {value}"))?
         {
             None => {}
-            Some(Reply::Line(line)) if accepted(&line) => return Ok(Some(pid)),
-            Some(Reply::Line(line)) => bail!("{held}: idle-exit {value}: {line}"),
+            Some(Reply::Line(line)) => {
+                let now = line
+                    .strip_prefix("ok ")
+                    .and_then(|v| v.parse().ok())
+                    .with_context(|| format!("{held}: idle-exit {value}: {line}"))?;
+                return Ok(Some((pid, now)));
+            }
             Some(Reply::Ending) => released(data_root, &pid, waits)?,
         }
     }
@@ -131,9 +136,29 @@ pub enum Status {
     Running {
         pid: String,
         idle_exit: IdleExit,
-        /// the live app processes (none: idle)
+        /// the live app processes
         processes: usize,
+        usage: Usage,
     },
+}
+
+/// Whether the running atld is in use.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Usage {
+    /// by what
+    InUse(String),
+    /// nothing in use; the time left until it ends by itself (None: it does not)
+    Idle(Option<Duration>),
+}
+
+/// `1h59m`, `4m7s`, `0s`.
+fn left(d: Duration) -> String {
+    let secs = d.as_secs();
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s}s"),
+        (h, m, _) => format!("{h}h{m}m"),
+    }
 }
 
 impl std::fmt::Display for Status {
@@ -145,19 +170,45 @@ impl std::fmt::Display for Status {
                 pid,
                 idle_exit,
                 processes,
+                usage,
             } => {
+                let processes = match processes {
+                    0 => "no app process".to_owned(),
+                    1 => "1 app process".to_owned(),
+                    n => format!("{n} app processes"),
+                };
                 write!(f, "atld pid {pid}, idle-exit {idle_exit}, ")?;
-                match processes {
-                    0 => f.write_str("idle (no app process)"),
-                    1 => f.write_str("1 app process"),
-                    n => write!(f, "{n} app processes"),
+                match usage {
+                    Usage::InUse(holder) => write!(f, "{processes}, in use: {holder}"),
+                    Usage::Idle(None) => write!(f, "idle ({processes})"),
+                    Usage::Idle(Some(d)) => {
+                        write!(f, "idle ({processes}), ends in {}", left(*d))
+                    }
                 }
             }
         }
     }
 }
 
-/// Control `status`, answered `ok <idle-exit> <live app processes>`.
+/// The answer of control `status`: `ok <idle-exit> <live app processes>`, then `in-use <holder>`, `idle` or `idle <seconds left>`.
+fn running(pid: &str, line: &str) -> Option<Status> {
+    let (idle_exit, rest) = line.strip_prefix("ok ")?.split_once(' ')?;
+    let (processes, usage) = rest.split_once(' ')?;
+    let usage = match usage.split_once(' ').unwrap_or((usage, "")) {
+        ("in-use", holder) if !holder.is_empty() => Usage::InUse(holder.to_owned()),
+        ("idle", "") => Usage::Idle(None),
+        ("idle", secs) => Usage::Idle(Some(Duration::from_secs(secs.parse().ok()?))),
+        _ => return None,
+    };
+    Some(Status::Running {
+        pid: pid.to_owned(),
+        idle_exit: idle_exit.parse().ok()?,
+        processes: processes.parse().ok()?,
+        usage,
+    })
+}
+
+/// Control `status` of the atld holding `data_root`.
 pub fn status(data_root: &Path, waits: Waits) -> Result<Status> {
     loop {
         let Some(pid) = holder(data_root)? else {
@@ -168,16 +219,7 @@ pub fn status(data_root: &Path, waits: Waits) -> Result<Status> {
             None => {}
             Some(Reply::Ending) => return Ok(Status::Ending { pid }),
             Some(Reply::Line(line)) => {
-                let (idle_exit, processes) = line
-                    .strip_prefix("ok ")
-                    .and_then(|r| r.split_once(' '))
-                    .and_then(|(v, n)| Some((v.parse().ok()?, n.parse().ok()?)))
-                    .with_context(|| format!("{held}: status: {line}"))?;
-                return Ok(Status::Running {
-                    pid,
-                    idle_exit,
-                    processes,
-                });
+                return running(&pid, &line).with_context(|| format!("{held}: status: {line}"));
             }
         }
     }
@@ -546,19 +588,23 @@ mod tests {
     fn a_running_atld_takes_a_new_idle_exit() {
         let root = Root::new("idle-exit");
         let lock = atl_data_root::lock(&root.0).unwrap();
-        let got = serve(root.bind(), Some("ok"));
+        // `atl start` without a value: atld reads the setting and answers it
+        let got = serve(root.bind(), Some("ok 2h"));
         assert_eq!(
-            set_idle_exit(&root.0, IdleExit::Never, &[], WAITS).unwrap(),
-            Some(std::process::id().to_string())
+            set_idle_exit(&root.0, IdleExitArg::Setting, &[], WAITS).unwrap(),
+            Some((
+                std::process::id().to_string(),
+                IdleExit::After(Duration::from_secs(7200))
+            ))
         );
-        assert_eq!(got.recv().unwrap(), "idle-exit never\n");
+        assert_eq!(got.recv().unwrap(), "idle-exit setting\n");
         let got = serve(root.bind(), Some("ending"));
         let teardown = std::thread::spawn(move || {
             got.recv().unwrap();
             drop(lock);
         });
         assert_eq!(
-            set_idle_exit(&root.0, IdleExit::Never, &[], WAITS).unwrap(),
+            set_idle_exit(&root.0, IdleExitArg::Value(IdleExit::Never), &[], WAITS).unwrap(),
             None
         );
         teardown.join().unwrap();
@@ -575,11 +621,21 @@ mod tests {
         let pid = std::process::id();
         for (reply, text) in [
             (
-                "ok never 0",
+                "ok never 0 idle",
                 "idle-exit never, idle (no app process)".to_owned(),
             ),
-            ("ok 0 1", "idle-exit 0, 1 app process".to_owned()),
-            ("ok never 3", "idle-exit never, 3 app processes".to_owned()),
+            (
+                "ok 2h 0 idle 7140",
+                "idle-exit 2h, idle (no app process), ends in 1h59m".to_owned(),
+            ),
+            (
+                "ok 2h 1 in-use window of a.b",
+                "idle-exit 2h, 1 app process, in use: window of a.b".to_owned(),
+            ),
+            (
+                "ok 90s 3 idle 65",
+                "idle-exit 90s, idle (3 app processes), ends in 1m5s".to_owned(),
+            ),
             ("ending", "ending".to_owned()),
         ] {
             let got = serve(root.bind(), Some(reply));
