@@ -128,12 +128,12 @@ fn two_pages() -> Result<usize, String> {
 fn check_sum(sum: u64) -> Result<(), String> {
     let mut lanes = AtlLanes::default();
     lanes.regs[..8].copy_from_slice(&SUM_INTS[..8]);
-    lanes.stack[0] = SUM_INTS[8];
     for (v, d) in lanes.fp.iter_mut().zip(SUM_DOUBLES) {
         *v = d.to_bits();
     }
-    lanes.stack[1] = SUM_DOUBLES[8].to_bits();
-    qemu::call_ex(sum, &mut lanes);
+    // AAPCS64: the ninth of each class goes to the stack, in declaration order
+    let stack = [SUM_INTS[8], SUM_DOUBLES[8].to_bits()];
+    qemu::call_ex(sum, &mut lanes, &stack);
     same("qa_sum v0 bits", lanes.fp[0], SUM_EXPECT.to_bits())
 }
 
@@ -159,7 +159,7 @@ fn edge_window(edge: u64, base: usize) -> Result<(), String> {
     qemu::CROSSING.map(base, PAGE, PROT_READ | PROT_WRITE)?;
     let mut lanes = AtlLanes::default();
     lanes.regs[0] = (base + PAGE - 16) as u64;
-    qemu::call_ex(edge, &mut lanes);
+    qemu::call_ex(edge, &mut lanes, &[]);
     let seen = LAST.lock().expect("last").take().unwrap_or_default().stack;
     same("stack words 0..2", [seen[0], seen[1]], [EDGE_S0, EDGE_S1])?;
     same(

@@ -162,11 +162,11 @@ fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
             va_list::jvalues_lanes(&lanes, k, params).unwrap_or_else(bad)
         } else {
             // AAPCS32 passes `...` in r0-r3 then the stack, one run of 4-byte words with the fixed parameters (base PCS: no fp registers for a variadic call); packed into an 8-aligned image those lanes are the list `va_start` would read, starting at the word after the k fixed parameters (all one word: env, object or class, methodID last)
-            let words = rules.int_lanes + rules.stack_words;
+            let words = rules.int_lanes + lanes.stack.len();
             let image = va_list::image32(
                 lanes.regs[..rules.int_lanes]
                     .iter()
-                    .chain(&lanes.stack[..rules.stack_words])
+                    .chain(&lanes.stack)
                     .copied(),
             );
             let base = image.as_ptr() as usize;
@@ -340,12 +340,22 @@ fn up_lanes(guest: HostRules, lanes: &AtlLanes, params: Option<&[Class]>) -> Opt
         None if guest.word_bits == AAPCS64.word_bits => return Some(*lanes),
         None => &RAW_WORDS,
     };
-    place(params, lanes, guest, UP_IMAGE)
+    let mut to = AtlLanes::default();
+    place(
+        params,
+        (&lanes.regs, &lanes.fp, &lanes.stack),
+        guest,
+        (&mut to.regs, &mut to.fp, &mut to.stack[..UP_STACK]),
+        UP_IMAGE,
+    )?;
+    Some(to)
 }
 
-/// The image a host up call carries: AAPCS64's registers with eight stack words, what `host_call` passes (variadic.rs `first8`, x86_64; the bridgegen `lane_refusal` build check of proxy rows assumes the same), its narrow integers as the host's callee reads them. The aarch64 guest's own window ([`AAPCS64`]) is wider: only down calls write the extra words.
+/// Stack words of the image a host up call carries: what `host_call` passes (variadic.rs `first8`, x86_64; the bridgegen `lane_refusal` build check of proxy rows assumes the same).
+const UP_STACK: usize = 8;
+
+/// The image a host up call carries: AAPCS64's registers and [`UP_STACK`] stack words, its narrow integers as the host's callee reads them.
 const UP_IMAGE: HostRules = HostRules {
-    stack_words: 8,
     narrow: HOST.narrow,
     ..AAPCS64
 };
@@ -376,12 +386,12 @@ fn fp_result(_ret: Class) -> Class {
     }
 }
 
-/// Refuses an up call whose arguments do not fit the lane image on one side (R-1): with fp-to-int on the host, a prototype's ninth fp argument is a guest stack word but a host register, so the counts differ. Named and counted, as [`refuse_down`].
+/// Refuses an up call whose arguments do not fit the lane image on one side (R-1): with fp-to-int on the host, a prototype's ninth fp argument is a guest stack word but a host register, so the counts differ. Named and counted.
 fn refuse_up(target: usize) -> ! {
     static REFUSED: AtomicUsize = AtomicUsize::new(0);
     let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     unsupported(&format!(
-        "qemu crossing: refused up call to {target:#x}: its arguments need more stack words on one side than the lane image carries ({} each; R-1, refusals: {n})",
+        "qemu crossing: refused up call to {target:#x}: its arguments need more stack words than the trap's window ({}) or the host image ({UP_STACK}) carries (R-1, refusals: {n})",
         atl_engine_api::LANE_STACK
     ))
 }
@@ -426,29 +436,55 @@ fn refuse(r: Refused) -> ! {
     ))
 }
 
-/// Host->guest entry (Q6-4, bridgegen down.rs): a down shell's entry calls it with the shell's `DownSlot` literal and its frame's lanes.
-///
-/// # Safety
-/// `slot` is the leaked `DownSlot` place.rs `down` wrote into the shell; `host` is the shell's frame, an `AtlLanes` live for the call and not otherwise accessed until it returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn atl_nb_down_dispatch(slot: *const DownSlot, host: *mut AtlLanes) {
-    // SAFETY: per the contract above: a 'static binding and the shell's frame.
-    down_body(unsafe { &*slot }, unsafe { &mut *host });
+/// The frame a down shell's entry stores its call's argument registers in (bridgegen down.rs): the integer ones, then the fp ones.
+#[repr(C)]
+pub struct HostFrame {
+    int: [u64; super::qemu::down_abi::HOST_INT_LANES],
+    fp: [u64; super::qemu::down_abi::HOST_FP_LANES],
 }
 
-/// A JNI method's reference arguments for a 32-bit guest, in host lanes `host` placed by [`HOST`] for classes `params` (`down_params` of [`Down::Env`]: env, class or `this`, then the shorty's): each reference at or above 4 GiB -- ART's transition references point into the method's managed frame on the host stack -- becomes a local reference to the same object (jni.rs `local_ref`), which ART keeps below 4 GiB and pops with the method's frame. A reference that fits passes as ART made it. Arguments past the host's stack window are left to [`place`], which refuses the call.
-fn local_refs(params: &[Class], host: &mut AtlLanes) {
-    let env = host.regs[0] as usize;
+/// A down call's answer in the host's result registers, integer and fp: SysV %rax and %xmm0 (one INTEGER, one SSE eightbyte), LP64D a0 and fa0 (a struct of one integer and one fp member). `v` holds the lane's bits, whatever the result's type.
+#[repr(C)]
+pub struct HostAnswer {
+    x: u64,
+    v: f64,
+}
+
+/// Host->guest entry (Q6-4, bridgegen down.rs): a down shell's entry calls it with the shell's `DownSlot` literal, its frame's registers and the address of the caller's first stack argument.
+///
+/// # Safety
+/// `slot` is the leaked `DownSlot` place.rs `down` wrote into the shell; `frame` is the entry's frame and `stack` the call's stack arguments, `slot.host_stack` words the callee owns (SysV and LP64D: the argument area is the callee's), both live for the call and not otherwise accessed until it returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atl_nb_down_dispatch(
+    slot: *const DownSlot,
+    frame: *mut HostFrame,
+    stack: *mut u64,
+) -> HostAnswer {
+    // SAFETY: per the contract above: a 'static binding, the entry's frame, and as many stack words as the caller passed for this signature.
+    let (d, frame, stack) = unsafe {
+        let d = &*slot;
+        (
+            d,
+            &mut *frame,
+            std::slice::from_raw_parts_mut(stack, d.host_stack),
+        )
+    };
+    down_body(d, frame, stack)
+}
+
+/// A JNI method's reference arguments for a 32-bit guest, in the host's `regs` and `stack` as [`HOST`] places them for classes `params` (`down_params` of [`Down::Env`]: env, class or `this`, then the shorty's): each reference at or above 4 GiB -- ART's transition references point into the method's managed frame on the host stack -- becomes a local reference to the same object (jni.rs `local_ref`), which ART keeps below 4 GiB and pops with the method's frame. A reference that fits passes as ART made it. A stack argument is rewritten where the caller put it.
+fn local_refs(params: &[Class], regs: &mut [u64], stack: &mut [u64]) {
+    let env = regs[0] as usize;
     let mut at = Assign::new(HOST);
     for (k, &class) in params.iter().enumerate() {
-        let Some(slot) = at.next(class) else { return };
+        let slot = at.next(class);
         // parameter 0 is the env itself; every later pointer of a JNI method is a reference (shorty `L`, the implicit class or `this`)
         if k == 0 || class != Class::Ptr {
             continue;
         }
         let lane = match slot {
-            Slot::X(i, _) => &mut host.regs[i],
-            Slot::Stack(i, _) => &mut host.stack[i],
+            Slot::X(i, _) => &mut regs[i],
+            Slot::Stack(i, _) => &mut stack[i],
             Slot::V(_) => continue,
         };
         // break `p5_no_local_ref`: the transition reference crosses as it is, so `place` refuses it (the arm app gate goes red)
@@ -459,37 +495,53 @@ fn local_refs(params: &[Class], host: &mut AtlLanes) {
     }
 }
 
-/// The host->guest body of down slot `d` (Q6-4): `host` is the shell's frame with the host call's lanes; the guest call's lanes are placed by the slot's classes (`place`), and the guest's answer goes back in `host.ret[0]` and `host.fp[0]`, which the shell returns.
-fn down_body(d: &DownSlot, host: &mut AtlLanes) {
+/// Guest stack words [`down_body`] holds without a heap allocation; more take one (as a method with more than 24 integer arguments does on AAPCS64).
+const INLINE_STACK: usize = 16;
+
+/// The host->guest body of down slot `d` (Q6-4): `host` holds the call's argument registers and `host_stack` its stack arguments; the guest call's lanes and stack are placed by the slot's classes ([`place`]), and the guest's answer is returned for the host's result registers.
+fn down_body(d: &DownSlot, host: &mut HostFrame, host_stack: &mut [u64]) -> HostAnswer {
     let rules = super::qemu::arch().rules();
     // an ILP32 callback's host object (`Down::Handle`, the host's first integer) -> its handle before placement; a handle issued for this call only is freed when the guest returns
-    let scoped = d.kind.host_object(&mut host.regs[0]);
+    let scoped = d.kind.host_object(&mut host.int[0]);
     // a 32-bit guest's JNI method: its reference arguments made to fit, while x0 is still the host env
     if d.kind == Down::Env && rules.word_bits != AAPCS64.word_bits {
-        local_refs(&d.params, host);
+        local_refs(&d.params, &mut host.int, host_stack);
     }
     // a NativeActivity's saved state is the framework's heap: a 32-bit guest reads a copy, given back after the call, as the framework's own buffer is (android_app_NativeActivity.cpp loadNativeCode_native)
     let saved = (d.kind == Down::Activity && rules.word_bits != AAPCS64.word_bits)
-        .then(|| window_copy(host.regs[1] as usize, host.regs[2] as usize))
+        .then(|| window_copy(host.int[1] as usize, host.int[2] as usize))
         .flatten();
     if let Some((at, _)) = saved {
-        host.regs[1] = at as u64;
+        host.int[1] = at as u64;
     }
     // the first argument of a JNI method, of JNI_OnLoad or of an SL callback is a host env, vm or interface: the guest's own object stands for it (jni.rs, sles.rs), and it is the first integer; an slObjectCallback's 6th is the 6th integer. Rewritten in the host's lanes before placement, so a 32-bit guest's placement sees the guest object (guest-addressable), never the host's
     #[cfg(not(atl_nb_down_noenv))]
     {
-        let (mut first, mut sixth) = (host.regs[0] as usize, *HOST.int_arg(host, 5) as usize);
+        let (mut first, mut sixth) = (host.int[0] as usize, host.int[5] as usize);
         d.kind.guest_args(&mut first, &mut sixth);
-        host.regs[0] = first as u64;
-        *HOST.int_arg(host, 5) = sixth as u64;
+        host.int[0] = first as u64;
+        host.int[5] = sixth as u64;
     }
-    let Some(mut guest) = place(&d.params, host, HOST, rules) else {
-        refuse_down(d.target, &d.params)
+    let mut guest = AtlLanes::default();
+    let (mut inline, mut heap) = ([0; INLINE_STACK], Vec::new());
+    let stack = if d.guest_stack <= INLINE_STACK {
+        &mut inline[..d.guest_stack]
+    } else {
+        heap.resize(d.guest_stack, 0);
+        &mut heap[..]
     };
+    place(
+        &d.params,
+        (&host.int, &host.fp, host_stack),
+        HOST,
+        (&mut guest.regs, &mut guest.fp, &mut *stack),
+        rules,
+    )
+    .expect("the slot's stack word counts are its signature's");
     // break `down_noenv` (qemu-jni gate, checks o, m and x): the kind is not read, so the guest gets the host's env or vm
     #[cfg(atl_nb_down_noenv)]
     let _ = d.kind;
-    super::qemu::call_down(d.target, &mut guest);
+    super::qemu::call_down(d.target, &mut guest, stack);
     if let Some(h) = scoped {
         super::handles::release(h);
     }
@@ -512,7 +564,11 @@ fn down_body(d: &DownSlot, host: &mut AtlLanes) {
         let a = host_ret32(class, [guest.ret[0], guest.ret[1]]);
         (a.x0, a.v0)
     };
-    (host.ret[0], host.fp[0]) = host_result(class, x, v, HOST);
+    let (x, v) = host_result(class, x, v, HOST);
+    HostAnswer {
+        x,
+        v: f64::from_bits(v),
+    }
 }
 
 /// A guest-addressable copy of the `len` host bytes at `from`, as (address, length); None for NULL or none.
@@ -528,15 +584,10 @@ fn window_copy(from: usize, len: usize) -> Option<(usize, usize)> {
     Some((at, len))
 }
 
-// The shells' frame is an `atl_lanes`: bridgegen's offsets (down.rs, written into the shells' asm) must be the struct's.
+// The entry stores the fp registers right after the integer ones (bridgegen down.rs), and an SL callback's 6th argument is a register on every host.
 const _: () = {
-    use super::qemu::down_abi as p;
-    use core::mem::{offset_of, size_of};
-    assert!(offset_of!(AtlLanes, regs) == p::LANES_REGS_AT);
-    assert!(offset_of!(AtlLanes, fp) == p::LANES_FP_AT);
-    assert!(offset_of!(AtlLanes, stack) == p::LANES_STACK_AT);
-    assert!(offset_of!(AtlLanes, ret) == p::LANES_RET_AT);
-    assert!(size_of::<AtlLanes>() == p::LANES_SIZE);
+    assert!(core::mem::offset_of!(HostFrame, fp) == 8 * HOST.int_lanes);
+    assert!(HOST.int_lanes >= 6);
 };
 
 /// How a calling convention fills and reads a call's lanes: the host's (bridgegen down.rs `HostAbi`, generated per host ISA) or the guest's ([`AAPCS64`], [`AAPCS32`]).
@@ -552,8 +603,6 @@ pub(in crate::engine) struct HostRules {
     narrow: Narrow,
     /// a float in an fp register is NaN-boxed (argument and result)
     nan_box_f32: bool,
-    /// stack words of the lanes' window this side carries: the host shells copy [`HOST`]'s, the engine's target reads and writes the guest's
-    stack_words: usize,
     /// bits of one integer register and one stack word: 64, or 32 (a 64-bit value then takes an aligned pair of lanes, [`Assign::next`])
     word_bits: u32,
 }
@@ -569,33 +618,30 @@ impl HostRules {
             &mut lanes.regs[k]
         } else {
             let w = k - self.int_lanes;
-            if w >= self.stack_words {
-                unsupported("qemu crossing: an integer argument past the lanes' stack window");
-            }
-            &mut lanes.stack[w]
+            lanes.stack.get_mut(w).unwrap_or_else(|| {
+                unsupported("qemu crossing: an integer argument past the lanes' stack window")
+            })
         }
     }
 }
 
-/// The aarch64 guest's rules (qemu/arch.rs `Arch::Aarch64`), AAPCS64: eight integer registers, an fp argument past v7 goes to the stack, floats unshaped (s-registers are read low), a narrow integer as its compilers leave it ([`Narrow::Zero`]); sixteen stack words (the aarch64 engine's window, atl-qemu-engine engine/aarch64.rs `STACK_SLOTS`). Also the image every host call reads ([`up_lanes`]).
+/// The aarch64 guest's rules (qemu/arch.rs `Arch::Aarch64`), AAPCS64: eight integer registers, an fp argument past v7 goes to the stack, floats unshaped (s-registers are read low), a narrow integer as its compilers leave it ([`Narrow::Zero`]). Also the image every host call reads ([`up_lanes`]).
 pub(in crate::engine) const AAPCS64: HostRules = HostRules {
     int_lanes: 8,
     fp_lanes: 8,
     fp_to_int: false,
     narrow: Narrow::Zero,
     nan_box_f32: false,
-    stack_words: atl_engine_api::LANE_STACK,
     word_bits: 64,
 };
 
-/// The arm guest's rules, AAPCS32 base standard (Android armeabi-v7a is softfp: no `Tag_ABI_VFP_args`, the P2 guest ABI gate): r0..r3, no fp argument register, so a float or double travels in core registers or on the stack as an integer of its size would; 4-byte words; the arm engine's whole 16-word window (atl-qemu-engine engine/arm.rs `STACK_SLOTS`). Rule numbers: AAPCS32 2026Q3, Parameter Passing (base PCS). qemu/arch.rs `Arch::Arm`.
+/// The arm guest's rules, AAPCS32 base standard (Android armeabi-v7a is softfp: no `Tag_ABI_VFP_args`, the P2 guest ABI gate): r0..r3, no fp argument register, so a float or double travels in core registers or on the stack as an integer of its size would; 4-byte words. Rule numbers: AAPCS32 2026Q3, Parameter Passing (base PCS). qemu/arch.rs `Arch::Arm`.
 pub(in crate::engine) const AAPCS32: HostRules = HostRules {
     int_lanes: 4,
     fp_lanes: 0,
     fp_to_int: true,
     narrow: Narrow::Word,
     nan_box_f32: false,
-    stack_words: atl_engine_api::LANE_STACK,
     word_bits: 32,
 };
 
@@ -604,7 +650,7 @@ pub(super) const HOST: HostRules = {
     use super::qemu::down_abi as p;
     HostRules {
         int_lanes: p::HOST_INT_LANES,
-        fp_lanes: 8,
+        fp_lanes: p::HOST_FP_LANES,
         fp_to_int: p::HOST_FP_TO_INT,
         narrow: if p::HOST_SIGN_EXTEND_WORD {
             Narrow::SignWord
@@ -612,13 +658,10 @@ pub(super) const HOST: HostRules = {
             Narrow::Word
         },
         nan_box_f32: p::HOST_NAN_BOX_F32,
-        stack_words: p::HOST_STACK_WORDS,
         word_bits: 64,
     }
 };
 const _: () = assert!(HOST.int_lanes <= atl_engine_api::LANE_REGS);
-const _: () = assert!(HOST.stack_words <= atl_engine_api::LANE_STACK);
-const _: () = assert!(AAPCS64.stack_words <= atl_engine_api::LANE_STACK);
 const _: () = assert!(AAPCS32.int_lanes <= atl_engine_api::LANE_REGS);
 
 /// The result shorty type of a down call: the shorty's first byte; JNI_OnLoad / JNI_OnUnload (no shorty) answer a `jint` / nothing, so `I`.
@@ -667,7 +710,7 @@ pub(in crate::engine) fn down_params(
                 .ok_or_else(|| format!("shorty parameter {:?}: no such type", c as char))?,
         );
     }
-    // break `shorty_swap` (qemu-jni gate, checks m, x and R): the first shorty parameter's class is flipped, so the host's argument reads the other bank; the 23-integer R-1 call then needs sixteen host stack words, which fit, and is not refused
+    // break `shorty_swap` (qemu-jni gate, checks m, x and W): the first shorty parameter's class is flipped, so the host's argument reads the other bank
     #[cfg(atl_nb_shorty_swap)]
     if let Some(p) = params.get_mut(2) {
         *p = if p.is_int() {
@@ -730,15 +773,15 @@ impl Assign {
         }
     }
 
-    /// The next slot of an argument of class `class`: an integer (a `va_list` lane holds a pointer) from the integer registers, a float or double from the fp registers; an fp argument past them (or every one, with no fp registers) takes a free integer register first where `fp_to_int` (RISC-V, AAPCS32), else the stack; the rest the stack. None past the side's stack words (`stack_words`).
+    /// The next slot of an argument of class `class`: an integer (a `va_list` lane holds a pointer) from the integer registers, a float or double from the fp registers; an fp argument past them (or every one, with no fp registers) takes a free integer register first where `fp_to_int` (RISC-V, AAPCS32), else the stack; the rest the stack.
     /// A 32-bit side (AAPCS32 2026Q3, Parameter Passing (base PCS)) gives a 64-bit value two words starting at an even lane: C.3 rounds the register number up to even, C.7 the stack offset to a double-word (the stack is 8-aligned at a call: The Stack, SP mod 8 = 0). So such a value is never split (after C.3 the register number is 0, 2 or 4, and C.5 needs one below 4 with words left over). An argument that does not fit the registers closes them (C.6): every later one goes to the stack, a word argument too. Narrow integers take one word (B.2).
-    fn next(&mut self, class: Class) -> Option<Slot> {
+    fn next(&mut self, class: Class) -> Slot {
         let words = if self.rules.word_bits == 32 && class.bytes(32) == 8 {
             2
         } else {
             1
         };
-        let slot = if class.is_fp() && self.v < self.rules.fp_lanes {
+        if class.is_fp() && self.v < self.rules.fp_lanes {
             self.v += 1;
             Slot::V(self.v - 1)
         } else if !class.is_fp() || self.rules.fp_to_int {
@@ -755,10 +798,6 @@ impl Assign {
             }
         } else {
             self.stack(words)
-        };
-        match slot {
-            Slot::Stack(s, n) if s + n > self.rules.stack_words => None,
-            s => Some(s),
         }
     }
 
@@ -769,6 +808,20 @@ impl Assign {
         Slot::Stack(s, words)
     }
 }
+
+/// Stack words a call with arguments of the classes `params` takes under `rules`.
+pub(in crate::engine) fn stack_words(params: &[Class], rules: HostRules) -> usize {
+    let mut at = Assign::new(rules);
+    for &class in params {
+        at.next(class);
+    }
+    at.stack
+}
+
+/// One side's argument storage to read: integer registers, fp registers, stack words. The stack is as long as that side carries.
+type Banks<'a> = (&'a [u64], &'a [u64], &'a [u64]);
+/// [`Banks`] to write.
+type BanksMut<'a> = (&'a mut [u64], &'a mut [u64], &'a mut [u64]);
 
 /// The value of `n` lanes from `i`: one lane, or a 32-bit side's pair (low word first).
 fn read(lanes: &[u64], i: usize, n: usize) -> u64 {
@@ -866,49 +919,51 @@ pub(super) fn guest_words(args: &[(Class, u64)], rules: HostRules) -> Option<Gue
         };
         write_slot(
             (&mut words.regs, &mut [], &mut words.stack),
-            dst.next(class)?,
+            dst.next(class),
             class,
             value,
             rules,
-        );
+        )?;
     }
     words.regs_used = dst.x;
     words.stack_used = dst.stack;
     Some(words)
 }
 
+/// Stores `value` in `slot`; None when the stack does not reach that far.
 fn write_slot(
-    (regs, fp, stack): (&mut [u64], &mut [u64], &mut [u64]),
+    (regs, fp, stack): BanksMut<'_>,
     slot: Slot,
     class: Class,
     value: u64,
     rules: HostRules,
-) {
+) -> Option<()> {
     match slot {
         Slot::X(i, n) => write(regs, i, n, value),
         Slot::V(i) if class == Class::F32 && rules.nan_box_f32 => {
             fp[i] = value | 0xFFFF_FFFF_0000_0000;
         }
         Slot::V(i) => fp[i] = value,
-        Slot::Stack(i, n) => write(stack, i, n, value),
+        Slot::Stack(i, n) => write(stack.get_mut(i..i + n)?, 0, n, value),
     }
+    Some(())
 }
 
-/// The `to` side's lanes for a call whose arguments have the classes `params`, read from `from`, the `from` side's image (x[0..int_lanes], v[0..fp_lanes], its stack words). One placement for both directions: down = (host rules -> guest rules), up = (guest rules -> host rules), the guest's [`AAPCS64`] or [`AAPCS32`].
-/// Every ABI here takes integers and fp arguments by class in declaration order ([`Assign::next`]: SysV 6 integer registers, LP64D and AAPCS64 8, AAPCS32 4; eight fp registers, none on AAPCS32's base standard). A value crossing between word widths is [`convert`]ed. A float going into an fp register of a `nan_box_f32` side is NaN-boxed (RISC-V: upper 32 bits ones; AArch64 leaves them zero). A pointer at or above 4 GiB going to a 32-bit side cannot be held by its word: refused as a result is ([`ilp32_narrow`]) -- passed null, counted in [`ILP32_REFUSED`], reported. `None` when either side needs more stack words than it carries (R-1): with fp-to-int on one side, the other can need more stack words.
+/// Fills `to`, the `to` side's zeroed storage, for a call whose arguments have the classes `params`, read from `from`, the `from` side's. One placement for both directions: down = (host rules -> guest rules), up = (guest rules -> host rules), the guest's [`AAPCS64`] or [`AAPCS32`].
+/// Every ABI here takes integers and fp arguments by class in declaration order ([`Assign::next`]: SysV 6 integer registers, LP64D and AAPCS64 8, AAPCS32 4; eight fp registers, none on AAPCS32's base standard). A value crossing between word widths is [`convert`]ed. A float going into an fp register of a `nan_box_f32` side is NaN-boxed (RISC-V: upper 32 bits ones; AArch64 leaves them zero). A pointer at or above 4 GiB going to a 32-bit side cannot be held by its word: refused as a result is ([`ilp32_narrow`]) -- passed null, counted in [`ILP32_REFUSED`], reported. `None` when either side needs more stack words than its storage holds: an up call's trap window or image (R-1; with fp-to-int on one side the other can need more), never a down call's, sized by its signature ([`stack_words`]).
 fn place(
     params: &[Class],
-    from: &AtlLanes,
+    (from_regs, from_fp, from_stack): Banks<'_>,
     from_rules: HostRules,
+    (to_regs, to_fp, to_stack): BanksMut<'_>,
     to_rules: HostRules,
-) -> Option<AtlLanes> {
-    let mut to = AtlLanes::default();
+) -> Option<()> {
     let (mut src, mut dst) = (Assign::new(from_rules), Assign::new(to_rules));
     for (k, &class) in params.iter().enumerate() {
-        let value = match src.next(class)? {
-            Slot::X(i, n) => read(&from.regs, i, n),
-            Slot::V(i) => from.fp[i],
-            Slot::Stack(i, n) => read(&from.stack, i, n),
+        let value = match src.next(class) {
+            Slot::X(i, n) => read(from_regs, i, n),
+            Slot::V(i) => from_fp[i],
+            Slot::Stack(i, n) => read(from_stack.get(i..i + n)?, 0, n),
         };
         let value = if class == Class::Ptr && to_rules.word_bits == 32 && value > WORD {
             report_refused(REFUSED_ARG, &format!("argument {k} = {value:#x}"));
@@ -917,14 +972,14 @@ fn place(
             convert(class, value, from_rules, to_rules)
         };
         write_slot(
-            (&mut to.regs, &mut to.fp, &mut to.stack),
-            dst.next(class)?,
+            (&mut *to_regs, &mut *to_fp, &mut *to_stack),
+            dst.next(class),
             class,
             value,
             to_rules,
-        );
+        )?;
     }
-    Some(to)
+    Some(())
 }
 
 /// A 32-bit guest's result lanes `[r0, r1]` for a host answer of class `ret` (AAPCS32 2026Q3, Result Return (base PCS)): a double-word (`long long`, softfp `double`) in r0 (low word) and r1; a word (`int`, pointer, softfp `float`) in r0; an integer narrower than a word zero- or sign-extended to it (SysV returns `bool`/`char`/`short` in the low bits of %rax with the rest unspecified, so the extension is made here); void none.
@@ -952,17 +1007,23 @@ fn host_ret32(ret: Class, r: [u64; 2]) -> Answer {
     Answer { x0, x1: 0, v0 }
 }
 
-/// Refuses a down call whose arguments need more stack words than one side's window (R-1, Q6-4): the host shell's `HOST_STACK_WORDS`, the guest's `stack_words` (aarch64 8). Named and counted: a shorty this size fails on every call, so the count says how often it was asked; the integer / fp argument counts size the call.
-fn refuse_down(target: usize, params: &[Class]) -> ! {
-    static REFUSED: AtomicUsize = AtomicUsize::new(0);
-    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
-    let ints = params.iter().filter(|c| c.is_int()).count();
-    let fps = params.iter().filter(|c| c.is_fp()).count();
-    let guest = super::qemu::arch().rules().stack_words;
-    unsupported(&format!(
-        "qemu crossing: refused down call to {target:#x} ({ints} integer, {fps} fp arguments): its arguments need more stack words than the lane image carries (host {}, guest {guest}; R-1, refusals: {n})",
-        HOST.stack_words
-    ))
+/// [`place`] between two `AtlLanes`, for the unit tests: each side's stack is the image's sixteen words.
+#[cfg(test)]
+fn placed(
+    params: &[Class],
+    from: &AtlLanes,
+    from_rules: HostRules,
+    to_rules: HostRules,
+) -> Option<AtlLanes> {
+    let mut to = AtlLanes::default();
+    place(
+        params,
+        (&from.regs, &from.fp, &from.stack),
+        from_rules,
+        (&mut to.regs, &mut to.fp, &mut to.stack),
+        to_rules,
+    )?;
+    Some(to)
 }
 
 #[cfg(test)]
@@ -1032,7 +1093,6 @@ mod place_tests {
         fp_to_int: false,
         narrow: Narrow::Word,
         nan_box_f32: false,
-        stack_words: HOST.stack_words,
         word_bits: 64,
     };
     /// riscv64 LP64D (bridgegen riscv64.rs `DOWN`): eight integer registers, fp overflow to a free integer register, results shaped.
@@ -1042,7 +1102,6 @@ mod place_tests {
         fp_to_int: true,
         narrow: Narrow::SignWord,
         nan_box_f32: true,
-        stack_words: HOST.stack_words,
         word_bits: 64,
     };
     /// An integer lane on two 64-bit sides: every int class places alike there.
@@ -1069,7 +1128,7 @@ mod place_tests {
     #[test]
     fn up_floats_are_nan_boxed_on_lp64d() {
         let guest = img(&[], &[0x3F80_0000, 0, 0, 0x3F80_0000], &[]);
-        let host = place(&[Class::F32; 4], &guest, AAPCS64, LP64D).expect("four fp registers");
+        let host = placed(&[Class::F32; 4], &guest, AAPCS64, LP64D).expect("four fp registers");
         assert_eq!(
             host.fp[..4],
             [
@@ -1080,11 +1139,11 @@ mod place_tests {
             ]
         );
         // SysV reads xmm's low 32 bits: no shaping
-        let sysv = place(&[Class::F32; 4], &guest, AAPCS64, SYSV).expect("four fp registers");
+        let sysv = placed(&[Class::F32; 4], &guest, AAPCS64, SYSV).expect("four fp registers");
         assert_eq!(sysv.fp, guest.fp);
         // a double is never boxed: 1.0 = 0x3FF0_0000_0000_0000
         let d = img(&[], &[0x3FF0_0000_0000_0000], &[]);
-        let host = place(&[Class::F64], &d, AAPCS64, LP64D).expect("one fp register");
+        let host = placed(&[Class::F64], &d, AAPCS64, LP64D).expect("one fp register");
         assert_eq!(host.fp[0], 0x3FF0_0000_0000_0000);
     }
 
@@ -1092,7 +1151,7 @@ mod place_tests {
     #[test]
     fn up_nine_integers_on_lp64d() {
         let guest = img(&[1, 2, 3, 4, 5, 6, 7, 8], &[], &[9]);
-        let host = place(&[INT; 9], &guest, AAPCS64, LP64D).expect("one stack word");
+        let host = placed(&[INT; 9], &guest, AAPCS64, LP64D).expect("one stack word");
         assert_eq!(host, img(&[1, 2, 3, 4, 5, 6, 7, 8], &[], &[9]));
     }
 
@@ -1102,7 +1161,7 @@ mod place_tests {
         let guest = img(&[77], &[1, 2, 3, 4, 5, 6, 7, 8], &[9, 10]);
         let mut params = vec![Class::F64; 10];
         params.push(INT);
-        let host = place(&params, &guest, AAPCS64, LP64D).expect("two guest stack words");
+        let host = placed(&params, &guest, AAPCS64, LP64D).expect("two guest stack words");
         assert_eq!(host, img(&[9, 10, 77], &[1, 2, 3, 4, 5, 6, 7, 8], &[]));
     }
 
@@ -1116,7 +1175,7 @@ mod place_tests {
         );
         let mut params = vec![INT];
         params.extend([Class::F32; 4]);
-        let host = place(&params, &guest, AAPCS64, LP64D).expect("registers only");
+        let host = placed(&params, &guest, AAPCS64, LP64D).expect("registers only");
         assert_eq!(host.regs[0], 5);
         assert_eq!(
             host.fp[..4],
@@ -1135,7 +1194,7 @@ mod place_tests {
         let host = img(&[9, 10, 77], &[1, 2, 3, 4, 5, 6, 7, 8], &[]);
         let mut params = vec![Class::F64; 10];
         params.push(INT);
-        let guest = place(&params, &host, LP64D, AAPCS64).expect("no host stack word");
+        let guest = placed(&params, &host, LP64D, AAPCS64).expect("no host stack word");
         assert_eq!(guest, img(&[77], &[1, 2, 3, 4, 5, 6, 7, 8], &[9, 10]));
     }
 
@@ -1143,15 +1202,8 @@ mod place_tests {
     #[test]
     fn lp64d_nine_integers() {
         let host = img(&[1, 2, 3, 4, 5, 6, 7, 8], &[], &[9]);
-        let guest = place(&[INT; 9], &host, LP64D, AAPCS64).expect("one stack word");
+        let guest = placed(&[INT; 9], &host, LP64D, AAPCS64).expect("one stack word");
         assert_eq!(guest, img(&[1, 2, 3, 4, 5, 6, 7, 8], &[], &[9]));
-    }
-
-    /// LP64D, twenty-five doubles: the host holds sixteen in registers (8 fp + 8 int) and nine stack words; AAPCS64 needs seventeen stack words (8 in v), one past its sixteen -> refused, never an out-of-bounds write. Twenty-four fit both.
-    #[test]
-    fn lp64d_guest_stack_overflow_is_refused() {
-        assert!(place(&[Class::F64; 24], &AtlLanes::default(), LP64D, AAPCS64).is_some());
-        assert!(place(&[Class::F64; 25], &AtlLanes::default(), LP64D, AAPCS64).is_none());
     }
 
     /// LP64D results (psABI: widen by type to 32 bits, then sign-extend to 64; float NaN-boxed); a SysV `int` keeps its word, junk above it cleared.
@@ -1199,7 +1251,7 @@ mod place_tests {
     #[test]
     fn nine_integers_split_across_both_banks() {
         let host = img(&[10, 11, 12, 13, 14, 15], &[], &[100, 101, 102]);
-        let guest = place(&[INT; 9], &host, SYSV, AAPCS64).expect("three stack words fit");
+        let guest = placed(&[INT; 9], &host, SYSV, AAPCS64).expect("three stack words fit");
         assert_eq!(guest, img(&[10, 11, 12, 13, 14, 15, 100, 101], &[], &[102]));
     }
 
@@ -1209,7 +1261,7 @@ mod place_tests {
         let host = img(&[77], &[1, 2, 3, 4, 5, 6, 7, 8], &[9]);
         let mut params = vec![Class::F64; 9];
         params.push(INT);
-        let guest = place(&params, &host, SYSV, AAPCS64).expect("one stack word");
+        let guest = placed(&params, &host, SYSV, AAPCS64).expect("one stack word");
         assert_eq!(guest, img(&[77], &[1, 2, 3, 4, 5, 6, 7, 8], &[9]));
     }
 
@@ -1219,7 +1271,7 @@ mod place_tests {
         let host = img(&[1, 2, 3, 4, 5, 6], &[8], &[7]);
         let mut params = vec![INT; 7];
         params.push(Class::F64);
-        let guest = place(&params, &host, SYSV, AAPCS64).expect("one stack word");
+        let guest = placed(&params, &host, SYSV, AAPCS64).expect("one stack word");
         assert_eq!(guest, img(&[1, 2, 3, 4, 5, 6, 7], &[8], &[]));
     }
 
@@ -1233,7 +1285,7 @@ mod place_tests {
         );
         let mut params = vec![INT; 15];
         params.extend([Class::F64, Class::F64]);
-        let guest = place(&params, &host, SYSV, AAPCS64).expect("nine host stack words fit");
+        let guest = placed(&params, &host, SYSV, AAPCS64).expect("nine host stack words fit");
         assert_eq!(
             guest,
             img(
@@ -1254,7 +1306,7 @@ mod place_tests {
         );
         let mut params = vec![INT; 17];
         params.extend([Class::F64, Class::F64]);
-        let guest = place(&params, &host, SYSV, AAPCS64).expect("nine guest stack words fit");
+        let guest = placed(&params, &host, SYSV, AAPCS64).expect("nine guest stack words fit");
         assert_eq!(
             guest,
             img(
@@ -1265,11 +1317,75 @@ mod place_tests {
         );
     }
 
-    /// Twenty-two integers need sixteen SysV stack words (six registers): the shell's window holds them. Twenty-three need seventeen: refused (R-1), though AAPCS64's side (fifteen words) fits.
+    /// The stack arguments of a call whose integers fill `ints` registers and floats `fps`, by the rule AAPCS64 and SysV share: the arguments no register took, in declaration order. `at(k)`: is argument k an fp one.
+    fn spilled(n: usize, ints: usize, fps: usize, at: impl Fn(usize) -> bool) -> Vec<u64> {
+        let (mut x, mut v) = (0, 0);
+        (0..n)
+            .filter(|&k| {
+                let (used, regs) = if at(k) { (&mut v, fps) } else { (&mut x, ints) };
+                *used += 1;
+                *used > regs
+            })
+            .map(|k| k as u64 + 1)
+            .collect()
+    }
+
+    /// Calls `place` from SysV to AAPCS64 with argument k holding k + 1, each side's stack exactly `host` / `guest` words, the counts given by the caller from the ABIs; checks the guest's registers and stack against [`spilled`].
+    fn wide(params: &[Class], host: usize, guest: usize) {
+        let fp = |k: usize| params[k].is_fp();
+        let first = |want: bool, n: usize| -> Vec<u64> {
+            let of = (0..params.len()).filter(|&k| fp(k) == want);
+            of.take(n).map(|k| k as u64 + 1).collect()
+        };
+        let from = spilled(params.len(), 6, 8, fp);
+        assert_eq!((from.len(), stack_words(params, SYSV)), (host, host));
+        assert_eq!(stack_words(params, AAPCS64), guest);
+        let (mut regs, mut v, mut stack) = ([0; 8], [0; 8], vec![0; guest]);
+        let done = place(
+            params,
+            (&first(false, 6), &first(true, 8), &from),
+            SYSV,
+            (&mut regs, &mut v, &mut stack),
+            AAPCS64,
+        );
+        assert_eq!(done, Some(()));
+        assert_eq!(regs[..], first(false, 8));
+        assert_eq!(v[..first(true, 8).len()], first(true, 8));
+        assert_eq!(stack, spilled(params.len(), 8, 8, fp));
+    }
+
+    /// Past the sixteen words a trap's window holds: Arena of Valor's method, 37 integers then 2 doubles (SysV 37 - 6 = 31 words, AAPCS64 37 - 8 = 29, the doubles in registers), and 269 arguments of cyclic J D I F (135 integers, 134 fp: SysV 129 + 126 = 255, AAPCS64 127 + 126 = 253).
     #[test]
-    fn seventeen_host_stack_words_are_refused() {
-        assert!(place(&[INT; 22], &AtlLanes::default(), SYSV, AAPCS64).is_some());
-        assert!(place(&[INT; 23], &AtlLanes::default(), SYSV, AAPCS64).is_none());
+    fn wide_calls_cross_whole() {
+        let mut aov = vec![INT; 37];
+        aov.extend([Class::F64; 2]);
+        wide(&aov, 31, 29);
+        let cycle = [INT, Class::F64, I32, Class::F32];
+        let all: Vec<Class> = cycle.into_iter().cycle().take(269).collect();
+        wide(&all, 255, 253);
+    }
+
+    /// Word counts on the other two conventions, 269 arguments of cyclic J D I F. LP64D: floats past fa7 share a0..a7, 269 - 16 = 253. AAPCS32: each cycle is six words, 67 cycles and a last J = 404, less r0..r3 = 400. A J after an odd word is aligned: I x 5, J = words 0, then 2..4 = 4.
+    #[test]
+    fn stack_words_on_lp64d_and_aapcs32() {
+        let cycle = [INT, Class::F64, I32, Class::F32];
+        let all: Vec<Class> = cycle.into_iter().cycle().take(269).collect();
+        assert_eq!(stack_words(&all, LP64D), 253);
+        assert_eq!(stack_words(&all, AAPCS32), 400);
+        assert_eq!(stack_words(&[I32, I32, I32, I32, I32, INT], AAPCS32), 4);
+        assert_eq!(stack_words(&[], AAPCS32), 0);
+    }
+
+    /// A stack shorter than the signature needs is refused, not overrun: nine integers need one AAPCS64 word.
+    #[test]
+    fn a_short_stack_is_refused() {
+        let from = [0; 9];
+        let (mut regs, mut fp) = ([0; 8], [0; 8]);
+        let to = (&mut regs[..], &mut fp[..], &mut [][..]);
+        assert_eq!(
+            place(&[INT; 9], (&from[..6], &[], &from[6..]), SYSV, to, AAPCS64),
+            None
+        );
     }
 
     /// The up image stays at eight stack words (variadic.rs passes eight): a 32-bit guest's call with seventeen words (four in r0..r3, thirteen on its stack) needs nine AAPCS64 stack words past x0..x7 and is refused, not truncated.
@@ -1321,7 +1437,6 @@ mod aapcs32_tests {
         fp_to_int: false,
         narrow: Narrow::Word,
         nan_box_f32: false,
-        stack_words: HOST.stack_words,
         word_bits: 64,
     };
     const I32: Class = Class::Int {
@@ -1358,12 +1473,12 @@ mod aapcs32_tests {
     fn up_long_long_skips_to_an_even_pair() {
         let b = 0x1122_3344_5566_7788;
         let guest = img(&[7, 0, 0x5566_7788, 0x1122_3344], &[], &[9]);
-        let host = place(&[I32, I64, I32], &guest, AAPCS32, SYSV).expect("fits");
+        let host = placed(&[I32, I64, I32], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(host, img(&[7, b, 9], &[], &[]));
         // down, the same call read the other way: SysV leaves the bits above an int argument to the callee, so junk there must not reach r0 or the stack word
         let junk = 0xDEAD_BEEF_0000_0000;
         let from = img(&[junk | 7, b, junk | 9], &[], &[]);
-        assert_eq!(place(&[I32, I64, I32], &from, SYSV, AAPCS32), Some(guest));
+        assert_eq!(placed(&[I32, I64, I32], &from, SYSV, AAPCS32), Some(guest));
     }
 
     /// `f(int a, int b, int c, long long d, int e)`: a..c r0..r2; d: C.3 NCRN 3 -> 4, C.4 fails, C.5 needs NCRN < 4, C.6, C.7 (NSAA 0, aligned), C.8 -> stack words 0 (low) and 1; e: stack word 2. Never split across r3 and the stack.
@@ -1371,7 +1486,7 @@ mod aapcs32_tests {
     fn up_long_long_after_three_words_goes_whole_to_the_stack() {
         let d = 0x0102_0304_0506_0708;
         let guest = img(&[1, 2, 3, 0], &[], &[0x0506_0708, 0x0102_0304, 5]);
-        let host = place(&[I32, I32, I32, I64, I32], &guest, AAPCS32, SYSV).expect("fits");
+        let host = placed(&[I32, I32, I32, I64, I32], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(host, img(&[1, 2, 3, d, 5], &[], &[]));
     }
 
@@ -1382,21 +1497,21 @@ mod aapcs32_tests {
         let guest = img(&[1, 2, 3, 4], &[], &[5, 0, 0x0E0F_1011, 0x0A0B_0C0D]);
         let params = [I32, I32, I32, I32, I32, I64];
         assert_eq!(
-            place(&params, &guest, AAPCS32, SYSV),
+            placed(&params, &guest, AAPCS32, SYSV),
             Some(img(&[1, 2, 3, 4, 5, d], &[], &[]))
         );
         let host = img(&[1, 2, 3, 4, 5, d], &[], &[]);
-        assert_eq!(place(&params, &host, SYSV, AAPCS32), Some(guest));
+        assert_eq!(placed(&params, &host, SYSV, AAPCS32), Some(guest));
     }
 
     /// softfp `f(float x, double y)`: the base standard has no CPRC (no co-processor argument registers), so both are core-register arguments; x a word in r0 (C.4); y double-word aligned (Fundamental Data Types: double precision, alignment 8): C.3 NCRN 1 -> 2, r2 (low) and r3. SysV: xmm0, xmm1; no fp lane on the guest side.
     #[test]
     fn softfp_floats_travel_in_core_registers() {
         let guest = img(&[F1_5, 0, D2_5 & WORD, D2_5 >> 32], &[], &[]);
-        let host = place(&[Class::F32, Class::F64], &guest, AAPCS32, SYSV).expect("fits");
+        let host = placed(&[Class::F32, Class::F64], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(host, img(&[], &[F1_5, D2_5], &[]));
         assert_eq!(
-            place(&[Class::F32, Class::F64], &host, SYSV, AAPCS32),
+            placed(&[Class::F32, Class::F64], &host, SYSV, AAPCS32),
             Some(guest)
         );
     }
@@ -1409,7 +1524,7 @@ mod aapcs32_tests {
             &[],
             &[D3_5 & WORD, D3_5 >> 32],
         );
-        let host = place(&[Class::F64; 3], &guest, AAPCS32, SYSV).expect("fits");
+        let host = placed(&[Class::F64; 3], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(host, img(&[], &[D1_5, D2_5, D3_5], &[]));
     }
 
@@ -1421,7 +1536,7 @@ mod aapcs32_tests {
             &[],
             &[],
         );
-        let host = place(&[I32, U32, LONG, Class::Ptr], &guest, AAPCS32, SYSV).expect("fits");
+        let host = placed(&[I32, U32, LONG, Class::Ptr], &guest, AAPCS32, SYSV).expect("fits");
         assert_eq!(
             host,
             img(
@@ -1439,7 +1554,6 @@ mod aapcs32_tests {
         fp_to_int: true,
         narrow: Narrow::SignWord,
         nan_box_f32: true,
-        stack_words: HOST.stack_words,
         word_bits: 64,
     };
 
@@ -1449,7 +1563,7 @@ mod aapcs32_tests {
         const V: u64 = 0x8000_0001;
         const SX: u64 = 0xFFFF_FFFF_8000_0001;
         let guest = img(&[V; 4], &[], &[V; 7]);
-        let host = |class| place(&[class; 11], &guest, AAPCS32, LP64D).expect("fits");
+        let host = |class| placed(&[class; 11], &guest, AAPCS32, LP64D).expect("fits");
         assert_eq!(host(U32), img(&[SX; 8], &[], &[SX; 3]), "unsigned int");
         assert_eq!(host(I32), img(&[SX; 8], &[], &[SX; 3]), "int");
         let zx = img(&[V; 8], &[], &[V; 3]);
@@ -1457,7 +1571,7 @@ mod aapcs32_tests {
         assert_eq!(host(Class::Ptr), zx, "pointer");
         assert_eq!(host(LONG), img(&[SX; 8], &[], &[SX; 3]), "long");
         // no prototype: types unknown, whole words
-        let raw = place(&RAW_WORDS[..11], &guest, AAPCS32, LP64D).expect("fits");
+        let raw = placed(&RAW_WORDS[..11], &guest, AAPCS32, LP64D).expect("fits");
         assert_eq!(raw, zx, "no prototype");
     }
 
@@ -1466,7 +1580,7 @@ mod aapcs32_tests {
     fn lp64d_words_reach_the_guest_whole() {
         for class in [U32, I32, SIZE, LONG] {
             let host = img(&[0xFFFF_FFFF_8000_0001], &[], &[]);
-            let guest = place(&[class], &host, LP64D, AAPCS32).expect("one register");
+            let guest = placed(&[class], &host, LP64D, AAPCS32).expect("one register");
             assert_eq!(guest, img(&[0x8000_0001], &[], &[]), "{class:?}");
         }
     }
@@ -1487,13 +1601,6 @@ mod aapcs32_tests {
                 assert_eq!(host_result(class, x, 0, rules).0, want);
             }
         }
-    }
-
-    /// Down, eleven doubles from SysV (xmm0..7, then three stack words): the guest needs 2 doubles in r0..r3 and 9 x 2 = 18 stack words, past the arm engine's 16-word window -> refused. Ten need 16: placed.
-    #[test]
-    fn guest_window_overflow_is_refused() {
-        assert!(place(&[Class::F64; 10], &AtlLanes::default(), SYSV, AAPCS32).is_some());
-        assert!(place(&[Class::F64; 11], &AtlLanes::default(), SYSV, AAPCS32).is_none());
     }
 
     /// Result Return (base PCS): a double-word in r0 (low) and r1; a word in r0; a narrow integer extended to the word by its type (a bool's 0x80 junk-topped answer stays 0x80, a signed char 0x80 = -128 = 0xFFFF_FF80); softfp float in r0, double in r0:r1; void nothing.
@@ -1608,9 +1715,9 @@ mod aapcs32_tests {
     fn narrow_arguments_are_extended_for_the_callee() {
         for (class, junk, a64, sysv) in NARROW {
             let from = img(&[junk], &[], &[]);
-            let down = place(&[class], &from, SYSV, AAPCS64).expect("one register");
+            let down = placed(&[class], &from, SYSV, AAPCS64).expect("one register");
             assert_eq!(down.regs[0], a64, "down {class:?}");
-            let up = place(&[class], &from, AAPCS64, SYSV).expect("one register");
+            let up = placed(&[class], &from, AAPCS64, SYSV).expect("one register");
             assert_eq!(up.regs[0], sysv, "up {class:?}");
         }
     }
@@ -1667,10 +1774,10 @@ mod aapcs32_tests {
         // 2^32 + 0x10: truncated it would reach the guest as 0x10, another address
         host.regs[1] = 0x1_0000_0010;
         let before = ILP32_REFUSED.load(Ordering::Relaxed);
-        let guest = place(&[Class::Ptr, Class::Ptr], &host, HOST, AAPCS32).expect("registers");
+        let guest = placed(&[Class::Ptr, Class::Ptr], &host, HOST, AAPCS32).expect("registers");
         assert_eq!((guest.regs[0], guest.regs[1]), (0xffff_ffff, 0));
         assert_eq!(ILP32_REFUSED.load(Ordering::Relaxed), before + 1);
-        let guest = place(&[Class::Ptr, Class::Ptr], &host, HOST, AAPCS64).expect("registers");
+        let guest = placed(&[Class::Ptr, Class::Ptr], &host, HOST, AAPCS64).expect("registers");
         assert_eq!((guest.regs[0], guest.regs[1]), (0xffff_ffff, 0x1_0000_0010));
         assert_eq!(ILP32_REFUSED.load(Ordering::Relaxed), before + 1);
     }

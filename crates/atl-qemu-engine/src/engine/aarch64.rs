@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! aarch64-linux-user: the guest registers, AAPCS64 guest calls and the command line of the engine `.so`.
 
-use atl_engine_api::{AtlLanes, LANE_STACK};
+use atl_engine_api::AtlLanes;
 
 use super::{Env, Guest, ret_stub};
 
@@ -53,10 +53,10 @@ const ZREGS: usize = crate::layout::ATL_OFFSET_ZREGS as usize;
 const ZREG_SIZE: usize = crate::layout::ATL_SIZEOF_ZREG as usize;
 const ZREG_D: usize = crate::layout::ATL_OFFSET_ZREG_D as usize;
 const _: () = assert!(ZREGS + 32 * ZREG_SIZE <= Env::SIZE);
-/// Stack slots of the lanes' window this target reads and writes: the whole bank, sixteen 8-byte words (as arm.rs). Eight refused Candy Crush Saga's 17-integer JNI method (nine AAPCS64 stack words past x0..x7).
-const STACK_SLOTS: usize = LANE_STACK;
 /// One stack argument slot (AAPCS64).
 pub(super) type StackWord = u64;
+/// Bytes per stack word.
+const WORD: u64 = size_of::<StackWord>() as u64;
 
 impl Guest {
     /// The Linux syscall numbers of this ABI that [`crate::trap`] answers itself.
@@ -118,7 +118,7 @@ impl Guest {
         self.set_reg(at + 8, 0);
     }
 
-    /// The engine ABI lanes of a CALL or binding trap whose integer argument registers are `args` (x0..x7): v0..v7 into `fp[0..8]`, the [`STACK_SLOTS`] words at sp into `stack` (a word past the guest's mapped memory is 0).
+    /// The engine ABI lanes of a CALL or binding trap whose integer argument registers are `args` (x0..x7): v0..v7 into `fp[0..8]`, the window's words at sp into `stack` (a word past the guest's mapped memory is 0).
     #[cfg_attr(
         not(feature = "engine-so"),
         allow(dead_code, reason = "the C ABI's trap only")
@@ -156,9 +156,9 @@ impl Guest {
         self.set_reg(TPIDR_EL0, v);
     }
 
-    /// Calls guest function `f` with `lanes` on thread pointer `tp`: x0..x7 from `regs[0..8]`, v0..v7 (low 64 bits) from `fp[0..8]`, the [`STACK_SLOTS`] words at the callee's sp from `stack`. The answer is `ret` (x0, x1) and `fp[0]` (v0); returns the thread pointer the call returned with. Nested: may run from inside a trap callback, which may itself call again.
+    /// Calls guest function `f` with `lanes` on thread pointer `tp`: x0..x7 from `regs[0..8]`, v0..v7 (low 64 bits) from `fp[0..8]`, and `stack`, the callee's stack arguments, at its sp, which moves down by as many words. The answer is `ret` (x0, x1) and `fp[0]` (v0); returns the thread pointer the call returned with. Nested: may run from inside a trap callback, which may itself call again.
     /// The whole CPU state is saved and restored around the call (the thread pointer included), so the interrupted guest code resumes exactly where its trap left it.
-    pub fn call_lanes(&self, tp: u64, f: u64, lanes: &mut AtlLanes) -> u64 {
+    pub fn call_lanes(&self, tp: u64, f: u64, lanes: &mut AtlLanes, stack: &[u64]) -> u64 {
         let ret = ret_stub();
         assert!(ret != 0, "no BOOT trap yet: no return stub");
         let saved = self.save();
@@ -173,12 +173,14 @@ impl Guest {
             }
         }
         // AAPCS64: sp 16-aligned; below the interrupted frame (no red zone on aarch64, the margin is for a stray store)
-        let sp = (self.x(31) - 256) & !15;
+        let sp = (self.x(31) - 256 - WORD * stack.len() as u64) & !15;
         // break `call-stack` (qemu-abi gate, check d): the stack words are not written, so the callee's stack arguments are what lies at sp
         if !cfg!(atl_qe_call_stack) {
-            for (i, w) in lanes.stack[..STACK_SLOTS].iter().enumerate() {
-                // SAFETY: sp..sp+128 (16 words) lies within the 256-byte margin in the CPU's guest stack below the interrupted sp, where the callee's own frame goes too; the host address is mapped (identity).
-                unsafe { (self.host_addr(sp + 8 * i as u64) as *mut u64).write_unaligned(*w) };
+            for (i, w) in stack.iter().enumerate() {
+                // SAFETY: the words end at or below the margin under the interrupted sp, in the CPU's guest stack, where the callee's own frame goes too; the host address is mapped (identity).
+                unsafe {
+                    (self.host_addr(sp + WORD * i as u64) as *mut StackWord).write_unaligned(*w)
+                };
             }
         }
         self.set_x(31, sp);

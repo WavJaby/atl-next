@@ -176,6 +176,70 @@ jfloat nativeScale(JNIEnv *env, jclass cls, jfloat x, jint n) {
     return x * n + 0.25f;
 }
 
+// check W: calls whose stack arguments outgrow a trap's 16-word window. Each records its arguments after env and class in order (an integer sign-extended, an fp value's bits) and returns their count, for the host to compare
+#define WIDE_MAX 269
+long long qj_wide[WIDE_MAX];
+static int wide_n;
+
+static void wide_rec(long long v) {
+    if (wide_n < WIDE_MAX) qj_wide[wide_n] = v;
+    wide_n++;
+}
+
+static void wide_d(double d) {
+    union { double d; long long i; } u = { .d = d };
+    wide_rec(u.i);
+}
+
+static void wide_f(float f) {
+    union { float f; uint32_t i; } u = { .f = f };
+    wide_rec(u.i);
+}
+
+// parameter lists by name pasting, and the statements that record the same names
+#define J4(p) jlong p##0, jlong p##1, jlong p##2, jlong p##3
+#define J4_REC(p) wide_rec(p##0); wide_rec(p##1); wide_rec(p##2); wide_rec(p##3)
+#define C4(p) jlong p##0, jdouble p##1, jint p##2, jfloat p##3
+#define C4_REC(p) wide_rec(p##0); wide_d(p##1); wide_rec(p##2); wide_f(p##3)
+#define C16(p) C4(p##0), C4(p##1), C4(p##2), C4(p##3)
+#define C16_REC(p) C4_REC(p##0); C4_REC(p##1); C4_REC(p##2); C4_REC(p##3)
+#define C64(p) C16(p##0), C16(p##1), C16(p##2), C16(p##3)
+#define C64_REC(p) C16_REC(p##0); C16_REC(p##1); C16_REC(p##2); C16_REC(p##3)
+
+// 24 integers with env and class: 24 - 8 = 16 AAPCS64 stack words
+jint nativeWide24(JNIEnv *env, jclass cls, J4(a), J4(b), J4(c), J4(d), J4(e), jlong f, jlong g) {
+    wide_n = 0;
+    J4_REC(a); J4_REC(b); J4_REC(c); J4_REC(d); J4_REC(e);
+    wide_rec(f); wide_rec(g);
+    return wide_n;
+}
+
+// 25 integers: 17 words
+jint nativeWide25(JNIEnv *env, jclass cls, J4(a), J4(b), J4(c), J4(d), J4(e), jlong f, jlong g, jlong h) {
+    wide_n = 0;
+    J4_REC(a); J4_REC(b); J4_REC(c); J4_REC(d); J4_REC(e);
+    wide_rec(f); wide_rec(g); wide_rec(h);
+    return wide_n;
+}
+
+// Arena of Valor's shape: 37 integers and two fp: 29 words
+jint nativeWide39(JNIEnv *env, jclass cls, J4(a), J4(b), J4(c), J4(d), J4(e), J4(f), J4(g), J4(h), jlong i, jlong j, jlong k, jdouble l, jdouble m) {
+    wide_n = 0;
+    J4_REC(a); J4_REC(b); J4_REC(c); J4_REC(d); J4_REC(e); J4_REC(f); J4_REC(g); J4_REC(h);
+    wide_rec(i); wide_rec(j); wide_rec(k);
+    wide_d(l); wide_d(m);
+    return wide_n;
+}
+
+// no env: 4 * 64 + 3 * 4 + 1 = 269 arguments of cyclic J D I F: 253 words
+jint wide269(C64(a), C64(b), C64(c), C64(d), C4(e), C4(f), C4(g), jlong h) {
+    wide_n = 0;
+    C64_REC(a); C64_REC(b); C64_REC(c); C64_REC(d);
+    C4_REC(e); C4_REC(f); C4_REC(g);
+    wide_rec(h);
+    return wide_n;
+}
+
 // the executable needs a main (as qemu-thread's fixture has one); the guest linker starts it, the host calls qj_run
 int main(void) {
     return 0;

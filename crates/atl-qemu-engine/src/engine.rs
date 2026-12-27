@@ -705,7 +705,7 @@ impl Guest {
         assert!(args.len() <= 8, "{} arguments, 8 lanes only", args.len());
         let mut lanes = AtlLanes::default();
         lanes.regs[..args.len()].copy_from_slice(args);
-        let tp_out = self.call_lanes(tp, f, &mut lanes);
+        let tp_out = self.call_lanes(tp, f, &mut lanes, &[]);
         (lanes.ret[0], tp_out)
     }
 

@@ -5,9 +5,7 @@
 
 use std::fmt::Write;
 
-use crate::down::{
-    DownBackend, FP_AT, HOST_STACK_WORDS, HostAbi, LANES, RET_AT, STACK_AT, zeroed_offsets,
-};
+use crate::down::{DownBackend, FP_REGS, HostAbi};
 
 /// Opcode of `call rel32`.
 pub const CALL_REL32: u8 = 0xE8;
@@ -234,11 +232,17 @@ fn pool(s: &mut String, name: &str, target: &str, slots: usize, end: usize) {
     }
 }
 
+/// SysV integer argument registers, in argument order.
+const DOWN_INT_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
+/// Bytes of the down entry's frame: the stored argument registers, a multiple of 16 (SysV: %rsp 16-aligned at a call, which it is after the push of %rbp).
+const DOWN_FRAME: usize = 8 * (DOWN_INT_REGS.len() + FP_REGS);
+const _: () = assert!(DOWN_FRAME.is_multiple_of(16));
+
 /// The x86_64 down-shell backend (down.rs [`crate::down::backend`]): SysV, six integer argument registers, an fp argument past %xmm7 goes to the stack, no result widening (callers read only the bits their type names).
 pub const DOWN: DownBackend = DownBackend {
     att_syntax: true,
     abi: HostAbi {
-        int_lanes: 6,
+        int_lanes: DOWN_INT_REGS.len(),
         fp_to_int: false,
         sign_extend_word: false,
         nan_box_f32: false,
@@ -246,44 +250,83 @@ pub const DOWN: DownBackend = DownBackend {
     entries_asm: down_entries_asm,
 };
 
-/// Assembly for the down-shell template and entry (QEMU host->guest, Q6-4), `.text`, AT&T syntax (backend `att_syntax`), for the engine's `global_asm!`. The template (`atl_nb_down_shell`, down.rs [`crate::down::SHELL_LEN`] bytes) is `movq slot(%rip), %r11; jmp *entry(%rip)`, int3 up to 16, then the literals entry (+16) and slot (+24); RIP-relative to its own literals, so a copy anywhere works. A host SysV call enters a copy; the entry builds the call's lanes on its own frame (regs[0..6] = %rdi..%r9, fp[0..8] = %xmm0..7, stack[0..8] = the eight words above the return address, every other word 0), calls `atl_nb_down_dispatch(slot, lanes)` (engine/dispatch.rs), and returns %rax = lanes.ret[0] and %xmm0 = lanes.fp[0]. Both answers are always set; the caller reads the one its prototype names. The shells use only %r10, %r11 and the frame; %rbp is saved and restored. `drop_stack` and `swap_v` are the breaks `down_drop_stack` and `down_swap_v` (build.rs `BREAKS`): the stack words start one word late, and %xmm0 and %xmm1 are exchanged on entry. Both false in every shipped build.
+/// Assembly for the down-shell template and entry (QEMU host->guest, Q6-4), `.text`, AT&T syntax (backend `att_syntax`), for the engine's `global_asm!`. The template (`atl_nb_down_shell`, down.rs [`crate::down::SHELL_LEN`] bytes) is `movq slot(%rip), %r11; jmp *entry(%rip)`, int3 up to 16, then the literals entry (+16) and slot (+24); RIP-relative to its own literals, so a copy anywhere works. A host SysV call enters a copy; the entry stores %rdi..%r9, then %xmm0..7 on its own frame and calls `atl_nb_down_dispatch(slot, frame, stack)` (engine/dispatch.rs), stack = the address above the return address, where the caller's stack arguments start; the answer is already in %rax and %xmm0 (SysV: a struct of one INTEGER and one SSE eightbyte). Both are always set; the caller reads the one its prototype names. The shells use only %r11 and the frame; %rbp is saved and restored. `drop_stack` and `swap_v` are the breaks `down_drop_stack` and `down_swap_v` (build.rs `BREAKS`): the stack words start one word late, and %xmm0 and %xmm1 are exchanged on entry. Both false in every shipped build.
 pub fn down_entries_asm(drop_stack: bool, swap_v: bool) -> String {
     let mut s = String::from(
         ".text\n.p2align 4\n.hidden atl_nb_down_shell, atl_nb_down_shell_end, atl_nb_down_entry\n.globl atl_nb_down_shell, atl_nb_down_shell_end, atl_nb_down_entry\natl_nb_down_shell:\n    movq .Ldown_slot(%rip), %r11\n    jmp *.Ldown_entry(%rip)\n    .p2align 3, 0xcc\n.Ldown_entry:\n    .quad 0\n.Ldown_slot:\n    .quad 0\natl_nb_down_shell_end:\n",
     );
     write!(
         s,
-        ".p2align 4\natl_nb_down_entry:\n    push %rbp\n    mov %rsp, %rbp\n    sub ${LANES}, %rsp\n"
+        ".p2align 4\natl_nb_down_entry:\n    push %rbp\n    mov %rsp, %rbp\n    sub ${DOWN_FRAME}, %rsp\n"
     )
     .expect("writing to a String");
-    for (i, reg) in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
-        .iter()
-        .enumerate()
-    {
+    for (i, reg) in DOWN_INT_REGS.iter().enumerate() {
         writeln!(s, "    mov {reg}, {}(%rsp)", 8 * i).expect("writing to a String");
     }
-    for at in zeroed_offsets(6) {
-        writeln!(s, "    movq $0, {at}(%rsp)").expect("writing to a String");
-    }
-    for i in 0..8 {
+    for i in 0..FP_REGS {
         let src = if swap_v && i < 2 { 1 - i } else { i };
-        writeln!(s, "    movsd %xmm{src}, {}(%rsp)", FP_AT + 8 * i).expect("writing to a String");
-    }
-    // the caller's first stack argument: above the return address, which the push of %rbp moved one word down; `drop_stack` starts one word later
-    let first = 16 + 8 * usize::from(drop_stack);
-    for i in 0..HOST_STACK_WORDS {
         writeln!(
             s,
-            "    mov {}(%rbp), %r10\n    mov %r10, {}(%rsp)",
-            first + 8 * i,
-            STACK_AT + 8 * i
+            "    movsd %xmm{src}, {}(%rsp)",
+            8 * (DOWN_INT_REGS.len() + i)
         )
         .expect("writing to a String");
     }
+    // the caller's first stack argument: above the return address, which the push of %rbp moved one word down; `drop_stack` starts one word later
+    let first = 16 + 8 * usize::from(drop_stack);
     write!(
         s,
-        "    mov %r11, %rdi\n    mov %rsp, %rsi\n    call atl_nb_down_dispatch\n    mov {RET_AT}(%rsp), %rax\n    movsd {FP_AT}(%rsp), %xmm0\n    leave\n    ret\n"
+        "    mov %r11, %rdi\n    mov %rsp, %rsi\n    lea {first}(%rbp), %rdx\n    call atl_nb_down_dispatch\n    leave\n    ret\n"
     )
     .expect("writing to a String");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No break: the entry's text, written out by hand from the SysV ABI (six integer registers at 0, eight fp ones at 48, 112 bytes; the first stack argument at 16(%rbp) past the saved %rbp and the return address). Expected text is a literal, never the emitter's output.
+    #[test]
+    fn down_entry_is_the_sysv_sequence() {
+        let want = "\
+atl_nb_down_entry:
+    push %rbp
+    mov %rsp, %rbp
+    sub $112, %rsp
+    mov %rdi, 0(%rsp)
+    mov %rsi, 8(%rsp)
+    mov %rdx, 16(%rsp)
+    mov %rcx, 24(%rsp)
+    mov %r8, 32(%rsp)
+    mov %r9, 40(%rsp)
+    movsd %xmm0, 48(%rsp)
+    movsd %xmm1, 56(%rsp)
+    movsd %xmm2, 64(%rsp)
+    movsd %xmm3, 72(%rsp)
+    movsd %xmm4, 80(%rsp)
+    movsd %xmm5, 88(%rsp)
+    movsd %xmm6, 96(%rsp)
+    movsd %xmm7, 104(%rsp)
+    mov %r11, %rdi
+    mov %rsp, %rsi
+    lea 16(%rbp), %rdx
+    call atl_nb_down_dispatch
+    leave
+    ret
+";
+        let text = down_entries_asm(false, false);
+        assert_eq!(
+            &text[text.find("atl_nb_down_entry:\n").expect("entry")..],
+            want
+        );
+    }
+
+    /// Break `down_drop_stack`: the stack arguments start at the caller's second. Break `down_swap_v`: %xmm0 and %xmm1 change places.
+    #[test]
+    fn down_breaks_move_one_lane_each() {
+        assert!(down_entries_asm(true, false).contains("    lea 24(%rbp), %rdx\n"));
+        let v = down_entries_asm(false, true);
+        assert!(v.contains("    movsd %xmm1, 48(%rsp)\n    movsd %xmm0, 56(%rsp)\n"));
+    }
 }

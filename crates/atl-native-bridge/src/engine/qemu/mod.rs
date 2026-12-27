@@ -317,8 +317,8 @@ pub fn detach_current() {
     unsafe { detach(e.handle, cpu) };
 }
 
-/// Calls guest `f` on this thread's CPU with thread pointer `tp` in and out (`atl_engine.call_ex`): `lanes` in, the answer in `lanes.ret` and `lanes.fp[0]`. Nests: from inside a trap callback too.
-fn call_on(tp: &mut u64, f: u64, lanes: &mut AtlLanes) {
+/// Calls guest `f` on this thread's CPU with thread pointer `tp` in and out (`atl_engine.call_ex`): the register arguments in `lanes`, the stack arguments `stack` (any count), the answer in `lanes.ret` and `lanes.fp[0]`. Nests: from inside a trap callback too.
+fn call_on(tp: &mut u64, f: u64, lanes: &mut AtlLanes, stack: &[u64]) {
     let e = engine();
     let cpu = CPU.with(Cell::get);
     if cpu.is_null() {
@@ -329,20 +329,30 @@ fn call_on(tp: &mut u64, f: u64, lanes: &mut AtlLanes) {
         .call_ex
         .unwrap_or_else(|| unsupported("engine table has no call_ex"));
     DEPTH.with(|d| d.set(d.get() + 1));
-    // SAFETY: handle and cpu are the engine's; cpu was attached on this thread (CPU is set only by attach_current); tp and lanes are writable and live for the call.
-    unsafe { ex(e.handle, cpu, tp, f, lanes) };
+    // SAFETY: handle and cpu are the engine's; cpu was attached on this thread (CPU is set only by attach_current); tp and lanes are writable and live for the call, `stack` its `len` readable words.
+    unsafe {
+        ex(
+            e.handle,
+            cpu,
+            tp,
+            f,
+            lanes,
+            stack.as_ptr(),
+            stack.len() as u64,
+        )
+    };
     if let Some(v) = ENDED.with(Cell::take) {
         lanes.ret[0] = v;
     }
     DEPTH.with(|d| d.set(d.get() - 1));
 }
 
-/// Runs guest `f` for a host->guest down call (Q6-4, dispatch.rs `down_body`): on the calling thread's record (`thread::attach_current`, which attaches the CPU and the guest TCB on demand), with the record's thread pointer in and out, and `lanes` in and out (`call_ex`).
-pub(super) fn call_down(f: usize, lanes: &mut AtlLanes) {
+/// Runs guest `f` for a host->guest down call (Q6-4, dispatch.rs `down_body`): on the calling thread's record (`thread::attach_current`, which attaches the CPU and the guest TCB on demand), with the record's thread pointer in and out, `lanes` in and out and the stack arguments `stack` (`call_ex`).
+pub(super) fn call_down(f: usize, lanes: &mut AtlLanes, stack: &[u64]) {
     // SAFETY: the record is this thread's and lives until its exit (thread.rs `attach_current`, `detach`); no other borrow of it is live here.
     let ht = unsafe { &mut *super::thread::attach_current() };
     let mut tp = ht.guest_tp() as u64;
-    call_on(&mut tp, f as u64, lanes);
+    call_on(&mut tp, f as u64, lanes, stack);
     ht.set_guest_tp(tp as usize);
 }
 
@@ -351,14 +361,14 @@ pub fn call(f: u64, args: &[u64]) -> u64 {
     assert!(args.len() <= 8, "{} arguments, x0..x7 only", args.len());
     let mut lanes = AtlLanes::default();
     lanes.regs[..args.len()].copy_from_slice(args);
-    call_ex(f, &mut lanes);
+    call_ex(f, &mut lanes, &[]);
     lanes.ret[0]
 }
 
-/// Calls guest `f` with `lanes` on this thread's CPU with thread pointer 0; the answer is `lanes.ret` and `lanes.fp[0]`. For the gates (qemu-abi's host-to-guest checks).
-pub fn call_ex(f: u64, lanes: &mut AtlLanes) {
+/// Calls guest `f` with the register arguments in `lanes` and the stack arguments `stack` on this thread's CPU with thread pointer 0; the answer is `lanes.ret` and `lanes.fp[0]`. For the gates (qemu-abi's host-to-guest checks).
+pub fn call_ex(f: u64, lanes: &mut AtlLanes, stack: &[u64]) {
     let mut tp = 0;
-    call_on(&mut tp, f, lanes);
+    call_on(&mut tp, f, lanes, stack);
 }
 
 /// Starts the guest: [`boot`] of guest `arch` on `library` and `boot_exe`, [`attach_current`], `Guest::start(&cfg)`, then `then` with its result. `then`'s answer is the process's exit status, so this returns only if the start fails.
@@ -588,9 +598,8 @@ impl Qemu {
         });
         let mut lanes = AtlLanes::default();
         lanes.regs[..regs.len()].copy_from_slice(regs);
-        lanes.stack[..stack.len()].copy_from_slice(stack);
         let mut guest_tp = cpu.guest_tp() as u64;
-        call_on(&mut guest_tp, f as u64, &mut lanes);
+        call_on(&mut guest_tp, f as u64, &mut lanes, stack);
         cpu.set_guest_tp(guest_tp as usize);
         lanes.ret[0] as usize
     }
