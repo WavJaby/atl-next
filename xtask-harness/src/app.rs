@@ -2024,11 +2024,9 @@ const MEDIA_RESET: &str = "AtlTest: mediaplayer-reset: ";
 const MEDIA_RESET_ROUNDS: usize = 4;
 /// Main.ROUND_BOUND_MS: the most one round of the WAV and reset probes may take; a probe whose worker outlives rounds x this is named by the probe.
 const MEDIA_ROUND_BOUND_MS: u64 = 10_000;
-/// Main.mediaPlayerOpenPair's line `pair <ms> ms`: two players opened in a row. The bound is one VINTF sleep (libhidl getRawServiceInternal, 1 s without
-/// ENFORCE_VINTF_MANIFEST): the old build pays one per player, so a pair under it has no sleep left.
+/// Main.mediaPlayerOpenPair's lines: `pair <ms> ms` once the probe ran (its span is logged, not judged: the probe thread does not sleep on the race).
 const MEDIA_OPEN: &str = "AtlTest: mediaplayer-open: ";
-const MEDIA_OPEN_BOUND_MS: u64 = 1_000;
-/// libhidl's line for a getService that sleeps (ServiceManagement.cpp, built without ENFORCE_VINTF_MANIFEST); its absence is the hard criterion.
+/// libhidl's line for a getService that sleeps (ServiceManagement.cpp, built without ENFORCE_VINTF_MANIFEST); its absence is the gate's criterion.
 const VINTF_RACE: &str = "Potential race detected";
 /// The startActivityForResult round trip (Main.java, ResultChild.java): after the marker Main starts ResultChild for request 7; its RESULT_OK (-1) and extra come back in
 /// onActivityResult, then Main's singleTop self-start cancels request 9 (RESULT_CANCELED, 0) before its new intent. Lines are `AtlTest: result request=<r> code=<c> extra=<e>`.
@@ -2965,32 +2963,28 @@ fn mediaplayer_looked_up(app: &str) -> bool {
     }
 }
 
-/// Main.mediaPlayerOpenPair's lines: the pair's span must be under MEDIA_OPEN_BOUND_MS, a throwing step is a failure, and the app log holds no VINTF_RACE line.
+/// Main.mediaPlayerOpenPair's lines: the probe must have run (a `pair` line), a throwing step is a failure, and the app log holds no VINTF_RACE line.
 fn mediaplayer_open_failures(app: &str) -> Vec<String> {
     let mut why = Vec::new();
-    let mut pair = None;
+    let mut ran = false;
     for r in app
         .lines()
         .filter_map(|l| l.split_once(MEDIA_OPEN).map(|(_, r)| r.trim_end()))
     {
-        match r
-            .strip_prefix("pair ")
-            .and_then(|r| r.strip_suffix(" ms"))
-            .and_then(|n| n.parse::<u64>().ok())
-        {
-            Some(ms) => pair = Some(ms),
-            None => why.push(format!("mediaplayer-open: a step threw: {r}")),
+        if r.starts_with("pair ") {
+            ran = true;
+        } else {
+            why.push(format!("mediaplayer-open: a step threw: {r}"));
         }
     }
-    match pair {
-        Some(ms) if ms < MEDIA_OPEN_BOUND_MS => {}
-        got => why.push(format!(
-            "mediaplayer-open: want pair under {MEDIA_OPEN_BOUND_MS} ms, got {got:?}"
-        )),
+    if !ran {
+        why.push("mediaplayer-open: no pair line, the probe did not run".to_owned());
     }
     let races = app.matches(VINTF_RACE).count();
     if races > 0 {
-        why.push(format!("mediaplayer-open: {races} \"{VINTF_RACE}\" lines in the app log"));
+        why.push(format!(
+            "mediaplayer-open: {races} \"{VINTF_RACE}\" lines in the app log"
+        ));
     }
     why
 }
@@ -5688,7 +5682,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             route(row, &mut whys, &mut absent, &mut late);
         }
     }
-    // two players opened in a row (Main.mediaPlayerOpenPair) take under one VINTF sleep, and no lookup in the app slept on the race
+    // two players opened in a row (Main.mediaPlayerOpenPair) log no VINTF race: a lookup without ENFORCE_VINTF_MANIFEST logs it
     if passed {
         whys.extend(mediaplayer_open_failures(&app));
     }
@@ -5864,9 +5858,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         println!(
             "app: pass mediaplayer-reset {MEDIA_RESET_ROUNDS} resets with a seek pending, each within {MEDIA_ROUND_BOUND_MS} ms"
         );
-        println!(
-            "app: pass mediaplayer-open two players in a row under {MEDIA_OPEN_BOUND_MS} ms, no \"{VINTF_RACE}\" line"
-        );
+        println!("app: pass mediaplayer-open two players in a row, no \"{VINTF_RACE}\" line");
         println!(
             "app: pass result {RESULT_CHILD}; {RESULT_CANCELED} before main new intent; permission-request {}",
             permission_want(grant_notifications)
@@ -6735,17 +6727,19 @@ mod tests {
     }
 
     #[test]
-    fn mediaplayer_open_judged_by_pair_bound_and_race_line() {
-        let in_bound = "AtlTest: mediaplayer-open: pair 60 ms\n";
-        assert_eq!(mediaplayer_open_failures(in_bound), Vec::<String>::new());
-        // the old build: one sleep per player, so the pair is 2 s and the race line is in the log
-        let old = "AtlTest: mediaplayer-open: pair 2014 ms\n\
+    fn mediaplayer_open_judged_by_race_line_and_probe_run() {
+        assert_eq!(
+            mediaplayer_open_failures("AtlTest: mediaplayer-open: pair 2 ms\n"),
+            Vec::<String>::new()
+        );
+        // the old build: the race line is in the log
+        let old = "AtlTest: mediaplayer-open: pair 1 ms\n\
                    E ServiceManagement: getService: Potential race detected. The VINTF manifest is not being enforced.\n";
         let why = mediaplayer_open_failures(old);
-        assert!(why.iter().any(|w| w.contains("want pair under 1000 ms, got Some(2014)")));
-        assert!(why.iter().any(|w| w.contains("1 \"Potential race detected\" lines")));
+        assert_eq!(why.len(), 1);
+        assert!(why[0].contains("1 \"Potential race detected\" lines"));
         // no pair line at all (the probe never ran) fails too
-        assert!(mediaplayer_open_failures("")[0].contains("got None"));
+        assert!(mediaplayer_open_failures("")[0].contains("the probe did not run"));
         // a throwing step is named, the pair still judged
         let threw = "AtlTest: mediaplayer-open: step java.lang.IllegalStateException: x\nAtlTest: mediaplayer-open: pair 40 ms\n";
         let why = mediaplayer_open_failures(threw);

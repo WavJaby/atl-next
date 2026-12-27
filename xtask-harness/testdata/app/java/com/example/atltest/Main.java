@@ -4159,7 +4159,7 @@ public class Main extends Activity {
     /**
      * Two sounds opened one after the other, each with mediaPlayer()'s steps after `new` (setLooping, setVolume, start, release); one line
      * `mediaplayer-open: pair <ms> ms`, and `mediaplayer-open: <step> <throwable>` for each step that threw. Without ENFORCE_VINTF_MANIFEST
-     * each player's VINTF lookup sleeps 1 s (libhidl ServiceManagement.cpp getRawServiceInternal), so the pair takes 2 s or more.
+     * each player's VINTF lookup logs "Potential race detected" (libhidl ServiceManagement.cpp getRawServiceInternal): the gate's criterion.
      */
     private static void mediaPlayerOpenPair() {
         long t0 = System.nanoTime();
