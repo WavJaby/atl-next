@@ -50,3 +50,29 @@ cc_library {
 		t.Errorf("no release: cflags = %q", got)
 	}
 }
+
+// libhidlbase's enforce_vintf_manifest block (system/libhidl/Android.bp) reaches its cflags: without the define ServiceManagement.cpp sleeps 1 s per getService.
+func TestEnforceVintfManifestReachesLibhidlbase(t *testing.T) {
+	// as system/libhidl/Android.bp: the block sits in the defaults that libhidlbase takes
+	g := graphFor(t, map[string]string{"Android.bp": `
+cc_defaults {
+    name: "libhidlbase-combined-impl",
+    cflags: ["-DBASE"],
+    product_variables: {
+        enforce_vintf_manifest: { cflags: ["-DENFORCE_VINTF_MANIFEST"] },
+    },
+}
+cc_library {
+    name: "libhidlbase",
+    defaults: ["libhidlbase-combined-impl"],
+}
+`})
+	g.release = &Release{Name: "test", flags: map[string]string{"RELEASE_PLATFORM_SDK_VERSION": "36"}}
+	p := g.flatten(g.mods[Device]["libhidlbase"][0], Device, Shared)
+	if got, want := p.strs("cflags"), []string{"-DBASE", "-DENFORCE_VINTF_MANIFEST"}; !slices.Equal(got, want) {
+		t.Errorf("cflags = %q, want %q", got, want)
+	}
+	if len(g.problems) != 0 {
+		t.Fatalf("problems: %q", g.problems)
+	}
+}
