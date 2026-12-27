@@ -24,11 +24,13 @@ const CLEARED_LINE: &str = "diag: first cleared overlay";
 const USAGE_LINE: &str = "diag: overlay usage ";
 /// The peer app: the fixture under this package, another uid. Its RAM is in the `all` scope and not in `app`.
 pub(super) const PEER: &str = "com.example.atloverlay.peer";
+/// The watch cap: the peer's start (install, launch: ~10 s on WSL), its readings, the clear chord.
+pub(super) const WINDOW_MS: u64 = 60_000;
 
-/// One scope of a usage line: cores in use (`cpu=`), RAM in MiB (`ram=`).
+/// One scope of a usage line: cores in use (`cpu=`; None while the rate waits for a second sample), RAM in MiB (`ram=`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Scope {
-    cpu: f64,
+    cpu: Option<f64>,
     ram: i64,
 }
 
@@ -58,12 +60,15 @@ fn reading(line: &str) -> Option<Reading> {
     })
 }
 
-/// `<name> cpu=<cores> ram=<MiB>`.
+/// `<name> cpu=<cores|-> ram=<MiB>`; `-` is a rate still waiting for its second sample, a malformed number is None.
 fn scope(part: &str) -> Option<Scope> {
     let (mut cpu, mut ram) = (None, None);
     for token in part.split_whitespace() {
         if let Some(v) = token.strip_prefix("cpu=") {
-            cpu = v.parse::<f64>().ok();
+            cpu = Some(match v {
+                "-" => None,
+                _ => Some(v.parse::<f64>().ok()?),
+            });
         } else if let Some(v) = token.strip_prefix("ram=") {
             ram = v.parse::<i64>().ok();
         }
@@ -74,21 +79,29 @@ fn scope(part: &str) -> Option<Scope> {
     })
 }
 
-/// Every reading has `all` at least `app` and `atld`, in CPU and in RAM (the scopes are nested: `all` is atld's cgroup subtree).
+/// `a < b` where both are known (a waiting rate is not compared).
+fn below(a: Option<f64>, b: Option<f64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a < b)
+}
+
+/// Every reading has `all` at least `app` and `atld`, in CPU and in RAM (the scopes are nested: `all` is atld's cgroup subtree); at least one reading has a CPU rate.
 fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
     if rs.is_empty() {
         return Err("no `overlay usage` line in the app log".to_owned());
     }
     for (i, r) in rs.iter().enumerate() {
         let Some(r) = r else {
-            return Err(format!("usage line {i} has no CPU or RAM number"));
+            return Err(format!("usage line {i} has a malformed number"));
         };
-        if r.all.cpu < r.app.cpu || r.all.cpu < r.atld.cpu {
+        if below(r.all.cpu, r.app.cpu) || below(r.all.cpu, r.atld.cpu) {
             return Err(format!("usage line {i}: all cpu below app or atld: {r:?}"));
         }
         if r.all.ram < r.app.ram || r.all.ram < r.atld.ram {
             return Err(format!("usage line {i}: all RAM below app or atld: {r:?}"));
         }
+    }
+    if !rs.iter().flatten().any(|r| r.all.cpu.is_some()) {
+        return Err("no usage line has a CPU rate yet".to_owned());
     }
     Ok(format!(
         "{} readings: all >= app and atld, CPU and RAM",
@@ -130,10 +143,16 @@ pub(super) fn peer_apk(
     crate::broadcast::copy_tree(fixture, &src)?;
     let manifest = src.join("AndroidManifest.xml");
     let text = std::fs::read_to_string(&manifest)?;
-    let renamed = text.replace(
-        &format!("package=\"{fixture_package}\""),
-        &format!("package=\"{PEER}\""),
-    );
+    // relative class names (`.Main`) would resolve under PEER, where no class is: they keep the fixture's package, where the classes are
+    let renamed = text
+        .replace(
+            &format!("package=\"{fixture_package}\""),
+            &format!("package=\"{PEER}\""),
+        )
+        .replace(
+            "android:name=\".",
+            &format!("android:name=\"{fixture_package}."),
+        );
     anyhow::ensure!(
         renamed != text,
         "{}: package not renamed",
@@ -288,10 +307,19 @@ mod tests {
     #[test]
     fn unreadable_usage_line_fails_the_scopes_check() {
         let v = checks(&format!(
-            "{}diag: overlay usage app cpu=- ram=100 | atld cpu=0.020 ram=50 | all cpu=0.500 ram=200\n",
+            "{}diag: overlay usage app cpu=x ram=100 | atld cpu=0.020 ram=50 | all cpu=0.500 ram=200\n",
             usage(100, 200)
         ));
         assert!(v[1].1.is_err(), "{:?}", v[1].1);
+    }
+
+    #[test]
+    fn waiting_rate_is_not_a_failure() {
+        let v = checks(&format!(
+            "diag: overlay usage app cpu=- ram=100 | atld cpu=- ram=50 | all cpu=- ram=200\n{}",
+            usage(100, 310)
+        ));
+        assert!(v[1].1.is_ok(), "{:?}", v[1].1);
     }
 
     #[test]

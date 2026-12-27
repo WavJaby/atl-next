@@ -436,8 +436,8 @@ impl Stage {
             | Stage::Title
             | Stage::Opening
             | Stage::Splash
-            | Stage::IdleInhibit
-            | Stage::Overlay => GTK_WINDOW_MS,
+            | Stage::IdleInhibit => GTK_WINDOW_MS,
+            Stage::Overlay => overlay::WINDOW_MS,
             Stage::Dialog => DIALOG_WINDOW_MS,
             Stage::Popups => POPUPS_WINDOW_MS,
             Stage::SlowDisplay => slow_display::WINDOW_MS,
