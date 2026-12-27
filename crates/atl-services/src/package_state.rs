@@ -3,7 +3,7 @@
 //! every resolution through [`is_enabled`] (Packages::enabled).
 //! Persisted as one file the services own, `package-state.json` in the services' state dir (atld `--system-dir`), in [`state_file`]'s envelope (versioned, temp-then-rename, missing/unreadable =
 //! default). Entries of packages no longer installed are dropped by [`PackageUserStates::prune`] (the package was removed: PMS forgets its settings). Per package too: the installed longVersionCode (install.rs) and the boot opt-in (D2).
-//! The app-level setting (setApplicationEnabledSetting) is not stored: no surveyed app calls it, so the app state is always DEFAULT and the manifest's `<application android:enabled>` decides.
+//! The application's state (AOSP PackageUserState.enabledState) is stored beside the components': a whole-application entry of setComponentEnabledSettings sets it. DEFAULT, the usual, leaves the manifest's `<application android:enabled>` to decide.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,14 +27,35 @@ const VERSION: u32 = 1;
 /// The diag interface the store's counts go under.
 const DIAG: &str = "package-state";
 
-/// PackageUserStateUtils.isEnabled (pm/pkg/PackageUserStateUtils.java:146-185) with the app state DEFAULT (not stored, module doc) and no quarantine: MATCH_DISABLED_COMPONENTS matches all; a disabled
-/// `<application>` disables every component; then the component's override (`state`, ENABLED / DISABLED / DEFAULT), else its manifest `android:enabled`.
-pub fn is_enabled(package_enabled: bool, component_enabled: bool, state: i32, flags: i64) -> bool {
+/// PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS (PackageManager.java:1186): DISABLED_UNTIL_USED applications match.
+pub const MATCH_DISABLED_UNTIL_USED_COMPONENTS: i64 = 0x8000;
+
+/// PackageUserStateUtils.isEnabled (pm/pkg/PackageUserStateUtils.java:146-185) with no quarantine: MATCH_DISABLED_COMPONENTS matches all. The application's state `app` first: DISABLED /
+/// DISABLED_USER off; DISABLED_UNTIL_USED off unless MATCH_DISABLED_UNTIL_USED_COMPONENTS, then as DEFAULT; DEFAULT off when the manifest's `<application>` is disabled; ENABLED passes whatever the
+/// manifest says. Then the component's override (`state`, ENABLED / DISABLED / DEFAULT), else its manifest `android:enabled`.
+pub fn is_enabled(
+    package_enabled: bool,
+    component_enabled: bool,
+    app: i32,
+    state: i32,
+    flags: i64,
+) -> bool {
     if flags & MATCH_DISABLED_COMPONENTS != 0 {
         return true;
     }
-    if !package_enabled {
-        return false;
+    match app {
+        COMPONENT_ENABLED_STATE_DISABLED | COMPONENT_ENABLED_STATE_DISABLED_USER => return false,
+        COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+            if flags & MATCH_DISABLED_UNTIL_USED_COMPONENTS == 0 =>
+        {
+            return false;
+        }
+        COMPONENT_ENABLED_STATE_DEFAULT | COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED
+            if !package_enabled =>
+        {
+            return false;
+        }
+        _ => {}
     }
     match state {
         COMPONENT_ENABLED_STATE_ENABLED => true,
@@ -53,15 +74,25 @@ struct Overrides {
     /// D2: the boot broadcasts reach this package at start (per-app "start at login", default off).
     #[serde(default, skip_serializing_if = "is_off")]
     autostart: bool,
+    /// PackageUserState.enabledState of the application (COMPONENT_ENABLED_STATE_*); DEFAULT = not stored.
+    #[serde(default, skip_serializing_if = "is_default_state")]
+    application: i32,
 }
 
 fn is_off(on: &bool) -> bool {
     !on
 }
 
+fn is_default_state(state: &i32) -> bool {
+    *state == COMPONENT_ENABLED_STATE_DEFAULT
+}
+
 impl Overrides {
     fn is_empty(&self) -> bool {
-        self.enabled.is_empty() && self.disabled.is_empty() && !self.autostart
+        self.enabled.is_empty()
+            && self.disabled.is_empty()
+            && !self.autostart
+            && is_default_state(&self.application)
     }
 }
 
@@ -131,8 +162,27 @@ impl PackageUserStates {
     pub fn len(&self) -> usize {
         self.packages()
             .values()
-            .map(|o| o.enabled.len() + o.disabled.len())
+            .map(|o| o.enabled.len() + o.disabled.len() + usize::from(!is_default_state(&o.application)))
             .sum()
+    }
+
+    /// PackageUserState.enabledState of `package`'s application: DEFAULT when none is stored.
+    pub fn application(&self, package: &str) -> i32 {
+        self.packages()
+            .get(package)
+            .map_or(COMPONENT_ENABLED_STATE_DEFAULT, |o| o.application)
+    }
+
+    /// PackageSetting.setEnabled (setEnabledSettingInternalLocked's package branch): stores `state` as the application's; answers whether it changed. Any state is stored, as AOSP does.
+    pub fn set_application(&self, package: &str, state: i32) -> bool {
+        let mut packages = self.packages();
+        let o = packages.entry(package.to_owned()).or_default();
+        let changed = o.application != state;
+        o.application = state;
+        if o.is_empty() {
+            packages.remove(package);
+        }
+        changed
     }
 
     pub fn is_empty(&self) -> bool {
@@ -216,41 +266,53 @@ mod tests {
         d
     }
 
-    /// PackageUserStateUtils.isEnabled's table (app state DEFAULT): MATCH_DISABLED_COMPONENTS -> true for every row; `<application enabled=false>` -> false for every state; else ENABLED -> true,
-    /// DISABLED -> false, DEFAULT (and the component states setEnabledSettingInternalLocked never stores) -> the manifest's value.
+    /// PackageUserStateUtils.isEnabled's rows, each expected value worked from the AOSP order (not from the function): (app state, manifest <application> enabled, component state,
+    /// manifest component enabled, flags, expected). The application's state comes first; ENABLED passes a disabled manifest `<application>`.
     #[test]
     fn is_enabled_table() {
-        let states = [
-            COMPONENT_ENABLED_STATE_DEFAULT,
-            COMPONENT_ENABLED_STATE_ENABLED,
-            COMPONENT_ENABLED_STATE_DISABLED,
-            COMPONENT_ENABLED_STATE_DISABLED_USER,
-            COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED,
+        use COMPONENT_ENABLED_STATE_DEFAULT as DEF;
+        use COMPONENT_ENABLED_STATE_DISABLED as DIS;
+        use COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED as UNTIL;
+        use COMPONENT_ENABLED_STATE_DISABLED_USER as USER;
+        use COMPONENT_ENABLED_STATE_ENABLED as ON;
+        let until = MATCH_DISABLED_UNTIL_USED_COMPONENTS;
+        let rows: [(i32, bool, i32, bool, i64, bool); 14] = [
+            (DIS, true, ON, true, 0, false),
+            (USER, true, ON, true, 0, false),
+            (UNTIL, true, DEF, true, 0, false),
+            (UNTIL, true, DEF, true, until, true),
+            (UNTIL, false, DEF, true, until, false),
+            (DEF, false, ON, true, 0, false),
+            (DEF, false, DEF, true, 0, false),
+            (ON, false, DEF, true, 0, true),
+            (ON, false, DIS, true, 0, false),
+            (DEF, true, ON, false, 0, true),
+            (DEF, true, DIS, true, 0, false),
+            (DEF, true, DEF, false, 0, false),
+            (DEF, true, DEF, true, 0, true),
+            (DIS, true, ON, true, MATCH_DISABLED_COMPONENTS, true),
         ];
-        for state in states {
-            for manifest in [false, true] {
-                assert!(is_enabled(
-                    false,
-                    manifest,
-                    state,
-                    MATCH_DISABLED_COMPONENTS
-                ));
-                assert!(
-                    !is_enabled(false, manifest, state, 0),
-                    "disabled application, state {state}"
-                );
-                let want = match state {
-                    COMPONENT_ENABLED_STATE_ENABLED => true,
-                    COMPONENT_ENABLED_STATE_DISABLED => false,
-                    _ => manifest,
-                };
-                assert_eq!(
-                    is_enabled(true, manifest, state, 0),
-                    want,
-                    "state {state} manifest {manifest}"
-                );
-            }
+        for (app, pkg, comp, manifest, flags, want) in rows {
+            assert_eq!(
+                is_enabled(pkg, manifest, app, comp, flags),
+                want,
+                "app {app} pkg {pkg} comp {comp} manifest {manifest} flags {flags:#x}"
+            );
         }
+    }
+
+    /// PackageSetting.setEnabled: a change answers true, a repeat false; DEFAULT clears the stored state (nothing is kept), and the other states are all stored.
+    #[test]
+    fn set_application_transitions() {
+        let s = PackageUserStates::default();
+        assert_eq!(s.application("p"), COMPONENT_ENABLED_STATE_DEFAULT);
+        assert!(s.set_application("p", COMPONENT_ENABLED_STATE_DISABLED_USER));
+        assert!(!s.set_application("p", COMPONENT_ENABLED_STATE_DISABLED_USER));
+        assert_eq!(s.application("p"), COMPONENT_ENABLED_STATE_DISABLED_USER);
+        assert_eq!(s.len(), 1);
+        assert!(s.set_application("p", COMPONENT_ENABLED_STATE_DEFAULT));
+        assert_eq!(s.application("p"), COMPONENT_ENABLED_STATE_DEFAULT);
+        assert!(s.is_empty());
     }
 
     /// enable/disable/restoreComponentLPw: a change answers true, a repeat false; DEFAULT clears either override; DISABLED_USER on a component changes nothing (setEnabledSettingInternalLocked's default case).
