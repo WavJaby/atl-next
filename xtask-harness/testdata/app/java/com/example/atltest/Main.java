@@ -1340,6 +1340,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "zen: " + zen());
         Log.i("AtlTest", "receiver: " + receiverInfo());
         Log.i("AtlTest", "componentstate: " + componentState());
+        Log.i("AtlTest", "componentstatelist: " + componentStateList());
         Log.i("AtlTest", "installer: " + installerSessions());
         Log.i("AtlTest", "session: " + storeSession());
         Log.i("AtlTest", "audiodevices: " + audioDevices());
@@ -2924,6 +2925,43 @@ public class Main extends Activity {
         }
         s.append(" unknown=").append(setRefused(new android.content.ComponentName(this, "com.example.atltest.NoSuchReceiver")));
         s.append(" other=").append(setRefused(new android.content.ComponentName("android", "com.android.internal.app.ResolverActivity")));
+        return s.toString();
+    }
+
+    /**
+     * PackageManager.setComponentEnabledSettings, the list form (app.rs LOG_LINES componentstatelist): an empty list refused (IllegalArgumentException); AtlStateReceiver DISABLED and the
+     * manifest-disabled AtlOffReceiver ENABLED in one call, both read back and resolved; then both DEFAULT, read back. Every state ends DEFAULT.
+     */
+    private String componentStateList() {
+        android.content.pm.PackageManager pm = getPackageManager();
+        android.content.ComponentName state = new android.content.ComponentName(this, AtlStateReceiver.class);
+        android.content.ComponentName off = new android.content.ComponentName(this, AtlOffReceiver.class);
+        int dontKill = android.content.pm.PackageManager.DONT_KILL_APP;
+        StringBuilder s = new StringBuilder();
+        try {
+            s.append("empty=");
+            try {
+                pm.setComponentEnabledSettings(new java.util.ArrayList<android.content.pm.PackageManager.ComponentEnabledSetting>());
+                s.append("none");
+            } catch (IllegalArgumentException e) {
+                s.append("IllegalArgumentException");
+            }
+            pm.setComponentEnabledSettings(java.util.Arrays.asList(
+                new android.content.pm.PackageManager.ComponentEnabledSetting(state, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, dontKill),
+                new android.content.pm.PackageManager.ComponentEnabledSetting(off, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, dontKill)));
+            s.append(" disable=").append(pm.getComponentEnabledSetting(state));
+            s.append(" resolve=").append(resolves(AtlStateReceiver.class) ? 1 : 0);
+            s.append(" enable=").append(pm.getComponentEnabledSetting(off));
+            s.append(" offresolve=").append(resolves(AtlOffReceiver.class) ? 1 : 0);
+            pm.setComponentEnabledSettings(java.util.Arrays.asList(
+                new android.content.pm.PackageManager.ComponentEnabledSetting(state, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, dontKill),
+                new android.content.pm.PackageManager.ComponentEnabledSetting(off, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, dontKill)));
+            s.append(" default=").append(pm.getComponentEnabledSetting(state));
+            s.append(" resolve2=").append(resolves(AtlStateReceiver.class) ? 1 : 0);
+            s.append(" offdefault=").append(resolves(AtlOffReceiver.class) ? 1 : 0);
+        } catch (Throwable t) {
+            s.append(" threw ").append(t);
+        }
         return s.toString();
     }
 

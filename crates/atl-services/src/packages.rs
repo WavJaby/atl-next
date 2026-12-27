@@ -314,6 +314,7 @@ impl Packages {
         is_enabled(
             c.application_info.enabled,
             c.enabled,
+            self.user.application(package),
             self.user.component(package, class),
             flags,
         )

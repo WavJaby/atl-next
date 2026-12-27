@@ -7,7 +7,7 @@
 //! Every answer is a clone of the installer's PackageInfo (crate::packages) cut to the caller's flags: GET_META_DATA, MATCH_DISABLED_COMPONENTS, and getPackageInfo's GET_<component> / GET_PERMISSIONS.
 //! One user (0): a userId other than 0 is a user that does not exist. `sharedLibraryFiles` is always filled (ActivityManagerService's STOCK_PM_FLAGS asks for it on every app path).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,8 @@ use atl_aidl::aidl::android::content::pm::IPackageManager::{EnforcePermission, I
 use atl_aidl::aidl::android::os::IRemoteCallback::IRemoteCallback;
 use atl_parcelables::android::content::pm::{
     ActivityInfo, ApplicationInfo, FeatureInfo, InstallSourceInfo, InstrumentationInfo,
-    PackageInfo, PackageManager_Property, ParceledListSlice, ProviderInfo, ServiceInfo,
+    PackageInfo, PackageManager_ComponentEnabledSetting, PackageManager_Property,
+    ParceledListSlice, ProviderInfo, ServiceInfo,
 };
 use atl_parcelables::android::content::{ComponentName, Intent};
 use atl_parcelables::codecs::android::content::pm::PackageInfo::{
@@ -42,7 +43,8 @@ use binder::{ExceptionCode, Interface, Status, ThreadState};
 
 use crate::package_state::{
     COMPONENT_ENABLED_STATE_DEFAULT, COMPONENT_ENABLED_STATE_DISABLED,
-    COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED,
+    COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED, COMPONENT_ENABLED_STATE_DISABLED_USER,
+    COMPONENT_ENABLED_STATE_ENABLED, MATCH_DISABLED_UNTIL_USED_COMPONENTS,
 };
 use crate::packages::{GET_META_DATA, PackageRecord, PackageTable, Packages, Permissions};
 use crate::shell_command::run_package;
@@ -93,6 +95,19 @@ pub fn application_info(p: &PackageRecord, packages: &Packages, flags: i64) -> A
     let mut a = p.app().clone();
     // PackageInfoUtils.updateApplicationInfo: FLAG_INSTALLED from the user state; every record is installed for the one user
     a.flags |= FLAG_INSTALLED;
+    // PackageInfoUtils.updateApplicationInfo:398-412: the stored application state sets enabled (DEFAULT keeps the manifest's) and enabledSetting
+    let state = packages.user_state().application(p.name());
+    match state {
+        COMPONENT_ENABLED_STATE_ENABLED => a.enabled = true,
+        COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED => {
+            a.enabled = flags & MATCH_DISABLED_UNTIL_USED_COMPONENTS != 0;
+        }
+        COMPONENT_ENABLED_STATE_DISABLED | COMPONENT_ENABLED_STATE_DISABLED_USER => {
+            a.enabled = false
+        }
+        _ => {}
+    }
+    a.enabled_setting = state;
     if flags & GET_META_DATA == 0 {
         a.item.meta_data = None;
     }
@@ -1331,7 +1346,7 @@ impl IPackageManager for PackageManager {
         Ok(())
     }
 
-    /// PMS.setComponentEnabledSetting:6070 -> setEnabledSettings:3859 for one component ([`PackageManager::set_component_enabled`]); a user that does not exist returns at once.
+    /// PMS.setComponentEnabledSetting:6070: setEnabledSettings with the one entry `List.of(new ComponentEnabledSetting(componentName, ...))`; a user that does not exist returns at once.
     fn r#setComponentEnabledSetting(
         &self,
         component: Option<&ComponentName>,
@@ -1350,12 +1365,63 @@ impl IPackageManager for PackageManager {
                 Some("setComponentEnabledSetting: null componentName".to_owned()),
             ));
         };
-        self.set_component_enabled(
+        self.set_enabled_settings(
             ThreadState::get_calling_pid(),
             ThreadState::get_calling_uid(),
-            c,
-            new_state,
-            flags,
+            &[Setting {
+                target: Target::Component(c),
+                state: new_state,
+                flags,
+            }],
+        )
+    }
+
+    /// PMS.setComponentEnabledSettings:6082: a null or empty list is IllegalArgumentException; a null entry or one with neither name is NullPointerException (Java's constructors refuse
+    /// null names); then [`PackageManager::set_enabled_settings`]. A user that does not exist returns at once.
+    fn r#setComponentEnabledSettings(
+        &self,
+        settings: Option<&[Option<PackageManager_ComponentEnabledSetting>]>,
+        user: i32,
+        _calling_package: Option<&str>,
+    ) -> binder::Result<()> {
+        if user != USER_SYSTEM {
+            return Ok(());
+        }
+        let Some(list) = settings.filter(|s| !s.is_empty()) else {
+            return Err(illegal_argument(
+                "The list of enabled settings is empty".to_owned(),
+            ));
+        };
+        let mut entries = Vec::with_capacity(list.len());
+        for entry in list {
+            let Some(e) = entry else {
+                return Err(Status::new_exception_str(
+                    ExceptionCode::NULL_POINTER,
+                    Some("setComponentEnabledSettings: null entry".to_owned()),
+                ));
+            };
+            let target = match (&e.component_name, &e.package_name) {
+                (Some(c), _) => Target::Component(c),
+                (None, Some(p)) => Target::Application(p),
+                (None, None) => {
+                    return Err(Status::new_exception_str(
+                        ExceptionCode::NULL_POINTER,
+                        Some(
+                            "setComponentEnabledSettings: entry without a package name".to_owned(),
+                        ),
+                    ));
+                }
+            };
+            entries.push(Setting {
+                target,
+                state: e.enabled_state,
+                flags: e.enabled_flags,
+            });
+        }
+        self.set_enabled_settings(
+            ThreadState::get_calling_pid(),
+            ThreadState::get_calling_uid(),
+            &entries,
         )
     }
 
@@ -1463,19 +1529,19 @@ impl IPackageManager for PackageManager {
     }
 
     /// ComputerEngine.getApplicationEnabledSetting:5268: DISABLED for a user that does not exist, IllegalArgumentException "Unknown package: ..." for a package the caller may not see, else the app
-    /// state: always DEFAULT (setApplicationEnabledSetting is not served; package_state module doc).
+    /// state: the stored application state, the one setComponentEnabledSettings writes (package_state module doc).
     fn r#getApplicationEnabledSetting(&self, name: Option<&str>, user: i32) -> binder::Result<i32> {
         if user != USER_SYSTEM {
             return Ok(COMPONENT_ENABLED_STATE_DISABLED);
         }
         let packages = self.packages.snapshot();
-        if visible(&packages, ThreadState::get_calling_uid(), name, user).is_none() {
+        let Some(p) = visible(&packages, ThreadState::get_calling_uid(), name, user) else {
             return Err(illegal_argument(format!(
                 "Unknown package: {}",
                 name.unwrap_or("null")
             )));
-        }
-        Ok(COMPONENT_ENABLED_STATE_DEFAULT)
+        };
+        Ok(packages.user_state().application(p.name()))
     }
 }
 
@@ -1608,6 +1674,38 @@ fn package_changed_intent(
     }
 }
 
+/// A ComponentEnabledSetting's target: a whole application (a package without a class) or one component.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Application(&'a str),
+    Component(&'a ComponentName),
+}
+
+impl Target<'_> {
+    /// The package the entry is for.
+    fn package(&self) -> &str {
+        match *self {
+            Target::Application(p) => p,
+            Target::Component(c) => &c.package,
+        }
+    }
+
+    /// The name the entry's PACKAGE_CHANGED carries (sendPackageChangedBroadcast's componentNames): the class, or the package for a whole application.
+    fn name(&self) -> &str {
+        match *self {
+            Target::Application(p) => p,
+            Target::Component(c) => &c.class,
+        }
+    }
+}
+
+/// One entry of setEnabledSettings: its target, new state and flags (PackageManager.ComponentEnabledSetting).
+struct Setting<'a> {
+    target: Target<'a>,
+    state: i32,
+    flags: i32,
+}
+
 impl PackageManager {
     /// These events receive the component-state changes' broadcasts and force stops (system_services: the ActivityManager).
     /// Where an app's PackageInstaller session goes: the install path, the activity manager for the broadcasts and the status, `stages` = /data/app's host dir, `reserved` = the highest
@@ -1669,97 +1767,173 @@ impl PackageManager {
             .collect()
     }
 
-    /// setEnabledSettings (PackageManagerService.java:3859-4141) for one component, in AOSP's order: the state must be one of the five (IllegalArgumentException "Invalid new component state");
+    /// setEnabledSettings (PackageManagerService.java:3859-4141) for a list of entries, in AOSP's order: the state must be one of the five (IllegalArgumentException "Invalid new component state");
     /// the caller must be the package's app or hold CHANGE_COMPONENT_ENABLED_STATE (SecurityException "Attempt to change component state; pid=, uid=, component="); the package must exist and be visible
     /// (IllegalArgumentException "Unknown component"); AppDetailsActivity only with the permission; an undeclared class is IllegalArgumentException from targetSdk 16 (JELLY_BEAN) on, else ignored.
     /// Then setEnabledSettingInternalLocked: nothing changed -> return. A change is saved before the call returns (PackageUserStates::save) and broadcast: at once with DONT_KILL_APP false, which
     /// stops the package (AMS's half, [`PackageEvents::force_stop`]), or with DONT_KILL_APP after BROADCAST_DELAY, joined with the package's other pending changes. Not modelled: protected packages
     /// and the shell uid's rules (no device owner, no shell caller of this method), SYNCHRONOUS (every change is written at once).
-    fn set_component_enabled(
+    fn set_enabled_settings(
         &self,
         pid: i32,
         uid: u32,
-        c: &ComponentName,
-        new_state: i32,
-        flags: i32,
+        settings: &[Setting<'_>],
     ) -> binder::Result<()> {
         const DONT_KILL_APP: i32 = 0x1;
         /// PackageManager.APP_DETAILS_ACTIVITY_CLASS_NAME (AppDetailsActivity.class.getName()).
         const APP_DETAILS_ACTIVITY_CLASS_NAME: &str = "android.app.AppDetailsActivity";
         /// Build.VERSION_CODES.JELLY_BEAN.
         const JELLY_BEAN: i32 = 16;
-        if !(COMPONENT_ENABLED_STATE_DEFAULT..=COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
-            .contains(&new_state)
-        {
-            return Err(illegal_argument(format!(
-                "Invalid new component state: {new_state}"
-            )));
+        for s in settings {
+            if !(COMPONENT_ENABLED_STATE_DEFAULT..=COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED)
+                .contains(&s.state)
+            {
+                return Err(illegal_argument(format!(
+                    "Invalid new component state: {}",
+                    s.state
+                )));
+            }
+        }
+        if settings.len() > 1 {
+            let mut packages_seen = BTreeSet::new();
+            let mut components_seen = BTreeSet::new();
+            let mut dont_kill_of: BTreeMap<&str, i32> = BTreeMap::new();
+            for s in settings {
+                match s.target {
+                    Target::Component(c) => {
+                        if !components_seen.insert((c.package.as_str(), c.class.as_str())) {
+                            return Err(illegal_argument(format!(
+                                "The component {} is duplicated",
+                                component_string(c)
+                            )));
+                        }
+                        let dont_kill = s.flags & DONT_KILL_APP;
+                        let seen = dont_kill_of.entry(c.package.as_str()).or_insert(dont_kill);
+                        if *seen != dont_kill {
+                            return Err(illegal_argument(format!(
+                                "A conflict of the DONT_KILL_APP flag between components in the package {}",
+                                c.package
+                            )));
+                        }
+                    }
+                    Target::Application(p) => {
+                        if !packages_seen.insert(p) {
+                            return Err(illegal_argument(format!("The package {p} is duplicated")));
+                        }
+                    }
+                }
+            }
         }
         let packages = self.packages.snapshot();
         let allowed_by_permission = self
             .permissions
             .check(uid, Some(permission::CHANGE_COMPONENT_ENABLED_STATE));
-        let own = packages.is_same_app(&c.package, uid);
-        if !own && !allowed_by_permission {
-            return Err(Status::new_exception_str(
-                ExceptionCode::SECURITY,
-                Some(format!(
-                    "Attempt to change component state; pid={pid}, uid={uid}, component={}",
-                    component_string(c)
-                )),
-            ));
-        }
-        let Some(p) = packages.visible(uid, &c.package) else {
-            return Err(illegal_argument(format!(
-                "Unknown component: {}",
-                component_string(c)
-            )));
-        };
-        if !allowed_by_permission && c.class == APP_DETAILS_ACTIVITY_CLASS_NAME {
-            return Err(Status::new_exception_str(
-                ExceptionCode::SECURITY,
-                Some("Cannot disable a system-generated component".to_owned()),
-            ));
-        }
-        if !p.has_component(&c.class) {
-            if p.app().target_sdk_version >= JELLY_BEAN {
-                return Err(illegal_argument(format!(
-                    "Component class {} does not exist in {}",
-                    c.class, c.package
-                )));
+        // AOSP's first loop: every entry's caller and package, before any component's class
+        let mut records = Vec::with_capacity(settings.len());
+        for s in settings {
+            let package = s.target.package();
+            if !packages.is_same_app(package, uid) && !allowed_by_permission {
+                let who = match s.target {
+                    Target::Component(c) => format!("component={}", component_string(c)),
+                    Target::Application(p) => format!("package={p}"),
+                };
+                return Err(Status::new_exception_str(
+                    ExceptionCode::SECURITY,
+                    Some(format!(
+                        "Attempt to change component state; pid={pid}, uid={uid}, {who}"
+                    )),
+                ));
             }
-            crate::activity::log(format_args!(
-                "Failed setComponentEnabledSetting: component class {} does not exist in {}",
-                c.class, c.package
-            ));
-            return Ok(());
+            let Some(p) = packages.visible(uid, package) else {
+                let what = match s.target {
+                    Target::Component(c) => format!("Unknown component: {}", component_string(c)),
+                    Target::Application(p) => format!("Unknown package: {p}"),
+                };
+                return Err(illegal_argument(what));
+            };
+            records.push(p);
         }
+        // AOSP's second loop: a component's class; an undeclared one is skipped below targetSdk 16 (updateAllowed false)
+        let mut update_allowed = vec![true; settings.len()];
+        for (i, (s, p)) in settings.iter().zip(&records).enumerate() {
+            let Target::Component(c) = s.target else {
+                continue;
+            };
+            if !allowed_by_permission && c.class == APP_DETAILS_ACTIVITY_CLASS_NAME {
+                return Err(Status::new_exception_str(
+                    ExceptionCode::SECURITY,
+                    Some("Cannot disable a system-generated component".to_owned()),
+                ));
+            }
+            if !p.has_component(&c.class) {
+                if p.app().target_sdk_version >= JELLY_BEAN {
+                    return Err(illegal_argument(format!(
+                        "Component class {} does not exist in {}",
+                        c.class, c.package
+                    )));
+                }
+                crate::activity::log(format_args!(
+                    "Failed setComponentEnabledSetting: component class {} does not exist in {}",
+                    c.class, c.package
+                ));
+                update_allowed[i] = false;
+            }
+        }
+        // setEnabledSettingInternalLocked for each allowed entry; broadcasts: one per package at once (no DONT_KILL_APP), the rest queued
         let state = packages.user_state();
-        if !state.set_component(&c.package, &c.class, new_state) {
-            atl_diag::answered("IPackageManager", "setComponentEnabledSetting (unchanged)");
+        let mut now: Vec<(&PackageRecord, Vec<String>)> = Vec::new();
+        let mut queued: Vec<(&PackageRecord, String)> = Vec::new();
+        let mut changed = false;
+        for (i, (s, p)) in settings.iter().zip(&records).enumerate() {
+            if !update_allowed[i] {
+                continue;
+            }
+            let applied = match s.target {
+                Target::Application(package) => state.set_application(package, s.state),
+                Target::Component(c) => state.set_component(&c.package, &c.class, s.state),
+            };
+            if !applied {
+                continue;
+            }
+            changed = true;
+            let name = s.target.name().to_owned();
+            if s.flags & DONT_KILL_APP == 0 {
+                match now.iter_mut().find(|(q, _)| q.name() == p.name()) {
+                    Some((_, names)) if !names.contains(&name) => names.push(name),
+                    Some(_) => {}
+                    None => now.push((p, vec![name])),
+                }
+            } else {
+                queued.push((p, name));
+            }
+        }
+        if !changed {
+            atl_diag::answered("IPackageManager", "setComponentEnabledSettings (unchanged)");
             return Ok(());
         }
-        atl_diag::answered("IPackageManager", "setComponentEnabledSetting");
+        atl_diag::answered("IPackageManager", "setComponentEnabledSettings");
+        // one save for the whole list, before the call returns (AOSP defers it unless SYNCHRONOUS; see PackageUserStates::save)
         if let Err(e) = state.save() {
             atl_diag::refused(
                 "IPackageManager",
-                "setComponentEnabledSetting: state not saved",
+                "setComponentEnabledSettings: state not saved",
             );
             crate::activity::log(format_args!("package state not saved: {e}"));
         }
-        if flags & DONT_KILL_APP == 0 {
-            self.changes.pending().packages.remove(&c.package);
+        for (p, names) in now {
+            self.changes.pending().packages.remove(p.name());
             send_package_changed(
                 self.changes.events.as_deref(),
                 self.changes.launcher.as_deref(),
                 &self.changes.monitors,
                 &packages,
                 p,
-                std::slice::from_ref(&c.class),
+                &names,
                 false,
             );
-        } else {
-            self.changes.add_pending(&self.packages, p, &c.class);
+        }
+        for (p, name) in queued {
+            self.changes.add_pending(&self.packages, p, &name);
         }
         Ok(())
     }
@@ -2927,7 +3101,17 @@ mod tests {
     fn set_component_refusals() {
         let packages = state_packages();
         let (pm, events) = manager(&packages);
-        let set = |uid, c: &ComponentName, state| pm.set_component_enabled(1, uid, c, state, 1);
+        let set = |uid, c: &ComponentName, state| {
+            pm.set_enabled_settings(
+                1,
+                uid,
+                &[Setting {
+                    target: Target::Component(c),
+                    state,
+                    flags: 1,
+                }],
+            )
+        };
         assert_eq!(
             exception(set(10_001, &name("a", "a.R"), 5)),
             Some(ExceptionCode::ILLEGAL_ARGUMENT)
@@ -2960,6 +3144,205 @@ mod tests {
         assert!(events.sends.lock().expect("sends").is_empty());
     }
 
+    fn disable(target: Target<'_>, flags: i32) -> Setting<'_> {
+        Setting {
+            target,
+            state: COMPONENT_ENABLED_STATE_DISABLED,
+            flags,
+        }
+    }
+
+    /// The list form's refusals (PackageManagerService.java:3881-3910): a duplicated component, a duplicated package, a DONT_KILL_APP conflict between components of one package.
+    /// Each refused list changes no state and sends nothing.
+    #[test]
+    fn list_refusals_change_nothing() {
+        let packages = state_packages();
+        let (pm, events) = manager(&packages);
+        let (r, public) = (name("a", "a.R"), name("a", "a.Pub"));
+        let cases: Vec<(&str, Vec<Setting<'_>>)> = vec![
+            (
+                "duplicate component",
+                vec![
+                    disable(Target::Component(&r), 0),
+                    disable(Target::Component(&r), 0),
+                ],
+            ),
+            (
+                "duplicate package",
+                vec![
+                    disable(Target::Application("a"), 0),
+                    disable(Target::Application("a"), 0),
+                ],
+            ),
+            (
+                "DONT_KILL_APP conflict",
+                vec![
+                    disable(Target::Component(&r), 1),
+                    disable(Target::Component(&public), 0),
+                ],
+            ),
+        ];
+        for (what, list) in &cases {
+            assert_eq!(
+                exception(pm.set_enabled_settings(1, 10_001, list)),
+                Some(ExceptionCode::ILLEGAL_ARGUMENT),
+                "{what}"
+            );
+        }
+        assert!(packages.snapshot().user_state().is_empty());
+        assert!(events.sends.lock().expect("sends").is_empty());
+        assert!(events.stopped.lock().expect("stopped").is_empty());
+    }
+
+    /// All-or-nothing: the refusal of a late entry (an undeclared class, the third) leaves the first two unchanged; a foreign package's entry (SECURITY, package=) does the same.
+    #[test]
+    fn list_is_all_or_nothing() {
+        let packages = state_packages();
+        let (pm, events) = manager(&packages);
+        let (r, public, missing) = (name("a", "a.R"), name("a", "a.Pub"), name("a", "a.Missing"));
+        let late = [
+            disable(Target::Component(&r), 0),
+            disable(Target::Component(&public), 0),
+            disable(Target::Component(&missing), 0),
+        ];
+        assert_eq!(
+            exception(pm.set_enabled_settings(1, 10_001, &late)),
+            Some(ExceptionCode::ILLEGAL_ARGUMENT)
+        );
+        let foreign = [
+            disable(Target::Component(&r), 0),
+            disable(Target::Application("b"), 0),
+        ];
+        assert_eq!(
+            exception(pm.set_enabled_settings(1, 10_001, &foreign)),
+            Some(ExceptionCode::SECURITY)
+        );
+        assert!(packages.snapshot().user_state().is_empty());
+        assert!(events.sends.lock().expect("sends").is_empty());
+        assert!(events.stopped.lock().expect("stopped").is_empty());
+    }
+
+    /// Every entry applies, in one save; the broadcast is one per package (both components of a in one intent, stopped once). SYNCHRONOUS (0x2) is not part of the DONT_KILL_APP
+    /// conflict test: the pair (SYNCHRONOUS, 0) is accepted.
+    #[test]
+    fn list_applies_every_entry_and_broadcasts_once_per_package() {
+        let packages = state_packages();
+        let (pm, events) = manager(&packages);
+        let (r, public) = (name("a", "a.R"), name("a", "a.Pub"));
+        let list = [
+            disable(Target::Component(&r), 2),
+            disable(Target::Component(&public), 0),
+        ];
+        pm.set_enabled_settings(1, 10_001, &list).expect("list");
+        let state = packages.snapshot();
+        assert_eq!(
+            state.user_state().component("a", "a.R"),
+            COMPONENT_ENABLED_STATE_DISABLED
+        );
+        assert_eq!(
+            state.user_state().component("a", "a.Pub"),
+            COMPONENT_ENABLED_STATE_DISABLED
+        );
+        // a.R is not exported: its PACKAGE_CHANGED goes to a's uid alone; a.Pub is exported: a second one to every receiver (BroadcastHelper :351-437).
+        // The package gets one force stop.
+        let sends = events.sends.lock().expect("sends");
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0].1, Some(10_001));
+        assert_eq!(sends[1].1, None);
+        drop(sends);
+        assert_eq!(*events.stopped.lock().expect("stopped"), ["a"]);
+    }
+
+    /// DONT_KILL_APP on every component of a package: nothing is sent or stopped now (queued behind BROADCAST_DELAY_DURING_STARTUP), the states are still saved at once.
+    #[test]
+    fn list_dont_kill_is_queued() {
+        let packages = state_packages();
+        let (pm, events) = manager(&packages);
+        let (r, public) = (name("a", "a.R"), name("a", "a.Pub"));
+        let list = [
+            disable(Target::Component(&r), 1),
+            disable(Target::Component(&public), 1),
+        ];
+        pm.set_enabled_settings(1, 10_001, &list).expect("list");
+        assert_eq!(
+            packages.snapshot().user_state().component("a", "a.Pub"),
+            COMPONENT_ENABLED_STATE_DISABLED
+        );
+        assert!(events.sends.lock().expect("sends").is_empty());
+        assert!(events.stopped.lock().expect("stopped").is_empty());
+    }
+
+    /// A whole-application entry stores the application state, and ApplicationInfo shows it: `enabled` false when DISABLED, and for DISABLED_UNTIL_USED only with
+    /// MATCH_DISABLED_UNTIL_USED_COMPONENTS (PackageInfoUtils.updateApplicationInfo:405-412); enabledSetting is the stored state.
+    #[test]
+    fn application_entry_is_seen_through_application_info() {
+        let packages = state_packages();
+        let (pm, _events) = manager(&packages);
+        let app = |flags: i64| {
+            pm.application_info_for(permission::SYSTEM_UID, Some("a"), flags, USER_SYSTEM)
+                .expect("a")
+        };
+        assert!(app(0).enabled);
+        pm.set_enabled_settings(1, 10_001, &[disable(Target::Application("a"), 0)])
+            .expect("disable application");
+        assert_eq!(
+            packages.snapshot().user_state().application("a"),
+            COMPONENT_ENABLED_STATE_DISABLED
+        );
+        assert!(!app(0).enabled);
+        assert_eq!(app(0).enabled_setting, COMPONENT_ENABLED_STATE_DISABLED);
+        let until_used = [Setting {
+            target: Target::Application("a"),
+            state: COMPONENT_ENABLED_STATE_DISABLED_UNTIL_USED,
+            flags: 0,
+        }];
+        pm.set_enabled_settings(1, 10_001, &until_used)
+            .expect("until used");
+        assert!(!app(0).enabled);
+        assert!(app(MATCH_DISABLED_UNTIL_USED_COMPONENTS).enabled);
+        let default = [Setting {
+            target: Target::Application("a"),
+            state: COMPONENT_ENABLED_STATE_DEFAULT,
+            flags: 0,
+        }];
+        pm.set_enabled_settings(1, 10_001, &default)
+            .expect("default");
+        assert!(app(0).enabled);
+        assert_eq!(app(0).enabled_setting, COMPONENT_ENABLED_STATE_DEFAULT);
+    }
+
+    /// The trait method's own refusals, before any uid check: a null or empty list is IllegalArgumentException, a null entry or one with no name NullPointerException.
+    #[test]
+    fn list_argument_refusals() {
+        let packages = state_packages();
+        let (pm, _events) = manager(&packages);
+        let empty: Vec<Option<PackageManager_ComponentEnabledSetting>> = Vec::new();
+        assert_eq!(
+            exception(pm.r#setComponentEnabledSettings(None, USER_SYSTEM, None)),
+            Some(ExceptionCode::ILLEGAL_ARGUMENT)
+        );
+        assert_eq!(
+            exception(pm.r#setComponentEnabledSettings(Some(empty.as_slice()), USER_SYSTEM, None)),
+            Some(ExceptionCode::ILLEGAL_ARGUMENT)
+        );
+        let null_entry: [Option<PackageManager_ComponentEnabledSetting>; 1] = [None];
+        assert_eq!(
+            exception(pm.r#setComponentEnabledSettings(Some(&null_entry), USER_SYSTEM, None)),
+            Some(ExceptionCode::NULL_POINTER)
+        );
+        let nameless = [Some(PackageManager_ComponentEnabledSetting {
+            package_name: None,
+            component_name: None,
+            enabled_state: COMPONENT_ENABLED_STATE_DISABLED,
+            enabled_flags: 0,
+        })];
+        assert_eq!(
+            exception(pm.r#setComponentEnabledSettings(Some(&nameless), USER_SYSTEM, None)),
+            Some(ExceptionCode::NULL_POINTER)
+        );
+        assert!(packages.snapshot().user_state().is_empty());
+    }
+
     /// The fixture row's sequence on the PackageManager: a's own receiver a.R DISABLED -> getReceiverInfo null (the one filter, Packages::answer), MATCH_DISABLED_COMPONENTS still finds it;
     /// DEFAULT -> found; the manifest-disabled a.Off ENABLED -> found. A change without DONT_KILL_APP sends PACKAGE_CHANGED at once to a's uid only (a.R is not exported) and stops a; a repeat
     /// changes nothing and sends nothing.
@@ -2976,7 +3359,15 @@ mod tests {
                 .is_some()
         };
         let set = |c: &str, state, flags| {
-            pm.set_component_enabled(1, 10_001, &name("a", c), state, flags)
+            pm.set_enabled_settings(
+                1,
+                10_001,
+                &[Setting {
+                    target: Target::Component(&name("a", c)),
+                    state,
+                    flags,
+                }],
+            )
         };
         assert!(receiver("a.R", 0) && !receiver("a.Off", 0));
         set("a.R", COMPONENT_ENABLED_STATE_DISABLED, 0).expect("disable");
@@ -3017,12 +3408,14 @@ mod tests {
         pm.monitors()
             .register(other.clone(), 0, 10_002)
             .expect("register");
-        pm.set_component_enabled(
+        pm.set_enabled_settings(
             1,
             10_001,
-            &name("a", "a.R"),
-            COMPONENT_ENABLED_STATE_DISABLED,
-            0,
+            &[Setting {
+                target: Target::Component(&name("a", "a.R")),
+                state: COMPONENT_ENABLED_STATE_DISABLED,
+                flags: 0,
+            }],
         )
         .expect("disable");
         assert_eq!((own.count(), other.count()), (1, 0));
