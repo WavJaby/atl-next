@@ -131,7 +131,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
     let first = launch(&apk)?;
     let text = std::fs::read_to_string(entry(PACKAGE)).unwrap_or_default();
-    // the window's app id is atl_launch::app_id (atl-composer start.rs), the entry's StartupWMClass
+    // the window's app id is atl_platform_types::app_id (atl-composer start.rs), the entry's StartupWMClass
     let app_id = "atl.com.example.atldata";
     for want in [
         format!("Name={LABEL}"),

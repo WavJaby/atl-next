@@ -10,5 +10,8 @@ publish.workspace = true
 # Value types both platform halves speak (atl-platform-ui-api, atl-platform-host-api): physical sizes, the scale, the monitor, and the one conversion from the desktop's units (logical px, milli-Hz) into them.
 # No OS or toolkit dependency, no unsafe.
 
+[dependencies]
+thiserror.workspace = true
+
 [lints]
 workspace = true

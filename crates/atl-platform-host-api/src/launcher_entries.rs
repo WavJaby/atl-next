@@ -80,7 +80,7 @@ pub struct LauncherEntry {
 /// What the launcher shows for one package; the first entry is the package's launch activity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LauncherApp {
-    /// The desktop identity (`atl_launch::app_id`): file id, icon name and window class of the first entry; further entries append `.<index>` to the file id and icon.
+    /// The desktop identity (`atl_platform_types::app_id`): file id, icon name and window class of the first entry; further entries append `.<index>` to the file id and icon.
     pub app_id: String,
     /// The Android package name.
     pub package: String,

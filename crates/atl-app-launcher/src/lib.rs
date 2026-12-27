@@ -315,7 +315,7 @@ fn serve_media_services(launch: &args::Launch) -> Result<()> {
         let id = launch
             .package
             .as_deref()
-            .map(atl_launch::app_id)
+            .map(atl_platform_types::app_id)
             .transpose()?;
         let identity = id
             .as_deref()

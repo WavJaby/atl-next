@@ -2695,7 +2695,7 @@ impl Host {
             self.root.data_root.display()
         );
         let name = &req.process_name;
-        let app_id = atl_launch::app_id(&req.package)?;
+        let app_id = atl_platform_types::app_id(&req.package)?;
         let (sockets, held) = self.contexts(name, Some(&app_id), &req.rights)?;
         let (external, sdcard) = self.external_storage(&req.package);
         let mut mounts: Vec<Mount> = self.app_view.iter().cloned().chain(sockets).collect();
@@ -3074,7 +3074,7 @@ impl Host {
         let n = DesktopNotification {
             // no package label reaches atld yet: the package names the source (notifications plan N3 wants the label)
             app_name: package.to_owned(),
-            app_id: atl_launch::app_id(package)?,
+            app_id: atl_platform_types::app_id(package)?,
             summary: content.summary,
             body: content.body,
             urgency: match content.urgency {

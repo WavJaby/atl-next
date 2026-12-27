@@ -138,7 +138,7 @@ impl Desktop {
             .collect();
         let count = entries.len();
         let app = LauncherApp {
-            app_id: atl_launch::app_id(package)?,
+            app_id: atl_platform_types::app_id(package)?,
             package: package.to_owned(),
             category: app_category(category, flags.cast_unsigned()),
             stamp,

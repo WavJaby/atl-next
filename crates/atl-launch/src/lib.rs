@@ -217,24 +217,6 @@ impl Settings {
     }
 }
 
-/// `app_id` was given something that is not an Android package name.
-#[derive(Debug, thiserror::Error)]
-#[error("package name {0:?} is not an Android package name ([A-Za-z0-9_.])")]
-pub struct InvalidPackage(pub String);
-
-/// The app's desktop identity `atl.<package>`: the desktop file ID without `.desktop` (spec "Desktop File ID": reverse-DNS, no clash with a native app's own ID), also its window class, notification `desktop-entry` and audio stream name.
-/// The launcher entries (platform-host `LauncherEntries`) are written under it.
-pub fn app_id(package: &str) -> Result<String, InvalidPackage> {
-    if package.is_empty()
-        || !package
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-    {
-        return Err(InvalidPackage(package.to_owned()));
-    }
-    Ok(format!("atl.{package}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,12 +331,5 @@ mod tests {
                 .unwrap()
                 .contains("entries = true")
         );
-    }
-
-    #[test]
-    fn app_id_refuses_what_is_not_a_package_name() {
-        assert!(app_id("com/evil").is_err());
-        assert!(app_id("").is_err());
-        assert_eq!(app_id("com.example.game").unwrap(), "atl.com.example.game");
     }
 }

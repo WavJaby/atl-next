@@ -15,6 +15,8 @@ publish.workspace = true
 anyhow.workspace = true
 atl = { path = "../atl" }
 atl-data-root = { path = "../atl-data-root" }
+# the app's desktop identity (`app_id`, main.rs `google-apps` package check)
+atl-platform-types = { path = "../atl-platform-types" }
 # the launcher entries `set-gpu` / `set-desktop-entry` re-render (main.rs only, never the lib)
 atl-platform-host = { path = "../atl-platform-host" }
 atl-system-import = { path = "../atl-system-import" }

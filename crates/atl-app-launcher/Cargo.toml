@@ -56,7 +56,7 @@ atl-platform-ui = { path = "../atl-platform-ui" }
 # UI mode: the main thread's Looper (libandroid) and its post executor, the platform's liveness poster (lib.rs `MainPoster`)
 atl-looper = { path = "../atl-looper" }
 # the app's desktop identity `atl.<package>` its audio stream carries (lib.rs serve_media_services), the one its window and desktop file carry
-atl-launch = { path = "../atl-launch" }
+atl-platform-types = { path = "../atl-platform-types" }
 # the run's gralloc node (property) -> its device number, what the UI's presented buffers must carry (lib.rs start_ui)
 atl-gralloc = { path = "../atl-gralloc" }
 # the installer's output frames (installer.rs, package.rs)
