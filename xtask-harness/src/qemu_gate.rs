@@ -6,6 +6,7 @@
 //! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
 //! procmaps (aarch64): `xtask-harness/testdata/qemu/procmaps.c` at `-B 0`: /proc/self/maps lists guest pages with the permissions the guest asked for, on procfs (patch `proc/self/maps identity`); bionic's `PR_SET_VMA` reaches the kernel (patch `prctl PR_SET_VMA`).
 //! procstat (aarch64): `xtask-harness/testdata/qemu/procstat.c` at `-B 0`: fstat, newfstatat, statx, fstatfs and readlinkat answer for the /proc files QEMU synthesises what the kernel answers the same program built for this machine, through dup, fork and a reused number (patch `proc/self/maps identity`).
+//! untag (aarch64): `xtask-harness/testdata/qemu/untag.c` at `-B 0`: tagged pointers work, and a fault at an address with bit 55 set shows the guest the address and registers of the exact 3-insn untag (patch `user-mode data untag in 2 insns`).
 //! a64int (aarch64): computed values of the integer, load/store and cryptographic instructions against a model of the Arm ARM, and its coverage of `a64.decode` (qemu_a64int.rs).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
@@ -32,6 +33,9 @@ const MADVISE_OK: &str = "madvise: ok\n";
 /// /proc/self/maps under identity mapping.
 const PROCMAPS_SRC: &str = "xtask-harness/testdata/qemu/procmaps.c";
 const PROCMAPS_OK: &str = "procmaps: ok\n";
+/// The 2-insn data untag: the guest judges and prints `UNTAG_OK` itself.
+const UNTAG_SRC: &str = "xtask-harness/testdata/qemu/untag.c";
+const UNTAG_OK: &str = "untag: PASS\n";
 /// The stat family on descriptors of /proc files; the expected output is the native build's.
 const PROCSTAT_SRC: &str = "xtask-harness/testdata/qemu/procstat.c";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
@@ -131,9 +135,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, tbinval, madvise, procmaps, procstat and a64int where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, tbinval, madvise, procmaps, procstat, untag and a64int where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 2 + 5 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 2 + 6 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -150,6 +154,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         for (src, name, want) in [
             (MADVISE_SRC, "madvise", MADVISE_OK),
             (PROCMAPS_SRC, "procmaps", PROCMAPS_OK),
+            (UNTAG_SRC, "untag", UNTAG_OK),
         ] {
             if let Err(e) = guest_program(root, &b, &exe, &identity, &gate, src, name, want) {
                 fails.push(Failure::step(name, format!("{e:#}")));
