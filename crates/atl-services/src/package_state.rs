@@ -162,7 +162,9 @@ impl PackageUserStates {
     pub fn len(&self) -> usize {
         self.packages()
             .values()
-            .map(|o| o.enabled.len() + o.disabled.len() + usize::from(!is_default_state(&o.application)))
+            .map(|o| {
+                o.enabled.len() + o.disabled.len() + usize::from(!is_default_state(&o.application))
+            })
             .sum()
     }
 

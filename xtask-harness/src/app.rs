@@ -1572,7 +1572,7 @@ struct Line {
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
 /// provisioned: Main.provisioned polls Settings.Global.DEVICE_PROVISIONED and Settings.Secure.USER_SETUP_COMPLETE until both read 1, which AOSP's Provision writes once it has run (the boot's
 /// HOME start). `--provision-break` places no Provision: both stay 0 and the line never comes.
-const LOG_LINES: [Line; 42] = [
+const LOG_LINES: [Line; 43] = [
     Line {
         row: "provisioned",
         prefix: "AtlTest: provisioned: ",
@@ -1715,6 +1715,7 @@ const LOG_LINES: [Line; 42] = [
     WEBVIEW_LOOPER_THREAD,
     WEBVIEW_CLASSLOADER,
     COMPONENT_STATE,
+    COMPONENT_STATE_LIST,
     COMPONENT_STATE_RECEIVE,
 ];
 
@@ -1851,6 +1852,17 @@ const COMPONENT_STATE_RECEIVE: Line = Line {
     timing: Timing::Async,
 };
 
+/// Main.componentStateList (the list form of setComponentEnabledSettings, same two components as COMPONENT_STATE): an empty list is IllegalArgumentException; one list
+/// disables AtlStateReceiver and enables AtlOffReceiver, read back as COMPONENT_STATE does (disable=2 resolve=0 enable=1 offresolve=1); one list restores both to DEFAULT
+/// (default=0 resolve2=1 offdefault=0).
+const COMPONENT_STATE_LIST: Line = Line {
+    row: "componentstatelist",
+    prefix: "AtlTest: componentstatelist: ",
+    want: Want::Exact(
+        "empty=IllegalArgumentException disable=2 resolve=0 enable=1 offresolve=1 default=0 resolve2=1 offdefault=0",
+    ),
+    timing: Timing::Create,
+};
 /// The connectivity line (Main.connectivity) for this host, read with the host's own tools, not the platform layer's code: the default route's interface from iproute2 (`ip route show default`, IPv4 then IPv6, lowest metric);
 /// its agent from the run's switch, not the link (`wifi` = `--network-as-wifi`: the Wi-Fi agent "WIFI", else the Ethernet agent "Ethernet", on every host); the Internet verdict and metered flag as GIO's network monitor takes them from NetworkManager (`nmcli`: connectivity none -> offline,
 /// full / unknown -> VALIDATED, limited / portal -> not; device GENERAL.METERED yes) and, without NetworkManager, as its netlink base does (a default route = full, not metered).
