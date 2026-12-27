@@ -245,6 +245,30 @@ static FLOAT_BAD: AtomicUsize = AtomicUsize::new(0);
 static V_SEEN: AtomicUsize = AtomicUsize::new(0);
 static V_BAD: AtomicUsize = AtomicUsize::new(0);
 
+/// Calls per round and rounds of [`down_cost`]: a round is some milliseconds, so the scheduler's share shows in the spread, not in the median.
+const COST_CALLS: u32 = 20_000;
+const COST_ROUNDS: usize = 9;
+
+/// Prints the cost of down call `call` (host -> guest -> host): the median, least and most ns per call over the rounds, after one round that warms the translation. A report, not a check: wall time has no fixed bound.
+fn down_cost(name: &str, call: impl Fn()) {
+    let round = || {
+        let t = std::time::Instant::now();
+        for _ in 0..COST_CALLS {
+            call();
+        }
+        t.elapsed().as_nanos() / u128::from(COST_CALLS)
+    };
+    round();
+    let mut ns: [u128; COST_ROUNDS] = std::array::from_fn(|_| round());
+    ns.sort_unstable();
+    println!(
+        "qemu-jni: down-cost {name} {} ns per call ({}..{}, {COST_ROUNDS} x {COST_CALLS} calls)",
+        ns[COST_ROUNDS / 2],
+        ns[0],
+        ns[COST_ROUNDS - 1]
+    );
+}
+
 /// The fake host objects: a JNIEnv and a JavaVM, each the address of a word holding its function table (jni.h's object layout). Leaked: the process's life.
 struct Fake {
     env: usize,
@@ -734,6 +758,17 @@ fn started(r: Result<Guest, String>) -> u64 {
         MIX_K, MIX_L,
     );
     let scale_ret = scale(fake.env, CLASS, SCALE_X, SCALE_N);
+    if refuse == 0 {
+        down_cost("nativeScale (4 arguments)", || {
+            scale(fake.env, CLASS, SCALE_X, SCALE_N);
+        });
+        down_cost("nativeMix (14 arguments)", || {
+            mix(
+                fake.env, CLASS, MIX_A, MIX_B, MIX_C, MIX_D, MIX_E, MIX_F, MIX_G, MIX_H, MIX_I,
+                MIX_J, MIX_K, MIX_L,
+            );
+        });
+    }
     let many = many_shells(bias.wrapping_add(x.scale) as usize, fake.env);
     // SAFETY: `run` is qj_run (ELF symbol plus the load bias), a function of a JNIEnv*, a long long[OUT_WORDS] and a long long (fixture.c); `env` is this thread's guest env and `out` stays writable for the call.
     unsafe { guest.call(run, env, out.as_mut_ptr() as usize, refuse as usize) };
