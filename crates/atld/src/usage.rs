@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use atl_services_types::usage::{
-    self, Baselines, Leaf, Measured, Process, Report, Snapshot, parse_pss, parse_stat_ticks,
-    parse_usage_usec,
+    self, Baselines, Leaf, Measured, Process, Report, Snapshot, parse_pss, parse_usage_usec,
 };
+use rustix::time::{ClockId, clock_gettime};
 
 /// Readings closer than this are one (the overlays ask once a second each).
 const MIN_PERIOD: Duration = Duration::from_millis(900);
@@ -165,11 +165,13 @@ fn read(
 ) -> (Snapshot, Cost) {
     let at = Instant::now();
     let atld_pid = std::process::id();
-    let ns_per_tick = 1_000_000_000 / rustix::param::clock_ticks_per_second();
-    let atld_cpu_ns = fs::read_to_string("/proc/self/stat")
+    // atld's CPU and the run's total, read together on the scheduler clock: `all` >= `atld` then holds (the stat file's ticks are 10 ms steps, and the loop below takes time)
+    let atld_cpu = clock_gettime(ClockId::ProcessCPUTime);
+    let atld_cpu_ns = u64::try_from(atld_cpu.tv_sec)
         .ok()
-        .and_then(|t| parse_stat_ticks(&t))
-        .map(|ticks| ticks * ns_per_tick);
+        .zip(u64::try_from(atld_cpu.tv_nsec).ok())
+        .map(|(s, ns)| s * 1_000_000_000 + ns);
+    let total_usec = usage_usec(dir);
     let mut cost = Cost::default();
     let mut dirs = Vec::new();
     subtree(dir, &mut dirs);
@@ -223,7 +225,7 @@ fn read(
         atld_pid,
         cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
         atld_cpu_ns,
-        total_usec: usage_usec(dir),
+        total_usec,
         leaves,
         processes,
     };

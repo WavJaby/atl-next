@@ -3594,6 +3594,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         let titles_seen = Arc::clone(&titles);
         let relaunch = (run.root.clone(), format!("{package}/{activity}"));
         let overlay_root = run.root.clone();
+        let overlay_package = package.to_owned();
         let user_resize = args.user_resize;
         std::thread::spawn(move || match (stage, outputs, fake_ime) {
             (Stage::Gtk | Stage::Hwui | Stage::Portrait | Stage::Tiled, _, _) => {
@@ -3678,9 +3679,12 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::AppId, _, _) => drive_app_id(p, &log, &seen),
-            (Stage::Overlay, _, _) => overlay::drive(p, &log, &|c: &str| {
-                crate::atld_run::control_at(&overlay_root, c)
-            }),
+            (Stage::Overlay, _, _) => overlay::drive(
+                p,
+                &log,
+                &|c: &str| crate::atld_run::control_at(&overlay_root, c),
+                &overlay_package,
+            ),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
             (Stage::Splash, _, _) => splash::drive(p, &log, &dying_log, &atld_log),

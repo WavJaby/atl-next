@@ -2,7 +2,7 @@
 //! CPU, RAM, VRAM and GPU use of the run for the debug overlay (plan debug-overlay.md S5), in three scopes: the asking app (every process of its package: the processes of its cgroup leaves, web processes included),
 //! atld's own process, and the whole run (every process of atld's cgroup subtree: atld, its helpers, every app). atld takes the readings (atld usage.rs); the composer only draws a [`Report`].
 //! Everything here is pure (text and values in, values out).
-//! CPU: percent of one core, shown as cores in use of the machine's; app and all from the cgroups' `cpu.stat` `usage_usec` (a process that ended keeps its time), atld from its `/proc/self/stat`.
+//! CPU: percent of one core, shown as cores in use of the machine's; app and all from the cgroups' `cpu.stat` `usage_usec` (a process that ended keeps its time), atld from its process CPU clock.
 //! RAM: PSS (`smaps_rollup`), so a page shared inside a scope counts once, a page shared with processes outside it in its share; swapped pages are not counted.
 //! VRAM: DRM fdinfo `drm-resident-vram*` / `-local*` (else `drm-memory-*`) of each client once; system memory the GPU uses (gtt, system) is not VRAM. A buffer two clients share counts in both (fdinfo has no buffer identity).
 //! GPU: per (device, engine), the sum over the scope's DRM clients of busy-ns delta / (elapsed x capacity). A client is counted once however many fds or processes show it (drm-usage-stats.rst: `drm-client-id` is per `drm_file`).
@@ -27,15 +27,6 @@ pub struct Fd {
     pub capacity: BTreeMap<String, u64>,
     /// Bytes resident in the VRAM regions; None: the text names none.
     pub vram: Option<u64>,
-}
-
-/// `utime + stime` of `/proc/<pid>/stat`, in ticks (USER_HZ). proc(5) fields 14 and 15; `comm` (field 2) may hold spaces and `)`: the fields start after the last `)`, field 3 being the first word.
-pub fn parse_stat_ticks(text: &str) -> Option<u64> {
-    let rest = text.get(text.rfind(')')? + 1..)?;
-    let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
-    // field n is fields[n - 3]
-    let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
-    field(14)?.checked_add(field(15)?)
 }
 
 /// `Pss:` of `/proc/<pid>/smaps_rollup`, bytes.
@@ -483,14 +474,6 @@ mod tests {
             Rate::Pct(p) => assert!((p - want).abs() < 1e-9, "{p} != {want}"),
             other => panic!("{other:?} is not a percentage"),
         }
-    }
-
-    /// The comm's `)` and spaces do not shift fields 14 (4500) and 15 (1500).
-    #[test]
-    fn stat_ticks_after_the_comm() {
-        let line = "4242 (atl (app) v2) S 1 4242 4242 0 -1 4194560 100 0 0 0 4500 1500 0 0 20 0";
-        assert_eq!(parse_stat_ticks(line), Some(6000));
-        assert_eq!(parse_stat_ticks("4242 (atl) S 1 2"), None);
     }
 
     #[test]

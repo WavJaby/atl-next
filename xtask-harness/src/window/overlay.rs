@@ -20,6 +20,9 @@ const F12_LINE: &str = "key 142 ";
 /// The composer's first-count diag lines (atl-composer overlay.rs `OVERLAY_API`, `PAINTED`, `CLEARED`).
 const PAINTED_LINE: &str = "diag: first painted overlay";
 const CLEARED_LINE: &str = "diag: first cleared overlay";
+/// The window's keyboard focus lines (atl-platform-ui).
+const FOCUS_LOST: &str = "atl-platform-ui: focus false";
+const FOCUS_GAINED: &str = "atl-platform-ui: focus true";
 /// The composer's usage line (atl-composer overlay.rs `record_usage`): one per answered ask while the overlay is visible.
 const USAGE_LINE: &str = "diag: overlay usage ";
 /// The peer app: the fixture under this package, another uid. Its RAM is in the `all` scope and not in `app`.
@@ -109,25 +112,22 @@ fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
     ))
 }
 
-/// From the first reading (before the peer) to the last (overlay still up): `all` RAM rises, and `app` rises less than half of it (the peer's RAM belongs to `all` only).
+/// From the first reading (before the peer) to the last (overlay still up): the RAM in `all` and not in `app` rises by at least half the app's own. The peer is the same app, so its footprint is comparable;
+/// the run's own drift is far below that, so a peer that never started fails, and so does one counted into `app`.
 fn peer_scope(rs: &[Option<Reading>]) -> Result<String, String> {
     let (Some(Some(first)), Some(Some(last))) = (rs.first(), rs.last()) else {
         return Err("no readings around the peer's start".to_owned());
     };
-    let all_rise = last.all.ram - first.all.ram;
-    let app_rise = last.app.ram - first.app.ram;
-    if all_rise <= 0 {
+    let outside = |r: &Reading| r.all.ram - r.app.ram;
+    let rise = outside(last) - outside(first);
+    let floor = first.app.ram / 2;
+    if rise < floor {
         return Err(format!(
-            "all RAM did not rise after the peer started: {all_rise} MiB"
-        ));
-    }
-    if app_rise * 2 >= all_rise {
-        return Err(format!(
-            "app RAM rose {app_rise} MiB of all's {all_rise} MiB: the peer's RAM went to app"
+            "RAM outside app rose {rise} MiB after the peer started, under {floor} MiB (half the app's)"
         ));
     }
     Ok(format!(
-        "all RAM +{all_rise} MiB, app +{app_rise} MiB after the peer started"
+        "RAM outside app +{rise} MiB after the peer started (floor {floor} MiB)"
     ))
 }
 
@@ -167,6 +167,7 @@ pub(super) fn drive(
     proxy: Proxy,
     app_log: &Path,
     control: &dyn Fn(&str) -> Result<String>,
+    fixture_package: &str,
 ) -> Result<Liveness, Miss> {
     until(&Wait::log(
         "draw",
@@ -202,23 +203,43 @@ pub(super) fn drive(
         app_log,
         &|t: &str| !readings(t).is_empty(),
     ))?;
-    let started =
-        control(&format!("start {PEER}/.Main")).map_err(|e| Miss::Wrong(e.to_string()))?;
-    if started != "ok" {
+    // the class keeps the fixture's package ([`peer_apk`])
+    let started = control(&format!("start {PEER}/{fixture_package}.Main"))
+        .map_err(|e| Miss::Wrong(e.to_string()))?;
+    // `ok <am's last line>` (atld `am_start`)
+    if !started.starts_with("ok") {
         return Err(Miss::Wrong(format!(
             "atld refused the peer's start: {started}"
         )));
     }
+    // the peer's window takes the keyboard focus as it maps, which can be after its RAM shows: wait for both
     until(&Wait::log(
         "peer",
-        "the peer's RAM never reached the all scope",
+        "the peer's RAM never reached the all scope, or its window never took the focus",
         ACK_WAIT,
         app_log,
         &|t: &str| {
             let rs = readings(t);
-            rs.len() >= 2 && peer_scope(&rs).is_ok()
+            t.contains(FOCUS_LOST) && rs.len() >= 2 && peer_scope(&rs).is_ok()
         },
     ))?;
+    proxy.inject_keyboard_enter().map_err(|e| e.to_string())?;
+    until(&Wait::log(
+        "refocus",
+        "the window never took the keyboard focus back",
+        ACK_WAIT,
+        app_log,
+        &|t: &str| {
+            t.split_once(FOCUS_LOST)
+                .is_some_and(|(_, after)| after.contains(FOCUS_GAINED))
+        },
+    ))?;
+    // the leave released Right Shift: press it again
+    for pressed in [false, true] {
+        proxy
+            .inject_key(SHIFT_RIGHT, pressed)
+            .map_err(|e| e.to_string())?;
+    }
     chord(&proxy)?;
     until(&Wait::log(
         "cleared",
@@ -320,6 +341,13 @@ mod tests {
             usage(100, 310)
         ));
         assert!(v[1].1.is_ok(), "{:?}", v[1].1);
+    }
+
+    /// A refused peer start: only the run's own drift (the numbers of the run that passed on it).
+    #[test]
+    fn drift_without_the_peer_fails_the_peer_check() {
+        let v = checks(&format!("{}{}", usage(271, 646), usage(281, 692)));
+        assert!(v[2].1.is_err(), "{:?}", v[2].1);
     }
 
     #[test]
