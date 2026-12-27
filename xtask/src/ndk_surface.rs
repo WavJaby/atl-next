@@ -111,6 +111,10 @@ pub const FRONT_SCRIPTS: &[(&str, &str)] = &[
         "frameworks/wilhelm/src/libOpenMAXAL.map.txt",
     ),
     (
+        "libvulkan",
+        "frameworks/native/vulkan/libvulkan/libvulkan.map.txt",
+    ),
+    (
         "libaaudio",
         "frameworks/av/media/libaaudio/src/libaaudio.map.txt",
     ),
@@ -151,12 +155,29 @@ fn exports_of<H: FileHeader<Endian = Endianness>>(data: &[u8]) -> Result<Surface
     Ok(out)
 }
 
+/// Fronts whose built library has no version script (its Android.bp names none, only `llndk.symbol_file`, which the converter does not apply as a link script): the NDK surface is `ndk_library` `unversioned_until: current`, so an app binds plain names.
+pub const UNVERSIONED_FRONTS: &[&str] = &["libvulkan"];
+/// Map names AOSP's own libvulkan source defines nowhere (checked: no `vkGetImageSubresourceLayout2EXT` in api*.cpp, driver*.cpp, swapchain.cpp): the map lists them `introduced=UpsideDownCake`. Not counted missing.
+pub const NOT_DEFINED_UPSTREAM: &[&str] = &["vkGetImageSubresourceLayout2EXT"];
+
 /// The differences between `lib`'s exports and the version script at `map`, one line each; empty when equal.
-pub fn front_mismatch(lib: &Path, map: &Path) -> Result<Vec<String>> {
+/// `unversioned` (an [`UNVERSIONED_FRONTS`] name): every map name must be exported, except [`NOT_DEFINED_UPSTREAM`]; extra exports are not counted (the library has no script to hide its linker and helper symbols).
+pub fn front_mismatch(lib: &Path, map: &Path, unversioned: bool) -> Result<Vec<String>> {
     let text =
         std::fs::read_to_string(map).with_context(|| format!("reading {}", map.display()))?;
     let want = script(&text).with_context(|| format!("in {}", map.display()))?;
     let have = exports(lib)?;
+    if unversioned {
+        let names: std::collections::BTreeSet<&str> =
+            have.iter().map(|(_, s)| s.as_str()).collect();
+        return Ok(want
+            .iter()
+            .filter(|(_, s)| {
+                !names.contains(s.as_str()) && !NOT_DEFINED_UPSTREAM.contains(&s.as_str())
+            })
+            .map(|(_, s)| format!("missing {s}"))
+            .collect());
+    }
     Ok(diff(&have, &want))
 }
 

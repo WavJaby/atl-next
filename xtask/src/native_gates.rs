@@ -194,7 +194,8 @@ fn fronts_gate(out: &Path, tree: &Path) -> Result<Option<String>> {
             continue;
         }
         checked += 1;
-        let bad = ndk_surface::front_mismatch(&lib, &tree.join(map))?;
+        let unversioned = ndk_surface::UNVERSIONED_FRONTS.contains(module);
+        let bad = ndk_surface::front_mismatch(&lib, &tree.join(map), unversioned)?;
         for b in bad.iter().take(5) {
             println!("native:   fronts: {module}: {b}");
         }

@@ -610,7 +610,7 @@ pub const PUBLIC_LIBRARIES: (&str, &str) = (
 /// The pinned public list's sonames no native-bridge guest provides yet, with the slice that provides each (LN6-3). Dropped from the staged list (manager D1 (a), 2026-12-02): one list serves the host
 /// preload (the Android-branch zygote aborts on the first host miss) and the guest link (app namespaces share its names with the guest `default`), and an app sees `not found` either way.
 /// A provider slice deletes its row with its red. A reason names its slice, or says none is assigned.
-pub const PUBLIC_UNPROVIDED: [(&str, &str); 12] = [
+pub const PUBLIC_UNPROVIDED: [(&str, &str); 11] = [
     ("libamidi.so", "AMidi, media NDK: no slice assigned"),
     ("libbinder_ndk.so", "binder NDK: no slice assigned"),
     ("libcamera2ndk.so", "camera NDK: no slice assigned"),
@@ -638,10 +638,6 @@ pub const PUBLIC_UNPROVIDED: [(&str, &str); 12] = [
     (
         "libsync.so",
         "AOSP libsync, GL fence path: no slice assigned",
-    ),
-    (
-        "libvulkan.so",
-        "AOSP libvulkan opening vulkan.atl.so: Vulkan plan V0",
     ),
     (
         "libwebviewchromium_plat_support.so",

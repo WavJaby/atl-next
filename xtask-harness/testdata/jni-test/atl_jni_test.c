@@ -15,6 +15,7 @@
 #include <media/NdkMediaFormat.h>
 #include <aaudio/AAudio.h>
 #include <OMXAL/OpenMAXAL.h>
+#include <vulkan/vulkan.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <arpa/inet.h>
@@ -1338,6 +1339,107 @@ JNI_FN(jstring, openmaxalProbe)(JNIEnv *env, jclass cls)
     XAresult create_rc = create(&engine, 0, NULL, 0, NULL, NULL);
     snprintf(line, sizeof line, "openmaxal functions %d iids %d bad %s engine %u %u %x %u create %u %d %u", functions, right, bad, count_rc, n,
              id_rc == XA_RESULT_SUCCESS && id ? id->time_low : 0, past_rc, create_rc, engine == NULL, create(NULL, 0, NULL, 0, NULL, NULL));
+    return (*env)->NewStringUTF(env, line);
+}
+
+// AtlJniTest.vulkanProbe: libvulkan.so by dlopen (as openmaxalProbe; NDK API 21 has no libvulkan stub) and every symbol of AOSP's libvulkan.map.txt, then the calls an app makes first over the stub HAL (no device).
+// Expected, from source: version 1.4 (api.cpp EnumerateInstanceVersion; aconfig flag vulkan_1_4_instance_api ENABLED in the pinned release config), 8 instance extensions (driver.cpp EnumerateInstanceExtensionProperties: the loader's 7 plus VK_EXT_debug_report; the stub counts 0), 0 layers (layers_extensions.cpp DiscoverLayers: no debuggable process, no layer path),
+// 250 of 251 symbols (vkGetImageSubresourceLayout2EXT: in the map, defined by no AOSP source, absent from NBS's stub list),
+// vkCreateInstance VK_SUCCESS (stubhal.cpp CreateInstance), 0 physical devices (stubhal.cpp EnumeratePhysicalDevices). A debug create chained into vkCreateInstance is refused by the proxy (EXTENSION_NOT_PRESENT, handle NULL).
+// "vulkan functions <resolved> bad <first missing or -> version <rc> <version> ext <rc> <count> layers <rc> <count> create <rc> instance <1: non-null> devices <rc> <count> proc <known non-null> <unknown null> debug <rc> <1: handle null>"
+static const char *const VK_NAMES[] = {
+    "vkAcquireNextImage2KHR", "vkAcquireNextImageKHR", "vkAllocateCommandBuffers", "vkAllocateDescriptorSets", "vkAllocateMemory", "vkBeginCommandBuffer", "vkBindBufferMemory", "vkBindBufferMemory2",
+    "vkBindImageMemory", "vkBindImageMemory2", "vkCmdBeginQuery", "vkCmdBeginRendering", "vkCmdBeginRenderPass", "vkCmdBeginRenderPass2", "vkCmdBindDescriptorSets", "vkCmdBindDescriptorSets2",
+    "vkCmdBindIndexBuffer", "vkCmdBindIndexBuffer2", "vkCmdBindPipeline", "vkCmdBindVertexBuffers", "vkCmdBindVertexBuffers2", "vkCmdBlitImage", "vkCmdBlitImage2", "vkCmdClearAttachments",
+    "vkCmdClearColorImage", "vkCmdClearDepthStencilImage", "vkCmdCopyBuffer", "vkCmdCopyBuffer2", "vkCmdCopyBufferToImage", "vkCmdCopyBufferToImage2", "vkCmdCopyImage", "vkCmdCopyImage2",
+    "vkCmdCopyImageToBuffer", "vkCmdCopyImageToBuffer2", "vkCmdCopyQueryPoolResults", "vkCmdDispatch", "vkCmdDispatchBase", "vkCmdDispatchIndirect", "vkCmdDraw", "vkCmdDrawIndexed",
+    "vkCmdDrawIndexedIndirect", "vkCmdDrawIndexedIndirectCount", "vkCmdDrawIndirect", "vkCmdDrawIndirectCount", "vkCmdEndQuery", "vkCmdEndRendering", "vkCmdEndRenderPass", "vkCmdEndRenderPass2",
+    "vkCmdExecuteCommands", "vkCmdFillBuffer", "vkCmdNextSubpass", "vkCmdNextSubpass2", "vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPushConstants", "vkCmdPushConstants2",
+    "vkCmdPushDescriptorSet", "vkCmdPushDescriptorSet2", "vkCmdPushDescriptorSetWithTemplate", "vkCmdPushDescriptorSetWithTemplate2", "vkCmdResetEvent", "vkCmdResetEvent2", "vkCmdResetQueryPool", "vkCmdResolveImage",
+    "vkCmdResolveImage2", "vkCmdSetBlendConstants", "vkCmdSetCullMode", "vkCmdSetDepthBias", "vkCmdSetDepthBiasEnable", "vkCmdSetDepthBounds", "vkCmdSetDepthBoundsTestEnable", "vkCmdSetDepthCompareOp",
+    "vkCmdSetDepthTestEnable", "vkCmdSetDepthWriteEnable", "vkCmdSetDeviceMask", "vkCmdSetEvent", "vkCmdSetEvent2", "vkCmdSetFrontFace", "vkCmdSetLineStipple", "vkCmdSetLineWidth",
+    "vkCmdSetPrimitiveRestartEnable", "vkCmdSetPrimitiveTopology", "vkCmdSetRasterizerDiscardEnable", "vkCmdSetRenderingAttachmentLocations", "vkCmdSetRenderingInputAttachmentIndices", "vkCmdSetScissor", "vkCmdSetScissorWithCount", "vkCmdSetStencilCompareMask",
+    "vkCmdSetStencilOp", "vkCmdSetStencilReference", "vkCmdSetStencilTestEnable", "vkCmdSetStencilWriteMask", "vkCmdSetViewport", "vkCmdSetViewportWithCount", "vkCmdUpdateBuffer", "vkCmdWaitEvents",
+    "vkCmdWaitEvents2", "vkCmdWriteTimestamp", "vkCmdWriteTimestamp2", "vkCopyImageToMemory", "vkCopyMemoryToImage", "vkCreateAndroidSurfaceKHR", "vkCreateBuffer", "vkCreateBufferView",
+    "vkCreateCommandPool", "vkCreateComputePipelines", "vkCreateDescriptorPool", "vkCreateDescriptorSetLayout", "vkCreateDescriptorUpdateTemplate", "vkCreateDevice", "vkCreateEvent", "vkCreateFence",
+    "vkCreateFramebuffer", "vkCreateGraphicsPipelines", "vkCreateImage", "vkCreateImageView", "vkCreateInstance", "vkCreatePipelineCache", "vkCreatePipelineLayout", "vkCreatePrivateDataSlot",
+    "vkCreateQueryPool", "vkCreateRenderPass", "vkCreateRenderPass2", "vkCreateSampler", "vkCreateSamplerYcbcrConversion", "vkCreateSemaphore", "vkCreateShaderModule", "vkCreateSwapchainKHR",
+    "vkDestroyBuffer", "vkDestroyBufferView", "vkDestroyCommandPool", "vkDestroyDescriptorPool", "vkDestroyDescriptorSetLayout", "vkDestroyDescriptorUpdateTemplate", "vkDestroyDevice", "vkDestroyEvent",
+    "vkDestroyFence", "vkDestroyFramebuffer", "vkDestroyImage", "vkDestroyImageView", "vkDestroyInstance", "vkDestroyPipeline", "vkDestroyPipelineCache", "vkDestroyPipelineLayout",
+    "vkDestroyPrivateDataSlot", "vkDestroyQueryPool", "vkDestroyRenderPass", "vkDestroySampler", "vkDestroySamplerYcbcrConversion", "vkDestroySemaphore", "vkDestroyShaderModule", "vkDestroySurfaceKHR",
+    "vkDestroySwapchainKHR", "vkDeviceWaitIdle", "vkEndCommandBuffer", "vkEnumerateDeviceExtensionProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceExtensionProperties", "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion",
+    "vkEnumeratePhysicalDeviceGroups", "vkEnumeratePhysicalDevices", "vkFlushMappedMemoryRanges", "vkFreeCommandBuffers", "vkFreeDescriptorSets", "vkFreeMemory", "vkGetAndroidHardwareBufferPropertiesANDROID", "vkGetBufferDeviceAddress",
+    "vkGetBufferMemoryRequirements", "vkGetBufferMemoryRequirements2", "vkGetBufferOpaqueCaptureAddress", "vkGetDescriptorSetLayoutSupport", "vkGetDeviceBufferMemoryRequirements", "vkGetDeviceGroupPeerMemoryFeatures", "vkGetDeviceGroupPresentCapabilitiesKHR", "vkGetDeviceGroupSurfacePresentModesKHR",
+    "vkGetDeviceImageMemoryRequirements", "vkGetDeviceImageSparseMemoryRequirements", "vkGetDeviceImageSubresourceLayout", "vkGetDeviceMemoryCommitment", "vkGetDeviceMemoryOpaqueCaptureAddress", "vkGetDeviceProcAddr", "vkGetDeviceQueue", "vkGetDeviceQueue2",
+    "vkGetEventStatus", "vkGetFenceStatus", "vkGetImageMemoryRequirements", "vkGetImageMemoryRequirements2", "vkGetImageSparseMemoryRequirements", "vkGetImageSparseMemoryRequirements2", "vkGetImageSubresourceLayout", "vkGetImageSubresourceLayout2",
+    "vkGetImageSubresourceLayout2EXT", "vkGetInstanceProcAddr", "vkGetMemoryAndroidHardwareBufferANDROID", "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalFenceProperties", "vkGetPhysicalDeviceExternalSemaphoreProperties", "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceFormatProperties", "vkGetPhysicalDeviceFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties", "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties2", "vkGetPhysicalDevicePresentRectanglesKHR", "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceQueueFamilyProperties2", "vkGetPhysicalDeviceSparseImageFormatProperties", "vkGetPhysicalDeviceSparseImageFormatProperties2", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR",
+    "vkGetPhysicalDeviceSurfaceSupportKHR", "vkGetPhysicalDeviceToolProperties", "vkGetPipelineCacheData", "vkGetPrivateData", "vkGetQueryPoolResults", "vkGetRenderAreaGranularity", "vkGetRenderingAreaGranularity", "vkGetSemaphoreCounterValue",
+    "vkGetSwapchainImagesKHR", "vkInvalidateMappedMemoryRanges", "vkMapMemory", "vkMapMemory2", "vkMergePipelineCaches", "vkQueueBindSparse", "vkQueuePresentKHR", "vkQueueSubmit",
+    "vkQueueSubmit2", "vkQueueWaitIdle", "vkResetCommandBuffer", "vkResetCommandPool", "vkResetDescriptorPool", "vkResetEvent", "vkResetFences", "vkResetQueryPool",
+    "vkSetEvent", "vkSetPrivateData", "vkSignalSemaphore", "vkTransitionImageLayout", "vkTrimCommandPool", "vkUnmapMemory", "vkUnmapMemory2", "vkUpdateDescriptorSets",
+    "vkUpdateDescriptorSetWithTemplate", "vkWaitForFences", "vkWaitSemaphores",
+};
+
+static VKAPI_ATTR VkBool32 vk_debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT s, VkDebugUtilsMessageTypeFlagsEXT t,
+                                        const VkDebugUtilsMessengerCallbackDataEXT *d, void *u)
+{
+    (void)s; (void)t; (void)d; (void)u;
+    return VK_FALSE;
+}
+
+JNI_FN(jstring, vulkanProbe)(JNIEnv *env, jclass cls)
+{
+    void *lib = dlopen("libvulkan.so", RTLD_NOW);
+    if (!lib)
+        return (*env)->NewStringUTF(env, "vulkan dlopen null");
+    int resolved = 0;
+    const char *bad = "-";
+    for (size_t i = 0; i < sizeof VK_NAMES / sizeof VK_NAMES[0]; i++) {
+        if (dlsym(lib, VK_NAMES[i]))
+            resolved++;
+        else if (bad[0] == '-')
+            bad = VK_NAMES[i];
+    }
+    // the entry points by dlsym: NDK API 21 (this fixture's minSdk) has no libvulkan.so stub to link against
+    PFN_vkEnumerateInstanceVersion enum_version = dlsym(lib, "vkEnumerateInstanceVersion");
+    PFN_vkEnumerateInstanceExtensionProperties enum_ext = dlsym(lib, "vkEnumerateInstanceExtensionProperties");
+    PFN_vkEnumerateInstanceLayerProperties enum_layer = dlsym(lib, "vkEnumerateInstanceLayerProperties");
+    PFN_vkCreateInstance create_instance = dlsym(lib, "vkCreateInstance");
+    PFN_vkDestroyInstance destroy_instance = dlsym(lib, "vkDestroyInstance");
+    PFN_vkEnumeratePhysicalDevices enum_devices = dlsym(lib, "vkEnumeratePhysicalDevices");
+    PFN_vkGetInstanceProcAddr get_proc = dlsym(lib, "vkGetInstanceProcAddr");
+    if (!enum_version || !enum_ext || !enum_layer || !create_instance || !destroy_instance || !enum_devices || !get_proc)
+        return (*env)->NewStringUTF(env, "vulkan entry points missing");
+    uint32_t version = 0;
+    VkResult version_rc = enum_version(&version);
+    uint32_t ext_count = 99;
+    VkResult ext_rc = enum_ext(NULL, &ext_count, NULL);
+    uint32_t layer_count = 99;
+    VkResult layer_rc = enum_layer(&layer_count, NULL);
+    VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstance instance = NULL;
+    VkResult create_rc = create_instance(&ci, NULL, &instance);
+    uint32_t dev_count = 99;
+    VkResult dev_rc = create_rc == VK_SUCCESS ? enum_devices(instance, &dev_count, NULL) : VK_ERROR_UNKNOWN;
+    PFN_vkVoidFunction known = get_proc(instance, "vkCreateInstance");
+    PFN_vkVoidFunction unknown = get_proc(instance, "vkNotAFunction");
+    VkDebugUtilsMessengerCreateInfoEXT dci = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+        .pfnUserCallback = vk_debug_cb,
+    };
+    VkInstanceCreateInfo dbg_ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = &dci};
+    VkInstance dbg_instance = (VkInstance)&dci; // a stale value: the refused create must null it
+    VkResult debug_rc = create_instance(&dbg_ci, NULL, &dbg_instance);
+    destroy_instance(instance, NULL);
+    char line[512];
+    snprintf(line, sizeof line,
+             "vulkan functions %d bad %s version %d %u ext %d %u layers %d %u create %d instance %d devices %d %u proc %d %d debug %d %d",
+             resolved, bad, version_rc, version, ext_rc, ext_count, layer_rc, layer_count, create_rc, instance != NULL, dev_rc, dev_count,
+             known != NULL, unknown == NULL, debug_rc, dbg_instance == NULL);
     return (*env)->NewStringUTF(env, line);
 }
 

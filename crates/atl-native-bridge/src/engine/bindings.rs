@@ -401,6 +401,14 @@ fn shim(name: &str) -> Option<usize> {
         "xaCreateEngine" => super::maxal::create_engine as *const () as usize,
         // GS2.2 G1: the answer is a row's guest address or a bound host answer (proc.rs); build.rs `PROXY_SHIMS`
         "eglGetProcAddress" => super::proc::get_proc_address as *const () as usize,
+        // libvulkan, build.rs `PROXY_SHIMS`: the guest's row addresses, the loader's instance calls with a NULL allocator (engine/vulkan.rs)
+        "vkGetInstanceProcAddr" | "vkGetDeviceProcAddr" => {
+            super::vulkan::get_proc_addr as *const () as usize
+        }
+        "vkCreateInstance" => super::vulkan::create_instance as *const () as usize,
+        "vkDestroyInstance" => super::vulkan::destroy_instance as *const () as usize,
+        "vkCreateAndroidSurfaceKHR" => super::vulkan::create_android_surface as *const () as usize,
+        "vkDestroySurfaceKHR" => super::vulkan::destroy_surface as *const () as usize,
         // Q5-8: the QEMU table's counted libc rows (build.rs `COUNTED_SHIMS`); identity never binds them
         #[cfg(feature = "crossing-count")]
         "memcpy" => crate::counters::memcpy as *const () as usize,

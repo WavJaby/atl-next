@@ -87,6 +87,8 @@ $OUT/nb/x86_64/libnative_bridge_guest_libOpenSLES/libOpenSLES.so=/system/lib64/x
 --file
 $OUT/nb/x86_64/libnative_bridge_guest_libOpenMAXAL/libOpenMAXAL.so=/system/lib64/x86_64/libOpenMAXAL.so
 --file
+$OUT/nb/x86_64/libnative_bridge_guest_libvulkan/libvulkan.so=/system/lib64/x86_64/libvulkan.so
+--file
 $OUT/nb/x86_64/libnative_bridge_guest_libaaudio/libaaudio.so=/system/lib64/x86_64/libaaudio.so
 --file
 $OUT/nb/x86_64/libnative_bridge_guest_libmediandk/libmediandk.so=/system/lib64/x86_64/libmediandk.so
@@ -194,6 +196,8 @@ $OUT/device/libmediandk/libmediandk.so=/system/lib64/libmediandk.so
 $OUT/device/libOpenSLES/libOpenSLES.so=/system/lib64/libOpenSLES.so
 --file
 $OUT/device/libOpenMAXAL/libOpenMAXAL.so=/system/lib64/libOpenMAXAL.so
+--file
+$OUT/device/libvulkan/libvulkan.so=/system/lib64/libvulkan.so
 --file
 $OUT/device/libaaudio/libaaudio.so=/system/lib64/libaaudio.so
 --file

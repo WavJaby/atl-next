@@ -18,7 +18,7 @@ const MAPS: &str = "aosp/frameworks/native/opengl/libs";
 
 /// An NDK map name that AOSP's own platform library does not define either, so neither front nor proxy exports it; [`check`] verifies each field.
 struct Absent {
-    /// the GL front (module = native goal)
+    /// the checked library (module = native goal)
     lib: &'static str,
     name: &'static str,
     /// the `<lib>.map.txt` line (1-based) that declares it: verified to name it
@@ -27,12 +27,21 @@ struct Absent {
     reason: &'static str,
 }
 
-const ABSENT: &[Absent] = &[Absent {
-    lib: "libEGL",
-    name: "eglCreateNativeClientBufferANDROID",
-    map_line: 12,
-    reason: "declared by the NDK map (introduced=24) but defined nowhere in frameworks/native/opengl/libs: only EGL/egl_entries.in:99 names it, the driver-dispatch table, not an export; the platform libEGL (our front, built from that source) lacks it",
-}];
+const ABSENT: &[Absent] = &[
+    Absent {
+        lib: "libEGL",
+        name: "eglCreateNativeClientBufferANDROID",
+        map_line: 12,
+        reason: "declared by the NDK map (introduced=24) but defined nowhere in frameworks/native/opengl/libs: only EGL/egl_entries.in:99 names it, the driver-dispatch table, not an export; the platform libEGL (our front, built from that source) lacks it",
+    },
+    Absent {
+        lib: "libvulkan",
+        // the name's one home: the fronts gate exempts the same list
+        name: xtask::ndk_surface::NOT_DEFINED_UPSTREAM[0],
+        map_line: 194,
+        reason: "declared by the NDK map (introduced=UpsideDownCake) but defined nowhere in frameworks/native/vulkan/libvulkan; NBS's stub list omits it too",
+    },
+];
 
 /// The defined dynamic symbols of `path`.
 fn exports(path: &Path) -> Result<BTreeSet<String>> {
@@ -95,6 +104,7 @@ fn map_dir(lib: &str) -> &'static str {
         "libjnigraphics" => "aosp/frameworks/base/native/graphics/jni",
         "libmediandk" => "aosp/frameworks/av/media/ndk",
         "libOpenSLES" | "libOpenMAXAL" => "aosp/frameworks/wilhelm/src",
+        "libvulkan" => "aosp/frameworks/native/vulkan/libvulkan",
         "libaaudio" => "aosp/frameworks/av/media/libaaudio/src",
         _ => MAPS,
     }

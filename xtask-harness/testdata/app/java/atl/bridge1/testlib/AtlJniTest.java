@@ -170,6 +170,9 @@ public final class AtlJniTest {
     /** libOpenMAXAL.so by name: every NDK symbol, the engine-interface queries and xaCreateEngine's answer (atl_jni_test.c openmaxalProbe). */
     public static native String openmaxalProbe();
 
+    /** libvulkan.so by dlopen: every symbol of libvulkan.map.txt, then the stub HAL's first answers (atl_jni_test.c vulkanProbe). */
+    public static native String vulkanProbe();
+
     /** ab2-load: the CPU count by every native route plus the caller's Runtime.availableProcessors, and the /proc/cpuinfo features word (atl_jni_test.c cpuProbe). */
     public static native String cpuProbe(int java);
 
