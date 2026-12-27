@@ -13,7 +13,6 @@
 #include <unistd.h>
 
 #define NOINLINE __attribute__((noinline))
-#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 // Sizes: one frame of all workloads spends its translated time about as Temple Run's main thread does (translated code / block finding / soft-float / rest = 37 / 28 / 12 / 23 % there).
 
@@ -35,7 +34,7 @@ static uint32_t rnd(void) {
 // [-1, 1), exact in a float: 20 bits over a power of two
 static float rndf(void) { return (float)((int32_t)(rnd() >> 12) - (1 << 19)) / (float)(1 << 19); }
 
-static uint32_t mix(uint32_t h, const void *data, size_t bytes) {
+uint32_t wl_mix(uint32_t h,const void *data, size_t bytes) {
   const uint8_t *p = data;
   for (size_t i = 0; i + 4 <= bytes; i += 4) {
     uint32_t w;
@@ -46,7 +45,9 @@ static uint32_t mix(uint32_t h, const void *data, size_t bytes) {
   return h;
 }
 
-// ---- 4 floats: NEON on arm64, SSE on x86_64, four scalars on rv64gc (no vector unit) and in the scalar build
+#define mix wl_mix
+
+// ---- 4 floats:NEON on arm64, SSE on x86_64, four scalars on rv64gc (no vector unit) and in the scalar build
 
 #ifdef WL_SCALAR
 typedef struct {
@@ -213,7 +214,7 @@ static uint32_t anim_sum(uint32_t h) { return mix(mix(h, pose_q, sizeof pose_q),
 
 // ---- skin: 4-bone skinning into tightly packed vertices (12- and 20-byte strides), each position one 16-byte store: every other one lands on 4 mod 8
 
-#define SKIN_VERTS 1200
+#define SKIN_VERTS WL_SKIN_VERTS
 
 typedef struct {
   float pos[4], uv[2], weight[4];
@@ -260,18 +261,26 @@ static NOINLINE void skin20(float *out) {
   }
 }
 
-static void skin_frame(unsigned frame) {
+void wl_skin_pose(unsigned frame) {
   float t[3] = {(float)(frame % 64) / 16.0f, 1, 2};
   for (int b = 0; b < BONES; b++) m4_from_trs(&skin_bones[b], quat_keys[b][frame % KEYS].value, t, 1.5f);
-  skin12(skin_out12);
-  skin20(skin_out20);
+}
+
+void wl_skin(float *out12, float *out20) {
+  skin12(out12);
+  skin20(out20);
+}
+
+static void skin_frame(unsigned frame) {
+  wl_skin_pose(frame);
+  wl_skin(skin_out12, skin_out20);
 }
 
 static uint32_t skin_sum(uint32_t h) { return mix(mix(h, skin_out12, sizeof skin_out12), skin_out20, sizeof skin_out20); }
 
 // ---- cull: a transform hierarchy, world bounds, six frustum planes
 
-#define NODES 500
+#define NODES WL_NODES
 
 static struct {
   float q[4], t[4], center[4], extent[4];
@@ -323,6 +332,9 @@ static void cull_frame(unsigned frame) {
   visible[0] = n;
   memset(&visible[n + 1], 0, (NODES - n) * sizeof visible[0]);
 }
+
+const uint32_t *wl_visible(void) { return visible; }
+void wl_node_position(uint32_t node, float out[4]) { v4_store(out, world[node].c[3]); }
 
 static uint32_t cull_sum(uint32_t h) { return mix(mix(h, world, sizeof world), visible, sizeof visible); }
 
@@ -516,18 +528,12 @@ static void jobs_end(void) {
 
 // ---- the run
 
-static const struct {
-  const char *name;
-  void (*setup)(void);
-  void (*frame)(unsigned);
-  uint32_t (*sum)(uint32_t);
-  void (*end)(void);
-} workloads[] = {
-    {"anim", anim_setup, anim_frame, anim_sum, NULL},
-    {"skin", skin_setup, skin_frame, skin_sum, NULL},
-    {"cull", cull_setup, cull_frame, cull_sum, NULL},
-    {"calls", calls_setup, calls_frame, calls_sum, NULL},
-    {"jobs", jobs_setup, jobs_frame, jobs_sum, jobs_end},
+const wl_workload wl_cpu[WL_CPU_COUNT] = {
+    [WL_ANIM] = {"anim", anim_setup, anim_frame, anim_sum, NULL, NULL},
+    [WL_SKIN] = {"skin", skin_setup, skin_frame, skin_sum, NULL, NULL},
+    [WL_CULL] = {"cull", cull_setup, cull_frame, cull_sum, NULL, NULL},
+    [WL_CALLS] = {"calls", calls_setup, calls_frame, calls_sum, NULL, NULL},
+    [WL_JOBS] = {"jobs", jobs_setup, jobs_frame, jobs_sum, jobs_end, NULL},
 };
 
 static int by_value(const void *a, const void *b) {
@@ -535,34 +541,52 @@ static int by_value(const void *a, const void *b) {
   return (x > y) - (x < y);
 }
 
-void wl_run(unsigned frames, const char *only, wl_line line) {
+static uint64_t gl_cpu_ns, gl_from;
+
+void wl_gl_begin(void) { gl_from = now_ns(CLOCK_THREAD_CPUTIME_ID); }
+void wl_gl_end(void) { gl_cpu_ns += now_ns(CLOCK_THREAD_CPUTIME_ID) - gl_from; }
+
+void wl_run_set(const wl_workload *set, size_t count, unsigned frames, const char *only, wl_line line) {
   uint64_t *walls = calloc(frames, sizeof *walls);
   if (!frames || !walls) abort();
-  for (size_t w = 0; w < COUNT(workloads); w++) {
-    if (only && strcmp(only, workloads[w].name)) continue;
+  for (size_t w = 0; w < count; w++) {
+    const wl_workload *load = &set[w];
+    const wl_gpu *gpu = load->gpu;
+    if (only && strcmp(only, load->name)) continue;
     // the same input whichever workloads ran before; skin poses its bones from anim's keys
     rng_state = 0x2545f491;
-    if (workloads[w].setup == skin_setup) anim_setup();
-    uint32_t sum = 2166136261u;
-    uint64_t cpu = 0, wall = 0;
-    workloads[w].setup();
+    if (load->setup == skin_setup) anim_setup();
+    uint32_t sum = 2166136261u, image = 2166136261u;
+    uint64_t cpu = 0, wall = 0, gl = 0, finish = 0;
+    load->setup();
     for (unsigned f = 0; f < WL_WARM + frames; f++) {
       atomic_store(&job_cpu_ns, 0);
+      gl_cpu_ns = 0;
       uint64_t w0 = now_ns(CLOCK_MONOTONIC), c0 = now_ns(CLOCK_THREAD_CPUTIME_ID);
-      workloads[w].frame(f);
-      uint64_t c1 = now_ns(CLOCK_THREAD_CPUTIME_ID), w1 = now_ns(CLOCK_MONOTONIC);
-      sum = workloads[w].sum(sum);
+      load->frame(f);
+      uint64_t c1 = now_ns(CLOCK_THREAD_CPUTIME_ID), w1 = now_ns(CLOCK_MONOTONIC), w2 = w1;
+      if (gpu) {
+        gpu->finish();
+        w2 = now_ns(CLOCK_MONOTONIC);
+        image = gpu->image(image);
+      }
+      sum = load->sum(sum);
+      if (gpu) gpu->present(w2 - w0);
       if (f < WL_WARM) continue;
       cpu += c1 - c0 + atomic_load(&job_cpu_ns);
       wall += walls[f - WL_WARM] = w1 - w0;
+      gl += gl_cpu_ns;
+      finish += w2 - w1;
     }
-    if (workloads[w].end) workloads[w].end();
+    if (load->end) load->end();
     qsort(walls, frames, sizeof *walls, by_value);
-    char text[256];
-    snprintf(text, sizeof text, "workload %s abi=%s build=%s frames=%u cpu_us=%.1f wall_us=%.1f wall_p50_us=%.1f sum=%08x", workloads[w].name, WL_ABI,
-             WL_BUILD, frames, (double)cpu / 1e3 / frames, (double)wall / 1e3 / frames, (double)walls[frames / 2] / 1e3, sum);
+    char text[320];
+    int n = snprintf(text, sizeof text, "workload %s abi=%s build=%s frames=%u cpu_us=%.1f wall_us=%.1f wall_p50_us=%.1f sum=%08x", load->name, WL_ABI, WL_BUILD, frames,
+                     (double)cpu / 1e3 / frames, (double)wall / 1e3 / frames, (double)walls[frames / 2] / 1e3, sum);
+    if (gpu) snprintf(text + n, sizeof text - (size_t)n, " gl_cpu_us=%.1f gpu_us=%.1f img=%08x", (double)gl / 1e3 / frames, (double)finish / 1e3 / frames, image);
     line(text);
   }
   free(walls);
-  line("workloads done");
 }
+
+void wl_run(unsigned frames, const char *only, wl_line line) { wl_run_set(wl_cpu, WL_CPU_COUNT, frames, only, line); }

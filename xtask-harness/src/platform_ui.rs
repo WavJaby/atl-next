@@ -620,6 +620,15 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|w| w.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
 }
 
+/// The (dmabuf, gl, memory) buffer counts of the gate's `IMPORTS` line.
+fn import_counts(line: &str) -> Option<(u32, u32, u32)> {
+    Some((
+        field(line, "dmabuf")?.parse().ok()?,
+        field(line, "gl")?.parse().ok()?,
+        field(line, "memory")?.parse().ok()?,
+    ))
+}
+
 type OverlayPixelBounds = (u32, u32, u32, u32);
 type OverlayOutputDiff = (usize, Option<OverlayPixelBounds>, usize);
 
@@ -989,6 +998,22 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             &format!("{len} bytes ({composite_size:?})"),
         );
     }
+
+    // gate S2: the window reports how it drew each buffer: RGBA_8888 imported as a dma-buf, RGB_565 (which GDK refuses) by the GL tier
+    client.command("imports-rgba")?;
+    let rgba = client.expect_line("IMPORTS ", OVERLAY_WAIT)?;
+    report.check(
+        import_counts(&rgba) == Some((1, 0, 0)),
+        "a RGBA_8888 buffer is imported as a dma-buf, nothing copied",
+        &rgba,
+    );
+    client.command("imports-rgb565")?;
+    let rgb565 = client.expect_line("IMPORTS ", OVERLAY_WAIT)?;
+    report.check(
+        import_counts(&rgb565) == Some((0, 1, 0)),
+        "a RGB_565 buffer GDK refuses is drawn by the host's GL",
+        &rgb565,
+    );
 
     // gate S1: desktop overlay changes only a compact panel; Android capture excludes it
     if let Some(nested) = &nested {
@@ -1430,6 +1455,15 @@ mod tests {
     }
 
     /// Worked by hand from the formula: pattern(3, 5, 2) = R 3 + 14 = 17, G 15 + 2 = 17, B (3 xor 5 = 6) + 62 = 68.
+    #[test]
+    fn import_counts_read_the_gate_line() {
+        assert_eq!(
+            import_counts("IMPORTS dmabuf=1 gl=0 memory=0"),
+            Some((1, 0, 0))
+        );
+        assert_eq!(import_counts("IMPORTS dmabuf=1 gl=2"), None);
+    }
+
     #[test]
     fn pattern_by_hand() {
         assert_eq!(pattern(3, 5, 2), [17, 17, 68, 255]);

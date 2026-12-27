@@ -65,6 +65,46 @@ pub enum PresentError {
 pub struct Painted {
     /// One per buffer shown before and not in the painted scene; at the window's end, every one left.
     pub releases: Vec<QuadRelease>,
+    /// The buffers the painted scene draws, by tier; None when it has no buffer quad (the frame says nothing new).
+    pub imports: Option<Imports>,
+}
+
+/// How the toolkit draws one buffer, fastest first: the dma-buf imported (nothing copied), the host's GL draws it into a texture (one GPU draw), its pixels are read through memory (a CPU copy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImportTier {
+    /// The dma-buf is imported by the toolkit's renderer itself.
+    Dmabuf,
+    /// The host's GL draws the dma-buf into an RGBA texture.
+    Gl,
+    /// The pixels are read through memory and unpacked.
+    Memory,
+}
+
+/// A painted frame's buffers, counted per [`ImportTier`]. A frame with a buffer quad counts at least one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Imports {
+    /// Buffers imported as dma-bufs.
+    pub dmabuf: u32,
+    /// Buffers drawn by the host's GL.
+    pub gl: u32,
+    /// Buffers read through memory.
+    pub memory: u32,
+}
+
+impl Imports {
+    /// The counts of `tiers`, one per buffer.
+    pub fn of(tiers: impl IntoIterator<Item = ImportTier>) -> Self {
+        let mut counts = Self::default();
+        for tier in tiers {
+            let count = match tier {
+                ImportTier::Dmabuf => &mut counts.dmabuf,
+                ImportTier::Gl => &mut counts.gl,
+                ImportTier::Memory => &mut counts.memory,
+            };
+            *count += 1;
+        }
+        counts
+    }
 }
 
 /// A buffer the toolkit stopped showing: the producer may reuse it once `release_fence` signals (`None` = now).
