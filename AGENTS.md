@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # AGENTS.md -- coding conventions
 
-Applies to every agent and worker working in this repo. Tools enforce; this file only explains. **Definition of done for any change: `cargo xtask check` passes** (`cargo xtask check --help` lists its steps). Every worker runs it before handing back, except a stop at its context cap: that hands back a state note, and the continuation worker runs it.
+Applies to every agent and worker working in this repo. Tools enforce; this file only explains. **Definition of done for any change: `cargo xtask check` passes** (`cargo xtask check --help` lists its steps). It runs once per landing, on the combined branch of the changes that land together. A worker hands back after the quick steps (`cargo xtask check --only source-scan --only fmt --only clippy --only test`) and every gate that covers what it changed (`cargo xtask test --help`), and names in its hand-back the steps it ran and the ones it left out. A change to the toolchain, an upstream pin, the converter, the build graph or the gate harness reaches every step: run the full `check` before handing back. A stop at the context cap hands back a state note, and the continuation worker runs what is missing.
 
 ## Workspace
 
