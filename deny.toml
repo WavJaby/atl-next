@@ -36,6 +36,8 @@ skip = [
     { crate = "shlex@1.3.0", reason = "build-time only: bindgen 0.72 (pipewire-sys bindings via libspa-sys) needs shlex 1; the rest of the graph is on shlex 2. Delete when bindgen moves to shlex 2." },
     { crate = "unicode-width@0.2.3", reason = "build-time only: annotate-snippets (bindgen 0.72's diagnostics) needs unicode-width 0.2; cxx-build needs 0.1. Delete when bindgen or cxx-build move to the other major." },
     { crate = "system-deps@7.0.8", reason = "build-time only: pipewire-sys and libspa build scripts resolve libpipewire through system-deps 7; gtk4's build scripts use 9. Delete when pipewire-sys moves to system-deps 9." },
+    { crate = "windows-sys@0.101.0", reason = "Windows targets only, never compiled for Linux: zbus 6.9 (first release with the RUSTSEC-2026-0724 fix) needs windows-sys 0.101; the rest of the graph is on 0.61. Delete when the rest moves to 0.101." },
+    { crate = "windows-link@0.101.0", reason = "Windows targets only: dependency of windows-sys 0.101 above. Delete with it." },
 ]
 allow-wildcard-paths = true
 # Host toolkit / desktop-bus crates are reachable only through the platform layer: core crates depend
