@@ -204,9 +204,11 @@ pub struct Mount {
     pub grant: Grant,
 }
 
-/// What the process may do under a bind, as Landlock rights (`Grant::Ro` / `Rw` / `Device`); `Ro` binds are also remounted read-only.
+/// What the process may do under a bind, as Landlock rights (`Grant::Search` / `Ro` / `Rw` / `Device`); `Search` and `Ro` binds are also remounted read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Grant {
+    /// read and execute a file whose path is known, no listing: a dir whose entries' names tell something (/data/app, 0771 system:system on a device)
+    Search,
     /// read, list, execute
     Ro,
     /// Ro plus write, create, remove, rename

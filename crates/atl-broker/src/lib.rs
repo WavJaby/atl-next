@@ -90,6 +90,8 @@ pub struct Spawn {
     pub binder_pids: BinderPids,
     /// Its SELinux context (`u:r:<domain>:<level>`), what init's `seclabel` / zygote's `selinux_android_setcontext` gives the process on a device: binderd hands it to every node that asks for its callers' contexts (`FLAT_BINDER_FLAG_TXN_SECURITY_CTX`). Required; atld picks it (atl_sepolicy::domains, the seapp evaluator for apps).
     pub context: String,
+    /// The host dir holding every installed package's code, shown at [`atl_android_paths::DATA_APP`] ([`atl_specialize::Grant::Search`]): what is put into it later shows too. The mounts may cover entries of it.
+    pub code_view: Option<PathBuf>,
     pub mounts: Vec<Mount>,
     /// Symbolic links made after the mounts: the app's `/sdcard`.
     pub links: Vec<Link>,
@@ -1314,6 +1316,7 @@ impl WebSpawner {
         let mut spawn = Spawn {
             uid: app.uid,
             context_manager: false,
+            code_view: None,
             binder_pids: BinderPids::Sandbox,
             context: app.context.clone(),
             mounts: plan
@@ -1815,6 +1818,7 @@ mod tests {
         Spawn {
             uid: 10_123,
             context_manager: false,
+            code_view: None,
             binder_pids: BinderPids::Sandbox,
             context: "u:r:untrusted_app:s0:c123,c256,c512,c768".into(),
             mounts: vec![

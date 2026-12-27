@@ -65,7 +65,8 @@ fn verdict(
 
 fn landlock(plan: &Plan) -> Result<Effect, Error> {
     let err = |e: landlock::RulesetError| std::io::Error::other(e.to_string());
-    let read = AccessFs::Execute | AccessFs::ReadFile | AccessFs::ReadDir;
+    let search = AccessFs::Execute | AccessFs::ReadFile;
+    let read = search | AccessFs::ReadDir;
     let write = read
         | AccessFs::WriteFile
         | AccessFs::Truncate
@@ -99,6 +100,7 @@ fn landlock(plan: &Plan) -> Result<Effect, Error> {
         .chain(proc);
     for (grant, at) in rules {
         let rights = match grant {
+            Grant::Search => search,
             Grant::Ro => read,
             Grant::Rw => write,
             Grant::Device => write | AccessFs::IoctlDev,

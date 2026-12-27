@@ -9,6 +9,7 @@
 //!   `system_ce/0/accounts_ce.db` and `system_de/0/accounts_de.db`, the account service's AccountsDb databases at AOSP's relative paths (atl_services::account_store);
 //!   `packages.json`, every package's appId, code path, version and flags and the shared users' appIds (atl_services::package_settings, packages.xml's role).
 //! - `package_cache/<partitions fingerprint>/`: atld's package parses (AOSP's /data/system/package_cache). In no process's view, `system/` and `device/data/system` being writable in some: an entry decides a package's signers and uid.
+//! - `code_view/`: the packages' code as an app sees it at /data/app, derived: hard links to `apps/<package>/apk`, so no second copy and the same filesystem ([`code_view_dir`]). Deleting it loses nothing.
 //! - `partitions/{product,system_ext}/`: the per-user partition sources (plan U1a, D-G3 a): every file below them is placed at the same path in the runtime root's /product or /system_ext at start ([`partitions`]).
 //!   Nothing else is a source: a file under another name, a link or a special file refuses the start. Read-only in every process that sees a partition.
 //! - `.format`: the layout version ([`stamp`]); an unstamped root is format 1.
@@ -192,6 +193,11 @@ pub fn system_dir(data_root: &Path) -> PathBuf {
 /// `package_cache`: atld's alone; no spawn may mount it or a parent of it.
 pub fn package_cache_dir(data_root: &Path) -> PathBuf {
     data_root.join("package_cache")
+}
+
+/// `code_view`: every /data package's code in one dir (atld's code_view.rs), hard links to `apps/<package>/apk`, made anew at each start.
+pub fn code_view_dir(data_root: &Path) -> PathBuf {
+    data_root.join("code_view")
 }
 
 /// `partitions`: the per-user partition sources, `<data_root>/partitions/{product,system_ext}/`.

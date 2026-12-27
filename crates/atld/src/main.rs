@@ -81,6 +81,7 @@ mod app_sizes;
 mod applog;
 mod cacerts;
 mod code_swap;
+mod code_view;
 mod desktop;
 mod exit;
 use exit::{IdleClock, Usage};
@@ -1567,6 +1568,7 @@ impl Host {
             let spawn = Spawn {
                 uid: INSTALLER_UID,
                 context_manager: false,
+                code_view: None,
                 binder_pids: BinderPids::Sandbox,
                 context: INSTALLER_CONTEXT.to_owned(),
                 mounts: i
@@ -1727,6 +1729,7 @@ impl Host {
                     self.processes.wait_gone(package, REAP_WAIT)?;
                     rename_staged(&staged_dir, names)?;
                     self.create_app_data(package)?;
+                    code_view::prepare(&self.root.data_root, package, &staged_dir)?;
                     // the data root keeps the code across runs: the new code replaces an earlier install's, and the old code goes to the staging dir in the same syscall
                     code_swap::replace(
                         &staged_dir,
@@ -1749,6 +1752,14 @@ impl Host {
                 return Err(e);
             }
         };
+        // past the commit point: a failure leaves the other apps the old code until the next start, the install stands
+        if in_place.is_none()
+            && let Err(e) = code_view::publish(&self.root.data_root, package)
+        {
+            log(format_args!(
+                "installed {package}: other apps do not see its new code: {e:#}"
+            ));
+        }
         // the swap is done: the replaced code, if there was any, is at the staging dir
         if replaced {
             std::fs::remove_dir_all(&staged_dir).unwrap_or_else(|e| {
@@ -1861,6 +1872,7 @@ impl Host {
                 let spawn = Spawn {
                     uid: INSTALLER_UID,
                     context_manager: false,
+                    code_view: None,
                     binder_pids: BinderPids::Sandbox,
                     context: INSTALLER_CONTEXT.to_owned(),
                     mounts,
@@ -1981,6 +1993,7 @@ impl Host {
             std::fs::remove_dir_all(&dir)?;
             log(format_args!("removed code of {package}"));
         }
+        code_view::withdraw(&self.root.data_root, package)?;
         Ok(())
     }
 
@@ -2547,6 +2560,7 @@ impl Host {
             Spawn {
                 uid,
                 context_manager: false,
+                code_view: Some(code_view::shown(&self.root.data_root)),
                 binder_pids: BinderPids::Sandbox,
                 context: self.app_context(uid, name, PLATFORM_SDK, false)?,
                 mounts: self.app_view.iter().cloned().chain(sockets).collect(),
@@ -2572,7 +2586,8 @@ impl Host {
         ))
     }
 
-    /// A package's own directories (as commit made them): its APKs and native libraries read-only at /data/app/<package> (a `system` package's code is in its partition, bound for every app),
+    /// A package's own directories (as commit made them): its APKs and native libraries read-only at /data/app/<package> (a `system` package's code is in its partition, bound for every app; the others' code is the
+    /// code view's, code_view.rs, below this bind, which adds the right to list),
     /// its data and device-protected data read-write. Never the whole /data. Host side: the package's `apps/<package>/{apk,data,data_de}` (`atl-data-root`).
     fn package_mounts(&self, package: &str, system: bool) -> Vec<Mount> {
         use atl_data_root::Item;
@@ -2733,6 +2748,7 @@ impl Host {
             uid: req.uid,
             nice_name: name.clone(),
             context: self.app_context(req.uid, name, req.target_sdk, req.privileged)?,
+            code_view: Some(code_view::shown(&self.root.data_root)),
             mounts,
             links: vec![sdcard],
             devices: self.app_devices.clone(),
@@ -2953,6 +2969,7 @@ impl Host {
             Ok(Spawn {
                 uid: AID_SHELL,
                 context_manager: false,
+                code_view: None,
                 binder_pids: BinderPids::Host,
                 context: atl_sepolicy::domains::SHELL.to_owned(),
                 mounts: vec![],
@@ -3011,6 +3028,7 @@ impl Host {
             Ok(Spawn {
                 uid: AID_SHELL,
                 context_manager: false,
+                code_view: None,
                 binder_pids: BinderPids::Host,
                 context: atl_sepolicy::domains::SHELL.to_owned(),
                 mounts: vec![],
@@ -3590,6 +3608,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         Ok(Spawn {
             uid: AID_SYSTEM,
             context_manager: cm,
+            code_view: None,
             binder_pids: BinderPids::Host,
             // system_server's: atl-system-services and the probes doing system_server's work (ABI choice, WebView provider); a HAL or daemon sets its own domain, as it sets its uid
             context: atl_sepolicy::domains::SYSTEM_SERVER.to_owned(),
@@ -4293,6 +4312,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     let packages_dir = r.data_root.join("apps");
     // read before the services start: their sessions add packages only after the boot scan
     let data_packages = installed_code::data_packages(&r.data_root);
+    code_view::rebuild(&r.data_root, &data_packages)?;
     let data_system = r.data().join("system");
     let caches_dir = r.cache_root.join("apps");
     for d in [&packages_dir, &caches_dir, &data_system] {
@@ -4306,6 +4326,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             writable: true,
         })
         .collect();
+    sources.push(ro_at_own_path(&code_view::shown(&r.data_root)));
     sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
     if let Some(w) = &wayland {
         sources.push(ro_at_own_path(&w.socket));

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test foreign-lib`: a package in /data/app whose code another app reads. foreign_lib.rs renders it per package name and version (the `NAME` and `VERSION` words of this tree). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlforeigncode.NAME"
+    android:versionCode="VERSION"
+    android:versionName="VERSION">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36" />
+
+    <application android:label="ATL foreign code" />
+</manifest>

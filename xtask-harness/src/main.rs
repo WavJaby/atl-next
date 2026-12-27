@@ -339,7 +339,7 @@ enum Test {
     ///
     /// The gate compares results only: every workload's checksum equal on both sides. `--break-result` must turn it red. A speed run is for a board: `--pack DIR` builds the APKs and the host program, `--table LOG..` makes the table from what they printed.
     TranslationCost(translation_cost::Args),
-    /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name.
+    /// An app loads another package's native library into its own process (xtask-harness/testdata/foreign-lib): through `createPackageContext` with its code and through each kind of class loader of its own, by zip path and extracted; the caller's ABI is the host's, or `--fixture-arch`'s, translated. A compressed entry stays refused by name. A second app reads the code of other /data/app packages, installed or updated while it runs too.
     ForeignLib(foreign_lib::Args),
     /// An app whose activity is android.app.NativeActivity (xtask-harness/testdata/native-activity): its renamed create function, the callbacks of its lifecycle, window and input, and the five `ANativeActivity_*` functions; the library's ISA is the host's, or `--fixture-arch`'s, translated. `--break-state` must turn it red.
     NativeActivity(native_activity::Args),

@@ -14,7 +14,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use atl_android_paths::PROPERTY_AREA;
+use atl_android_paths::{DATA_APP, PROPERTY_AREA};
 use atl_specialize::{ChildExit, FdRole, Grant, Plan, Request};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair};
@@ -122,6 +122,8 @@ pub struct AppSpawn {
     pub nice_name: String,
     /// Its SELinux context ([`Spawn::context`]).
     pub context: String,
+    /// [`Spawn::code_view`].
+    pub code_view: Option<PathBuf>,
     pub mounts: Vec<Mount>,
     pub links: Vec<Link>,
     pub devices: Vec<PathBuf>,
@@ -279,6 +281,11 @@ pub(crate) fn view(
             }
         }
     }
+    mounts.extend(spawn.code_view.iter().map(|v| atl_specialize::Mount {
+        host: v.clone(),
+        at: DATA_APP.into(),
+        grant: Grant::Search,
+    }));
     mounts.extend(spawn.mounts.iter().map(|m| atl_specialize::Mount {
         host: m.host.clone(),
         at: m.at.clone(),
@@ -375,6 +382,7 @@ impl Broker {
         let mut spawn = Spawn {
             uid: SYSTEM_UID,
             context_manager: false,
+            code_view: None,
             binder_pids: BinderPids::Sandbox,
             context: String::new(),
             mounts,
@@ -438,6 +446,7 @@ impl Broker {
         let mut spawn = Spawn {
             uid: app.uid,
             context_manager: false,
+            code_view: app.code_view,
             binder_pids: BinderPids::Sandbox,
             context: app.context,
             mounts: app.mounts,
@@ -632,6 +641,7 @@ mod tests {
         let mut spawn = Spawn {
             uid: 10_123,
             context_manager: false,
+            code_view: None,
             binder_pids: BinderPids::Sandbox,
             context: String::new(),
             mounts: vec![Mount {
