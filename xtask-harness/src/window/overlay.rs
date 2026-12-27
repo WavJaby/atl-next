@@ -2,9 +2,12 @@
 //! Stage `overlay`: the debug overlay's chord (Right Shift + F12, composer input/mod.rs publish()). The first chord paints the window's overlay (`diag: first painted overlay`), the second clears it (`diag: first cleared overlay`); the app never gets the chord's F12 (`key 142` in its log).
 //! The composer runs in the app's process, so its diag lines are in the app log (composer.rs reads them there), not atld's. Keys go in through the proxy into the window's keyboard, so the chord is judged where the desktop sees it. Right Shift must reach the app first: without that, an absent F12 proves nothing about the chord.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
 
 use super::{ACK_WAIT, DRAW_LINE, INPUT_SETTLE, Liveness, Sub};
+use crate::atld_run::ApkTools;
 use crate::wait::{Miss, Wait, until};
 use crate::wayland_proxy::Proxy;
 
@@ -17,9 +20,155 @@ const F12_LINE: &str = "key 142 ";
 /// The composer's first-count diag lines (atl-composer overlay.rs `OVERLAY_API`, `PAINTED`, `CLEARED`).
 const PAINTED_LINE: &str = "diag: first painted overlay";
 const CLEARED_LINE: &str = "diag: first cleared overlay";
+/// The window's keyboard focus lines (atl-platform-ui).
+const FOCUS_LOST: &str = "atl-platform-ui: focus false";
+const FOCUS_GAINED: &str = "atl-platform-ui: focus true";
+/// The composer's usage line (atl-composer overlay.rs `record_usage`): one per answered ask while the overlay is visible.
+const USAGE_LINE: &str = "diag: overlay usage ";
+/// The peer app: the fixture under this package, another uid. Its RAM is in the `all` scope and not in `app`.
+pub(super) const PEER: &str = "com.example.atloverlay.peer";
+/// The watch cap: the peer's start (install, launch: ~10 s on WSL), its readings, the clear chord.
+pub(super) const WINDOW_MS: u64 = 60_000;
 
-/// The probe: the window draws and is presented, Right Shift reaches the app, then the chord twice; each step waits for its own line.
-pub(super) fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
+/// One scope of a usage line: cores in use (`cpu=`; None while the rate waits for a second sample), RAM in MiB (`ram=`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Scope {
+    cpu: Option<f64>,
+    ram: i64,
+}
+
+/// One usage line: the `app`, `atld` and `all` scopes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reading {
+    app: Scope,
+    atld: Scope,
+    all: Scope,
+}
+
+/// The usage lines of `log`, in order; None for a line whose numbers do not parse (a `-` CPU rate, a missing scope).
+fn readings(log: &str) -> Vec<Option<Reading>> {
+    log.lines()
+        .filter_map(|l| l.split_once(USAGE_LINE))
+        .map(|(_, rest)| reading(rest))
+        .collect()
+}
+
+fn reading(line: &str) -> Option<Reading> {
+    let mut parts = line.split(" | ");
+    let (app, atld, all) = (parts.next()?, parts.next()?, parts.next()?);
+    Some(Reading {
+        app: scope(app)?,
+        atld: scope(atld)?,
+        all: scope(all)?,
+    })
+}
+
+/// `<name> cpu=<cores|-> ram=<MiB>`; `-` is a rate still waiting for its second sample, a malformed number is None.
+fn scope(part: &str) -> Option<Scope> {
+    let (mut cpu, mut ram) = (None, None);
+    for token in part.split_whitespace() {
+        if let Some(v) = token.strip_prefix("cpu=") {
+            cpu = Some(match v {
+                "-" => None,
+                _ => Some(v.parse::<f64>().ok()?),
+            });
+        } else if let Some(v) = token.strip_prefix("ram=") {
+            ram = v.parse::<i64>().ok();
+        }
+    }
+    Some(Scope {
+        cpu: cpu?,
+        ram: ram?,
+    })
+}
+
+/// `a < b` where both are known (a waiting rate is not compared).
+fn below(a: Option<f64>, b: Option<f64>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a < b)
+}
+
+/// Every reading has `all` at least `app` and `atld`, in CPU and in RAM (the scopes are nested: `all` is atld's cgroup subtree); at least one reading has a CPU rate.
+fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
+    if rs.is_empty() {
+        return Err("no `overlay usage` line in the app log".to_owned());
+    }
+    for (i, r) in rs.iter().enumerate() {
+        let Some(r) = r else {
+            return Err(format!("usage line {i} has a malformed number"));
+        };
+        if below(r.all.cpu, r.app.cpu) || below(r.all.cpu, r.atld.cpu) {
+            return Err(format!("usage line {i}: all cpu below app or atld: {r:?}"));
+        }
+        if r.all.ram < r.app.ram || r.all.ram < r.atld.ram {
+            return Err(format!("usage line {i}: all RAM below app or atld: {r:?}"));
+        }
+    }
+    if !rs.iter().flatten().any(|r| r.all.cpu.is_some()) {
+        return Err("no usage line has a CPU rate yet".to_owned());
+    }
+    Ok(format!(
+        "{} readings: all >= app and atld, CPU and RAM",
+        rs.len()
+    ))
+}
+
+/// From the first reading (before the peer) to the last (overlay still up): the RAM in `all` and not in `app` rises by at least half the app's own. The peer is the same app, so its footprint is comparable;
+/// the run's own drift is far below that, so a peer that never started fails, and so does one counted into `app`.
+fn peer_scope(rs: &[Option<Reading>]) -> Result<String, String> {
+    let (Some(Some(first)), Some(Some(last))) = (rs.first(), rs.last()) else {
+        return Err("no readings around the peer's start".to_owned());
+    };
+    let outside = |r: &Reading| r.all.ram - r.app.ram;
+    let rise = outside(last) - outside(first);
+    let floor = first.app.ram / 2;
+    if rise < floor {
+        return Err(format!(
+            "RAM outside app rose {rise} MiB after the peer started, under {floor} MiB (half the app's)"
+        ));
+    }
+    Ok(format!(
+        "RAM outside app +{rise} MiB after the peer started (floor {floor} MiB)"
+    ))
+}
+
+/// The peer app: the fixture built again under [`PEER`], so a second uid holds RAM in the run (the fixture's package renamed in its manifest).
+pub(super) fn peer_apk(
+    apk: &ApkTools,
+    fixture: &Path,
+    fixture_package: &str,
+    work: &Path,
+) -> Result<PathBuf> {
+    let src = work.join("peer-src");
+    let _ = std::fs::remove_dir_all(&src);
+    crate::broadcast::copy_tree(fixture, &src)?;
+    let manifest = src.join("AndroidManifest.xml");
+    let text = std::fs::read_to_string(&manifest)?;
+    // relative class names (`.Main`) would resolve under PEER, where no class is: they keep the fixture's package, where the classes are
+    let renamed = text
+        .replace(
+            &format!("package=\"{fixture_package}\""),
+            &format!("package=\"{PEER}\""),
+        )
+        .replace(
+            "android:name=\".",
+            &format!("android:name=\"{fixture_package}."),
+        );
+    anyhow::ensure!(
+        renamed != text,
+        "{}: package not renamed",
+        manifest.display()
+    );
+    std::fs::write(&manifest, renamed)?;
+    apk.build(&src, &work.join("peer-apk"), &[], None, None)
+}
+
+/// The probe: the window draws and is presented, Right Shift reaches the app, then the chord twice; the peer starts while the overlay is up. Each step waits for its own line.
+pub(super) fn drive(
+    proxy: Proxy,
+    app_log: &Path,
+    control: &dyn Fn(&str) -> Result<String>,
+    fixture_package: &str,
+) -> Result<Liveness, Miss> {
     until(&Wait::log(
         "draw",
         "the fixture never drew",
@@ -47,6 +196,50 @@ pub(super) fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         app_log,
         &|t: &str| t.contains(PAINTED_LINE),
     ))?;
+    until(&Wait::log(
+        "usage",
+        "no usage line after the chord painted",
+        ACK_WAIT,
+        app_log,
+        &|t: &str| !readings(t).is_empty(),
+    ))?;
+    // the class keeps the fixture's package ([`peer_apk`])
+    let started = control(&format!("start {PEER}/{fixture_package}.Main"))
+        .map_err(|e| Miss::Wrong(e.to_string()))?;
+    // `ok <am's last line>` (atld `am_start`)
+    if !started.starts_with("ok") {
+        return Err(Miss::Wrong(format!(
+            "atld refused the peer's start: {started}"
+        )));
+    }
+    // the peer's window takes the keyboard focus as it maps, which can be after its RAM shows: wait for both
+    until(&Wait::log(
+        "peer",
+        "the peer's RAM never reached the all scope, or its window never took the focus",
+        ACK_WAIT,
+        app_log,
+        &|t: &str| {
+            let rs = readings(t);
+            t.contains(FOCUS_LOST) && rs.len() >= 2 && peer_scope(&rs).is_ok()
+        },
+    ))?;
+    proxy.inject_keyboard_enter().map_err(|e| e.to_string())?;
+    until(&Wait::log(
+        "refocus",
+        "the window never took the keyboard focus back",
+        ACK_WAIT,
+        app_log,
+        &|t: &str| {
+            t.split_once(FOCUS_LOST)
+                .is_some_and(|(_, after)| after.contains(FOCUS_GAINED))
+        },
+    ))?;
+    // the leave released Right Shift: press it again
+    for pressed in [false, true] {
+        proxy
+            .inject_key(SHIFT_RIGHT, pressed)
+            .map_err(|e| e.to_string())?;
+    }
     chord(&proxy)?;
     until(&Wait::log(
         "cleared",
@@ -68,7 +261,7 @@ fn chord(proxy: &Proxy) -> Result<(), Miss> {
     Ok(())
 }
 
-/// The sub-gate `overlay`: the first chord painted, the second cleared, in that order; the app saw Right Shift and no F12.
+/// The sub-gates `overlay` (the first chord painted, the second cleared, in that order; the app saw Right Shift and no F12), `scopes` (`all` >= `app` and `atld`) and `peer` (the second app's RAM lands in `all`, not `app`).
 pub(super) fn checks(app: &str) -> Vec<Sub> {
     let verdict = match (app.find(PAINTED_LINE), app.find(CLEARED_LINE)) {
         (None, _) => Err("no `first painted overlay` in the app log".to_owned()),
@@ -80,7 +273,12 @@ pub(super) fn checks(app: &str) -> Vec<Sub> {
         _ if app.contains(F12_LINE) => Err("the app got the chord's F12 (`key 142`)".to_owned()),
         _ => Ok("painted, then cleared; the app saw Right Shift and no F12".to_owned()),
     };
-    vec![("overlay", verdict)]
+    let rs = readings(app);
+    vec![
+        ("overlay", verdict),
+        ("scopes", scopes_hold(&rs)),
+        ("peer", peer_scope(&rs)),
+    ]
 }
 
 #[cfg(test)]
@@ -106,6 +304,62 @@ mod tests {
         let log = "key 60 down\ndiag: first cleared overlay 1 at=1.000\ndiag: first painted overlay 1 at=2.000\n";
         let v = checks(log);
         assert!(v[0].1.is_err(), "{:?}", v[0].1);
+    }
+
+    /// One usage line: app and atld fixed, `all` RAM as given.
+    fn usage(app_ram: i64, all_ram: i64) -> String {
+        format!(
+            "diag: overlay usage app cpu=0.010 ram={app_ram} | atld cpu=0.020 ram=50 | all cpu=0.500 ram={all_ram}\n"
+        )
+    }
+
+    #[test]
+    fn scopes_pass_when_all_holds() {
+        let v = checks(&format!("{}{}", usage(100, 200), usage(101, 310)));
+        assert!(v[1].1.is_ok(), "{:?}", v[1].1);
+    }
+
+    #[test]
+    fn all_below_app_fails_the_scopes_check() {
+        let v = checks(&format!("{}{}", usage(100, 200), usage(100, 90)));
+        assert!(v[1].1.is_err(), "{:?}", v[1].1);
+    }
+
+    #[test]
+    fn unreadable_usage_line_fails_the_scopes_check() {
+        let v = checks(&format!(
+            "{}diag: overlay usage app cpu=x ram=100 | atld cpu=0.020 ram=50 | all cpu=0.500 ram=200\n",
+            usage(100, 200)
+        ));
+        assert!(v[1].1.is_err(), "{:?}", v[1].1);
+    }
+
+    #[test]
+    fn waiting_rate_is_not_a_failure() {
+        let v = checks(&format!(
+            "diag: overlay usage app cpu=- ram=100 | atld cpu=- ram=50 | all cpu=- ram=200\n{}",
+            usage(100, 310)
+        ));
+        assert!(v[1].1.is_ok(), "{:?}", v[1].1);
+    }
+
+    /// A refused peer start: only the run's own drift (the numbers of the run that passed on it).
+    #[test]
+    fn drift_without_the_peer_fails_the_peer_check() {
+        let v = checks(&format!("{}{}", usage(271, 646), usage(281, 692)));
+        assert!(v[2].1.is_err(), "{:?}", v[2].1);
+    }
+
+    #[test]
+    fn peer_rise_in_all_passes() {
+        let v = checks(&format!("{}{}", usage(100, 200), usage(101, 310)));
+        assert!(v[2].1.is_ok(), "{:?}", v[2].1);
+    }
+
+    #[test]
+    fn peer_rise_in_app_fails() {
+        let v = checks(&format!("{}{}", usage(100, 200), usage(290, 310)));
+        assert!(v[2].1.is_err(), "{:?}", v[2].1);
     }
 
     #[test]

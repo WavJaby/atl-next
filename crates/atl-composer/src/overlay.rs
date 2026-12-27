@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop debug overlay (req:92, plan debug-overlay.md S2 to S5): fps, render size against the window, the window's scale, the refused frames, the app's cpu, memory and gpu use, the path the GLES driver renders on, and the sensors in use, drawn by the window outside the app's surfaces (`Window::set_overlay`).
-//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`], of the driver's last report (atl-egl-host report.rs), of the window's last painted import tiers and of the services' last sensor answer and its age; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
+//! The rows are a function of the last closed [`Second`] and its age, of the services' last usage [`Report`] and its age, of the driver's last report (atl-egl-host report.rs), of the window's last painted import tiers and of the services' last sensor answer and its age; ui_window.rs owns the window, the time, the refresh and the asks.
 //! The chord (Right Shift + F12) is recognised here, in the input thread, and swallowed before dispatch.
 
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
 use crate::tilt::SharedTilt;
-use crate::usage::{self, Baselines, Gpu, Rate, Reading, Usage};
+use atl_services_types::usage::{Gpu, Rate, Report, Scope};
 
 /// The chord's key: F12 (`KEY_F12`, input-event-codes.h). With the modifier its press, repeats and release are swallowed; without it F12 is the app's (capture.rs's foreign probe presses it).
 /// MangoHud's default toggle is Shift_R+F12 [recall], so the keys a Linux player knows (manager D1, 2026-12-20).
@@ -94,70 +94,99 @@ pub struct Closed {
     pub at: Instant,
 }
 
-/// The rows at `now` for a window of content scale `scale`, from the last closed window (None: none closed yet) and the last usage reading.
+/// The rows at `now` for a window of content scale `scale`, from the last closed window (None: none closed yet) and the usage.
 /// The scale is dpi / DENSITY_DEFAULT (start.rs `window_scale`), so the dpi row is the scale back in dpi.
 pub fn rows_at(last: Option<&Closed>, now: Instant, scale: f64, usage: &Usage) -> Vec<OverlayRow> {
     let mut rows = match last {
         None => vec![row("fps", "waiting for frames".to_owned())],
         Some(closed) => frame_rows(closed, now, scale),
     };
-    rows.extend(usage_rows(usage));
+    rows.extend(usage_rows(usage, now));
     rows
 }
 
 const WAITING: &str = "waiting for a sample";
-const GONE: &str = "n/a (process gone)";
 const REFUSED: &str = "n/a (counter went back)";
+/// The age at which an unanswered usage ask is reported instead of the last report: two refresh periods.
+const USAGE_AGE: Duration = Duration::from_nanos(PERIOD_NS * 2);
 
-/// The usage rows (usage.rs): cpu, memory, gpu. A `n/a` names its reason; a GPU engine that did not move is left out, and nothing moved reads `idle`.
-fn usage_rows(usage: &Usage) -> Vec<OverlayRow> {
-    let (cpu, memory, gpu) = match usage {
-        Usage::Waiting => (WAITING.to_owned(), WAITING.to_owned(), WAITING.to_owned()),
-        Usage::Gone => (GONE.to_owned(), GONE.to_owned(), GONE.to_owned()),
-        Usage::Read {
-            cpu,
-            rss_bytes,
-            gpu,
-        } => (
-            cpu_text(*cpu),
-            format!("{} MiB RSS", rss_bytes >> 20),
-            gpu_text(gpu),
-        ),
+/// What the services last answered about the run's use: nothing yet, a report (None: atld has not read yet), or why they did not.
+#[derive(Debug, Default, Clone)]
+pub struct Usage {
+    answer: Option<Result<Option<Report>, String>>,
+    since: Option<Instant>,
+}
+
+/// One row per scope (atl-services-types `usage`): the asking app, atld, the whole run. A `n/a` names its reason.
+fn usage_rows(usage: &Usage, now: Instant) -> Vec<OverlayRow> {
+    let stale = usage
+        .since
+        .is_some_and(|at| now.saturating_duration_since(at) >= USAGE_AGE);
+    let why = match &usage.answer {
+        _ if stale => "n/a (no answer from the services)".to_owned(),
+        None | Some(Ok(None)) => WAITING.to_owned(),
+        Some(Err(e)) => format!("n/a ({e})"),
+        Some(Ok(Some(r))) => {
+            return vec![
+                row("app", scope_text(&r.app, r.cores)),
+                row("atld", scope_text(&r.atld, r.cores)),
+                row("all", scope_text(&r.all, r.cores)),
+            ];
+        }
     };
-    vec![row("cpu", cpu), row("memory", memory), row("gpu", gpu)]
+    vec![row("usage", why)]
 }
 
-fn cpu_text(rate: Rate) -> String {
-    match rate {
-        Rate::Pct(p) => format!("{p:.0}% of one core"),
-        Rate::Waiting => WAITING.to_owned(),
-        Rate::Refused => REFUSED.to_owned(),
-    }
+/// `cpu 1.1/4 cores | 803 MiB | vram 210 MiB | gfx 40%`: cores in use of the machine's, two digits below 0.1.
+fn scope_text(s: &Scope, cores: u32) -> String {
+    let cpu = match s.cpu {
+        Rate::Pct(p) if p > 0.0 && p < 10.0 => format!("cpu {:.2}/{cores} cores", p / 100.0),
+        Rate::Pct(p) => format!("cpu {:.1}/{cores} cores", p / 100.0),
+        Rate::Waiting => "cpu ...".to_owned(),
+        Rate::Refused => format!("cpu {REFUSED}"),
+    };
+    let vram = match (s.vram_bytes, &s.gpu) {
+        (Some(bytes), _) => format!("vram {} MiB", bytes >> 20),
+        (None, Gpu::NoFd) => "vram n/a".to_owned(),
+        (None, _) => "vram n/a (no VRAM region)".to_owned(),
+    };
+    format!(
+        "{cpu} | {} MiB | {vram} | {}",
+        s.ram_bytes >> 20,
+        gpu_text(&s.gpu)
+    )
 }
 
+/// The log form of a scope: `cpu=<cores>` (`-` without a rate) and `ram=<MiB>`, the numbers the overlay shows.
+fn scope_log(s: &Scope) -> String {
+    let cpu = match s.cpu {
+        Rate::Pct(p) => format!("{:.3}", p / 100.0),
+        Rate::Waiting | Rate::Refused => "-".to_owned(),
+    };
+    format!("cpu={cpu} ram={}", s.ram_bytes >> 20)
+}
+
+/// The busiest engine of the scope.
 fn gpu_text(gpu: &Gpu) -> String {
     match gpu {
-        Gpu::NoFd => "n/a (no DRM fdinfo in this process)".to_owned(),
-        Gpu::NoEngines => "n/a (no drm-engine keys with a client id)".to_owned(),
+        Gpu::NoFd => "gpu n/a (no DRM fdinfo)".to_owned(),
+        Gpu::NoEngines => "gpu n/a (no drm-engine keys)".to_owned(),
         Gpu::Engines(engines) => {
-            let mut parts = Vec::new();
-            let mut waiting = false;
-            for e in engines {
-                match e.rate {
-                    Rate::Pct(p) if p > 0.0 => {
-                        parts.push(format!("{} {} on {}", e.engine, percent_text(p), e.device));
-                    }
-                    Rate::Pct(_) => {}
-                    Rate::Refused => parts.push(format!("{} {REFUSED} on {}", e.engine, e.device)),
-                    Rate::Waiting => waiting = true,
-                }
-            }
-            if !parts.is_empty() {
-                parts.join(", ")
-            } else if waiting {
-                WAITING.to_owned()
+            let busiest = engines
+                .iter()
+                .filter_map(|e| match e.rate {
+                    Rate::Pct(p) => Some((p, &e.engine)),
+                    _ => None,
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            if engines.iter().any(|e| e.rate == Rate::Refused) {
+                format!("gpu {REFUSED}")
             } else {
-                "idle".to_owned()
+                match busiest {
+                    Some((p, engine)) if p > 0.0 => format!("{engine} {}", percent_text(p)),
+                    Some(_) => "gpu idle".to_owned(),
+                    None => "gpu ...".to_owned(),
+                }
             }
         }
     }
@@ -178,28 +207,64 @@ const NONE_YET: &str = "none yet";
 /// The GLES path, from the driver's report: the API with whether it renders in software, and `GL_RENDERER`; the device; how frames reach the window; the orientation tier when it is the slower one. A fact the driver has not found yet is said so, never guessed.
 fn gl_rows(gl: &Lookup) -> Vec<OverlayRow> {
     match gl {
-        Lookup::NotLoaded => vec![row("renderer", NONE_YET.to_owned())],
+        Lookup::NotLoaded => vec![row("gpu", NONE_YET.to_owned())],
         Lookup::Incompatible => vec![row(
-            "renderer",
+            "gpu",
             "n/a (the GL driver is from another build)".to_owned(),
         )],
         Lookup::Report(r) => driver_rows(r),
     }
 }
 
+/// `GL_RENDERER` cut at its last parenthesis group: the name, and the group's first two items (`radeonsi (polaris12)`; the compiler, DRM and kernel versions that follow are in the log). Without a trailing group, or with nothing before it: the whole string.
+fn renderer_parts(renderer: &str) -> (&str, Option<String>) {
+    let whole = (renderer, None);
+    let Some(body) = renderer.strip_suffix(')') else {
+        return whole;
+    };
+    let mut depth = 0;
+    let open = body.char_indices().rev().find(|&(_, c)| {
+        match c {
+            ')' => depth += 1,
+            '(' if depth == 0 => return true,
+            '(' => depth -= 1,
+            _ => {}
+        }
+        false
+    });
+    let Some((open, _)) = open else {
+        return whole;
+    };
+    let name = body[..open].trim_end();
+    if name.is_empty() {
+        return whole;
+    }
+    let mut items = body[open + 1..].split(", ");
+    let detail = match (items.next(), items.next()) {
+        (Some(first), Some(second)) => format!("{first} ({second})"),
+        (first, _) => first.unwrap_or_default().to_owned(),
+    };
+    (name, Some(detail))
+}
+
 fn driver_rows(r: &DriverReport) -> Vec<OverlayRow> {
     if r.failed() {
-        return vec![row("renderer", "n/a (no host EGL device)".to_owned())];
+        return vec![row("gpu", "n/a (no host EGL device)".to_owned())];
     }
     let Some(name) = r.renderer() else {
-        return vec![row("renderer", NONE_YET.to_owned())];
+        return vec![row("gpu", NONE_YET.to_owned())];
     };
     let kind = if is_software_renderer(name) {
         "software"
     } else {
         "hardware"
     };
-    let mut rows = vec![row("renderer", format!("OpenGL ES ({kind}): {name}"))];
+    let (gpu, detail) = renderer_parts(name);
+    let gles = match detail {
+        Some(detail) => format!("{kind}, {detail}"),
+        None => kind.to_owned(),
+    };
+    let mut rows = vec![row("gpu", gpu.to_owned()), row("gles", gles)];
     if let Some(device) = r.device() {
         rows.push(row("device", device.to_owned()));
     }
@@ -367,12 +432,11 @@ fn row(label: &str, text: String) -> OverlayRow {
     }
 }
 
-/// One window's overlay: its last closed window, the process's usage (usage.rs) with the counters it is measured from, the GL driver's report, the services' sensor answer, and while visible the refresh thread's sender (dropping it stops that thread).
+/// One window's overlay: its last closed window, the services' usage answer, the GL driver's report, the services' sensor answer, and while visible the refresh thread's sender (dropping it stops that thread).
 #[derive(Debug, Default)]
 pub struct Overlay {
     last: Option<Closed>,
     refresh: Option<Sender<()>>,
-    counters: Baselines,
     usage: Usage,
     gl: Lookup,
     sensors: Sensors,
@@ -409,32 +473,42 @@ impl Overlay {
         self.refresh.is_some()
     }
 
-    /// Shows it: `read` takes the baseline readings, `start` makes the refresh thread's sender. A visible overlay is left as it is (no read).
-    pub fn show(
-        &mut self,
-        start: impl FnOnce() -> Sender<()>,
-        read: impl FnOnce() -> (Option<Reading>, Lookup),
-    ) {
+    /// Shows it: `gl` reads the driver's report, `start` makes the refresh thread's sender. A visible overlay is left as it is (no read).
+    pub fn show(&mut self, start: impl FnOnce() -> Sender<()>, gl: impl FnOnce() -> Lookup) {
         if self.refresh.is_none() {
-            let (reading, gl) = read();
-            self.sample(reading.as_ref(), gl);
+            self.record_gl(gl());
             self.sensors.since = Some(Instant::now());
+            self.usage.since = Some(Instant::now());
             self.refresh = Some(start());
         }
     }
 
-    /// Hiding drops the refresh thread and the counters: a shown-again overlay starts from a new baseline.
+    /// Hiding drops the refresh thread and the answers: a shown-again overlay asks anew.
     pub fn hide(&mut self) {
         self.refresh = None;
-        self.counters.clear();
-        self.usage = Usage::Waiting;
+        self.usage = Usage::default();
         self.sensors = Sensors::default();
     }
 
-    /// A reading of the process's counters (None: it is gone), measured against the last one, and the driver's report now.
-    pub fn sample(&mut self, reading: Option<&Reading>, gl: Lookup) {
+    /// The driver's report now.
+    pub fn record_gl(&mut self, gl: Lookup) {
         self.gl = gl;
-        (self.usage, self.counters) = usage::advance(&self.counters, reading);
+    }
+
+    /// The services' usage answer, got at `at`; a report is logged as one `diag: overlay usage` line (the overlay stage reads it).
+    pub fn record_usage(&mut self, answer: Result<Option<Report>, String>, at: Instant) {
+        if let Ok(Some(r)) = &answer {
+            tracing::info!(
+                "diag: overlay usage app {} | atld {} | all {}",
+                scope_log(&r.app),
+                scope_log(&r.atld),
+                scope_log(&r.all)
+            );
+        }
+        self.usage = Usage {
+            answer: Some(answer),
+            since: Some(at),
+        };
     }
 
     /// The rows to draw now; None while hidden.
@@ -476,6 +550,7 @@ pub fn mode() -> OverlayMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atl_services_types::usage::EngineRate;
 
     const MS: u64 = 1_000_000;
 
@@ -573,7 +648,7 @@ mod tests {
             Some(&closed),
             at + Duration::from_millis(100),
             1.0,
-            &Usage::Waiting,
+            &Usage::default(),
         );
         assert_eq!(text(&rows, "fps"), "60 fps");
         assert_eq!(text(&rows, "refused"), "1 of 31");
@@ -595,14 +670,14 @@ mod tests {
             Some(&closed),
             at + Duration::from_millis(1900),
             2.0,
-            &Usage::Waiting,
+            &Usage::default(),
         );
         assert_eq!(text(&young, "fps"), "60 fps");
         let old = rows_at(
             Some(&closed),
             at + Duration::from_millis(2000),
             2.0,
-            &Usage::Waiting,
+            &Usage::default(),
         );
         assert_eq!(text(&old, "fps"), "idle");
         assert_eq!(text(&old, "render"), "1280x720 -> window 1280x720 (1.00x)");
@@ -616,10 +691,7 @@ mod tests {
         let now = Instant::now();
         let mut o = Overlay::default();
         assert_eq!(o.rows(now, 1.0), None, "hidden");
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || (None, Lookup::NotLoaded),
-        );
+        o.show(|| std::sync::mpsc::channel().0, || Lookup::NotLoaded);
         assert!(o.visible());
         let rows = o.rows(now, 1.0).expect("visible");
         assert_eq!(text(&rows, "fps"), "waiting for frames");
@@ -629,116 +701,137 @@ mod tests {
         assert_eq!(o.rows(now, 1.0), None, "hidden again");
     }
 
-    fn usage_read(cpu: Rate, gpu: Gpu) -> Usage {
-        Usage::Read {
+    fn scope(cpu: Rate, ram_mib: u64, vram_mib: Option<u64>, gpu: Gpu) -> Scope {
+        Scope {
             cpu,
-            rss_bytes: 412 * (1 << 20) + 300_000,
+            ram_bytes: ram_mib * (1 << 20) + 300_000,
+            vram_bytes: vram_mib.map(|m| m << 20),
             gpu,
         }
     }
 
-    fn engine(name: &str, rate: Rate) -> usage::EngineRate {
-        usage::EngineRate {
-            device: "0000:03:00.0".to_owned(),
-            engine: name.to_owned(),
-            rate,
+    fn engines(list: &[(&str, Rate)]) -> Gpu {
+        Gpu::Engines(
+            list.iter()
+                .map(|&(engine, rate)| EngineRate {
+                    device: "0000:03:00.0".to_owned(),
+                    engine: engine.to_owned(),
+                    rate,
+                })
+                .collect(),
+        )
+    }
+
+    fn answered(answer: Result<Option<Report>, String>, at: Instant) -> Usage {
+        Usage {
+            answer: Some(answer),
+            since: Some(at),
         }
     }
 
-    /// The three usage rows from hand-set values: 50% of a core, 412 MiB (300 kB over, not counted), gfx 25% on the device; compute 0% is left out.
+    /// One row per scope from hand-set values (300 kB over, not counted); the busiest engine is named; without DRM fdinfo vram and gpu are `n/a` with the reason, never 0.
     #[test]
-    fn usage_rows_show_cpu_memory_and_moved_engines() {
-        let gpu = Gpu::Engines(vec![
-            engine("gfx", Rate::Pct(25.0)),
-            engine("compute", Rate::Pct(0.0)),
-        ]);
-        let rows = usage_rows(&usage_read(Rate::Pct(50.0), gpu));
-        assert_eq!(text(&rows, "cpu"), "50% of one core");
-        assert_eq!(text(&rows, "memory"), "412 MiB RSS");
-        assert_eq!(text(&rows, "gpu"), "gfx 25% on 0000:03:00.0");
-    }
-
-    /// Without DRM usage keys the GPU row is `n/a` with the reason, never 0%.
-    #[test]
-    fn gpu_row_is_na_without_drm_keys() {
-        let rows = usage_rows(&usage_read(Rate::Pct(0.0), Gpu::NoFd));
-        let gpu = text(&rows, "gpu");
-        assert_eq!(gpu, "n/a (no DRM fdinfo in this process)");
-        assert!(!gpu.contains("0%"), "{gpu}");
-        let rows = usage_rows(&usage_read(Rate::Pct(0.0), Gpu::NoEngines));
-        assert!(text(&rows, "gpu").starts_with("n/a ("), "{rows:?}");
-    }
-
-    /// Engines that did not move read `idle`; a client still waiting reads `waiting`; a refused counter reads `n/a`, never 0%.
-    #[test]
-    fn idle_waiting_and_refused_gpu_rows() {
-        let idle = usage_rows(&usage_read(
-            Rate::Pct(0.0),
-            Gpu::Engines(vec![engine("gfx", Rate::Pct(0.0))]),
-        ));
-        assert_eq!(text(&idle, "gpu"), "idle");
-        let waiting = usage_rows(&usage_read(
-            Rate::Pct(0.0),
-            Gpu::Engines(vec![engine("gfx", Rate::Waiting)]),
-        ));
-        assert_eq!(text(&waiting, "gpu"), WAITING);
-        let refused = usage_rows(&usage_read(
-            Rate::Refused,
-            Gpu::Engines(vec![engine("gfx", Rate::Refused)]),
-        ));
-        assert_eq!(text(&refused, "cpu"), REFUSED);
+    fn usage_rows_show_three_scopes() {
+        let now = Instant::now();
+        let gpu = engines(&[("compute", Rate::Pct(0.0)), ("gfx", Rate::Pct(40.0))]);
+        let report = Report {
+            cores: 4,
+            app: scope(Rate::Pct(112.0), 803, Some(210), gpu),
+            atld: scope(Rate::Pct(5.0), 30, None, Gpu::NoFd),
+            all: scope(
+                Rate::Waiting,
+                1500,
+                None,
+                engines(&[("gfx", Rate::Pct(0.0))]),
+            ),
+        };
+        let rows = usage_rows(&answered(Ok(Some(report)), now), now);
         assert_eq!(
-            text(&refused, "gpu"),
-            format!("gfx {REFUSED} on 0000:03:00.0")
+            text(&rows, "app"),
+            "cpu 1.1/4 cores | 803 MiB | vram 210 MiB | gfx 40%"
+        );
+        assert_eq!(
+            text(&rows, "atld"),
+            "cpu 0.05/4 cores | 30 MiB | vram n/a | gpu n/a (no DRM fdinfo)"
+        );
+        assert_eq!(
+            text(&rows, "all"),
+            "cpu ... | 1500 MiB | vram n/a (no VRAM region) | gpu idle"
         );
     }
 
-    /// Before a second reading the rows say so; a gone process says so, with the reason.
+    /// A refused counter reads `n/a`, never 0%.
     #[test]
-    fn waiting_and_gone_usage_rows() {
-        let waiting = usage_rows(&Usage::Waiting);
-        assert_eq!(text(&waiting, "cpu"), WAITING);
-        assert_eq!(text(&waiting, "memory"), WAITING);
-        let gone = usage_rows(&Usage::Gone);
-        assert_eq!(text(&gone, "cpu"), GONE);
-        assert_eq!(text(&gone, "gpu"), GONE);
+    fn a_refused_counter_is_not_a_number() {
+        let s = scope(Rate::Refused, 1, None, engines(&[("gfx", Rate::Refused)]));
+        let line = scope_text(&s, 4);
+        assert!(line.starts_with("cpu n/a (counter went back)"), "{line}");
+        assert!(line.ends_with("gpu n/a (counter went back)"), "{line}");
     }
 
-    /// A reading is taken once per show (the baseline) and never while visible; hidden: no rows, no thread.
+    /// No numbers: waiting before the first reading, the services' refusal, and no answer for two periods (not the old values).
+    #[test]
+    fn usage_without_numbers_says_why() {
+        let t = Instant::now();
+        let usage_of = |u: &Usage, at| text(&usage_rows(u, at), "usage");
+        assert_eq!(usage_of(&Usage::default(), t), WAITING);
+        assert_eq!(usage_of(&answered(Ok(None), t), t), WAITING);
+        assert_eq!(
+            usage_of(&answered(Err("usage: dead".to_owned()), t), t),
+            "n/a (usage: dead)"
+        );
+        assert_eq!(
+            usage_of(&answered(Ok(None), t), t + Duration::from_secs(2)),
+            "n/a (no answer from the services)"
+        );
+    }
+
+    /// The driver is read once per show and never while visible; hidden: no rows.
     #[test]
     fn show_reads_once_then_only_on_samples() {
         let mut o = Overlay::default();
         let mut reads = 0;
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || {
-                reads += 1;
-                (None, Lookup::NotLoaded)
-            },
-        );
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || {
-                reads += 1;
-                (None, Lookup::NotLoaded)
-            },
-        );
+        for _ in 0..2 {
+            o.show(
+                || std::sync::mpsc::channel().0,
+                || {
+                    reads += 1;
+                    Lookup::NotLoaded
+                },
+            );
+        }
         assert_eq!(reads, 1, "a visible overlay is not shown again");
         o.hide();
         assert_eq!(o.rows(Instant::now(), 1.0), None);
     }
 
-    /// The gone process clears the usage rows to `n/a`, not the old values.
+    /// A radeonsi board's string, llvmpipe's and one without parentheses; a parenthesis inside the name is kept.
     #[test]
-    fn a_gone_process_replaces_the_usage_values() {
-        let mut o = Overlay::default();
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || (None, Lookup::NotLoaded),
+    fn renderer_cuts_at_the_last_group() {
+        let parts = |s| {
+            let (name, detail) = renderer_parts(s);
+            (name.to_owned(), detail)
+        };
+        let is = |name: &str, detail: Option<&str>| (name.to_owned(), detail.map(str::to_owned));
+        assert_eq!(
+            parts(
+                "AMD Radeon RX 550 / 550 Series (radeonsi, polaris12, ACO, DRM 3.64, 7.3.11-qilai2)"
+            ),
+            is(
+                "AMD Radeon RX 550 / 550 Series",
+                Some("radeonsi (polaris12)")
+            )
         );
-        o.sample(None, Lookup::NotLoaded);
-        let rows = o.rows(Instant::now(), 1.0).expect("visible");
-        assert_eq!(text(&rows, "memory"), GONE);
+        assert_eq!(
+            parts("llvmpipe (LLVM 19.1.7, 256 bits)"),
+            is("llvmpipe", Some("LLVM 19.1.7 (256 bits)"))
+        );
+        assert_eq!(
+            parts("Mesa Intel(R) UHD Graphics 620 (KBL GT2)"),
+            is("Mesa Intel(R) UHD Graphics 620", Some("KBL GT2"))
+        );
+        assert_eq!(parts("Mali-G610"), is("Mali-G610", None));
+        assert_eq!(parts("(odd)"), is("(odd)", None));
     }
 
     fn driver(set: impl FnOnce(&mut DriverReport)) -> Lookup {
@@ -758,14 +851,14 @@ mod tests {
     /// Nothing drawn yet reads `none yet`, the driver loaded or not; no host EGL device says so.
     #[test]
     fn gl_rows_before_a_context() {
-        assert_eq!(lines(&Lookup::NotLoaded), ["renderer: none yet"]);
+        assert_eq!(lines(&Lookup::NotLoaded), ["gpu: none yet"]);
         assert_eq!(
             lines(&driver(|r| r.set_device("/dev/dri/renderD128"))),
-            ["renderer: none yet"]
+            ["gpu: none yet"]
         );
         assert_eq!(
             lines(&driver(DriverReport::set_failed)),
-            ["renderer: n/a (no host EGL device)"]
+            ["gpu: n/a (no host EGL device)"]
         );
     }
 
@@ -781,7 +874,8 @@ mod tests {
         assert_eq!(
             lines(&gl),
             [
-                "renderer: OpenGL ES (hardware): D3D12 (NVIDIA GeForce GTX 1080 Ti)",
+                "gpu: D3D12",
+                "gles: hardware, NVIDIA GeForce GTX 1080 Ti",
                 "device: /dev/dri/renderD128",
                 "buffer: GPU import",
             ]
@@ -806,7 +900,8 @@ mod tests {
         assert_eq!(
             lines(&gl),
             [
-                "renderer: OpenGL ES (software): llvmpipe (LLVM 19.1.7, 256 bits)",
+                "gpu: llvmpipe",
+                "gles: software, LLVM 19.1.7 (256 bits)",
                 "device: software",
                 "buffer: readback (cannot import), read 2.5 ms/frame",
                 "orientation: blit (host lacks X)",
@@ -818,24 +913,10 @@ mod tests {
     #[test]
     fn gl_rows_follow_the_usage_rows() {
         let mut o = Overlay::default();
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || (None, Lookup::NotLoaded),
-        );
+        o.show(|| std::sync::mpsc::channel().0, || Lookup::NotLoaded);
         let rows = o.rows(Instant::now(), 1.0).expect("visible");
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "fps",
-                "cpu",
-                "memory",
-                "gpu",
-                "renderer",
-                "gtk import",
-                "sensors"
-            ]
-        );
+        assert_eq!(labels, ["fps", "usage", "gpu", "gtk import", "sensors"]);
     }
 
     /// Each tier's wording, a count only past one buffer, the slowest tier first (expectations written by hand).
@@ -951,13 +1032,9 @@ mod tests {
     fn sensor_rows_say_why_there_is_no_answer() {
         let at = Instant::now();
         let mut o = Overlay::default();
-        o.show(
-            || std::sync::mpsc::channel().0,
-            || (None, Lookup::NotLoaded),
-        );
+        o.show(|| std::sync::mpsc::channel().0, || Lookup::NotLoaded);
         let sensors = |o: &Overlay, now| {
             let rows = o.rows(now, 1.0).expect("visible");
-            assert_eq!(text(&rows, "cpu"), "n/a (process gone)");
             text(&rows, "sensors")
         };
         assert_eq!(sensors(&o, Instant::now()), "waiting for a sample");

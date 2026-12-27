@@ -35,6 +35,9 @@ pub const GET_DISPLAY: u32 = 8;
 pub const TASK_HANDLE: u32 = 9;
 /// The transaction a compositor's debug overlay sends once per refresh while shown: no arguments. Reply: the services' sensors as [`encode_sensor_status`] writes them (String16). Any caller: what an app reads through SensorManager, plus the rate and period of the session's use.
 pub const SENSOR_STATUS: u32 = 10;
+/// The transaction a compositor's debug overlay sends once per refresh while shown: no arguments. Reply: the run's use as the caller's app sees it, a [`crate::usage::Report`] as JSON (String16), `null` before atld's first reading. The caller's pid names the app.
+/// Any caller: the registry cannot know whether an overlay is shown; atld reads only when asked.
+pub const USAGE: u32 = 11;
 /// The system property holding the headless pointer script (atld `--headless-pointer`, parsed by atl-composer `input::parse_script`), delivered to the app with its other environment. Unset: no input thread; the window handoff still works.
 pub const POINTER_PROPERTY: &str = "ro.atl.headless.pointer";
 /// The system property selecting an app process's UI mode (atld `--ui`): `gtk` presents the compositor's scenes into a GTK window of the process, on its main thread (atl-app-launcher lib.rs `start_ui`, atl-composer). Unset: headless.

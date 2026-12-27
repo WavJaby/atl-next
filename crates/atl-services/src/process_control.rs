@@ -22,6 +22,12 @@ pub trait ProcessControl: Send + Sync {
     fn in_use(&self, holder: Option<&str>) -> io::Result<()>;
 }
 
+/// The run's use as atld reads it (atl-services-types `usage`), for the debug overlay.
+pub trait UsageMeter: Send + Sync {
+    /// The report's JSON as the app of process `pid` sees it.
+    fn usage(&self, pid: i32) -> io::Result<String>;
+}
+
 /// The data root as StorageStatsService asks it: the services are sandboxed without `apps/`, so atld measures (installd's role).
 pub trait DiskMeter: Send + Sync {
     /// (size, free) bytes of the data root filesystem.
@@ -268,6 +274,16 @@ impl ControlSocket {
 
     fn call(&self, request: &Request) -> io::Result<Response> {
         self.client.call(request)
+    }
+}
+
+impl UsageMeter for ControlSocket {
+    fn usage(&self, pid: i32) -> io::Result<String> {
+        match self.call(&Request::Usage { pid })? {
+            Response::Usage { report } => Ok(report),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("usage answered {other:?}"))),
+        }
     }
 }
 

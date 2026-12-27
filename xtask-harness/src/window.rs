@@ -436,8 +436,8 @@ impl Stage {
             | Stage::Title
             | Stage::Opening
             | Stage::Splash
-            | Stage::IdleInhibit
-            | Stage::Overlay => GTK_WINDOW_MS,
+            | Stage::IdleInhibit => GTK_WINDOW_MS,
+            Stage::Overlay => overlay::WINDOW_MS,
             Stage::Dialog => DIALOG_WINDOW_MS,
             Stage::Popups => POPUPS_WINDOW_MS,
             Stage::SlowDisplay => slow_display::WINDOW_MS,
@@ -3317,11 +3317,18 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     // the test app's uid: the run's only package's, as the allocator hands it out
     let app_uid = rt.first_app_uid();
+    // the overlay stage's peer: a second app whose RAM must land in the `all` scope only (overlay.rs)
+    let mut packages = vec![Package::base(apk)];
+    if matches!(args.stage, Stage::Overlay) {
+        packages.push(Package::base(overlay::peer_apk(
+            &rt.apk, &fixture, &m.name, &work,
+        )?));
+    }
     let run = Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
         launch: Some(m.name.clone()),
-        packages: vec![Package::base(apk)],
+        packages,
         shell: None,
         log_tags: args.log_tags.clone(),
     };
@@ -3590,6 +3597,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
         let seen = Arc::clone(&app_ids);
         let titles_seen = Arc::clone(&titles);
         let relaunch = (run.root.clone(), format!("{package}/{activity}"));
+        let overlay_root = run.root.clone();
+        let overlay_package = package.to_owned();
         let user_resize = args.user_resize;
         std::thread::spawn(move || match (stage, outputs, fake_ime) {
             (Stage::Gtk | Stage::Hwui | Stage::Portrait | Stage::Tiled, _, _) => {
@@ -3674,7 +3683,12 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
             (Stage::AppId, _, _) => drive_app_id(p, &log, &seen),
-            (Stage::Overlay, _, _) => overlay::drive(p, &log),
+            (Stage::Overlay, _, _) => overlay::drive(
+                p,
+                &log,
+                &|c: &str| crate::atld_run::control_at(&overlay_root, c),
+                &overlay_package,
+            ),
             (Stage::Title, _, _) => drive_title(p, &log, &titles_seen),
             (Stage::AuxProcess, _, _) => aux_process::drive(p, &log),
             (Stage::Splash, _, _) => splash::drive(p, &log, &dying_log, &atld_log),

@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 use atl_services_types::compositor_registry::{
     DESCRIPTOR, DESKTOP_INPUT_PROPERTY, DesktopInput, GET_DISPLAY, KEY_MAP, OVERLAY_PROPERTY,
     OverlayMode, POINTER_PROPERTY, REGISTER, SENSOR_STATUS, SERVICE, SURFACE_FLINGER,
-    SURFACE_FLINGER_AIDL, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, decode_sensor_status,
+    SURFACE_FLINGER_AIDL, SensorStatus, Splash, TASK_HANDLE, TASK_INFO, USAGE,
+    decode_sensor_status,
 };
 use atl_services_types::display_model::{DENSITY_DEFAULT, DisplayModel};
+use atl_services_types::usage::Report;
 use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCode};
 use binder::{Interface, SpIBinder, StatusCode, Strong, declare_binder_interface};
 
@@ -105,6 +107,18 @@ pub(crate) fn sensor_status() -> Result<Vec<SensorStatus>, String> {
         .map_err(|e| format!("sensor status: {e}"))?;
     let arg: String = reply.read().map_err(|e| format!("sensor status: {e}"))?;
     decode_sensor_status(&arg)
+}
+
+/// The USAGE transaction: the run's use as this app sees it (compositor_registry.rs), for the debug overlay; None before atld's first reading.
+pub(crate) fn usage() -> Result<Option<Report>, String> {
+    let proxy = registry()?;
+    let binder = proxy.as_binder();
+    let data = binder.prepare_transact().map_err(|e| e.to_string())?;
+    let reply = binder
+        .submit_transact(USAGE, data, 0)
+        .map_err(|e| format!("usage: {e}"))?;
+    let json: String = reply.read().map_err(|e| format!("usage: {e}"))?;
+    Report::parse(&json)
 }
 
 /// The Task a window opens for: what TASK_INFO answers for the launch Task, with the starting window to show.

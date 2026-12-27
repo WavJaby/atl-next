@@ -392,6 +392,7 @@ const WL_SEAT_GET_POINTER: u16 = 0;
 const WL_SEAT_GET_KEYBOARD: u16 = 1;
 const WL_SEAT_GET_TOUCH: u16 = 2;
 const WL_KEYBOARD_KEY: u16 = 3;
+const WL_KEYBOARD_ENTER: u16 = 1;
 /// `wl_seat.capabilities(caps)`, event 0; the touch bit (wayland.xml `wl_seat.capability`).
 const WL_SEAT_CAPABILITIES: u16 = 0;
 const SEAT_CAP_TOUCH: u32 = 4;
@@ -831,6 +832,9 @@ enum Injection {
         pressed: bool,
         time_ms: u32,
     },
+    KeyboardEnter {
+        time_ms: u32,
+    },
     Configure {
         width: i32,
         height: i32,
@@ -1074,6 +1078,13 @@ impl Proxy {
         })
     }
 
+    /// Queues `wl_keyboard.enter` (no keys held) of the window surface: the client takes keys again after another window of the run took the compositor's focus, which sent it `leave`.
+    pub fn inject_keyboard_enter(&self) -> Result<()> {
+        self.queue(Injection::KeyboardEnter {
+            time_ms: input_time_ms(),
+        })
+    }
+
     /// Queues an xdg-shell configure of the window: `xdg_toplevel.configure(width, height, states)`, then `xdg_surface.configure(serial)`, the order a compositor sends them.
     /// `states` join `activated` in the array; a configure is the window's whole state, so one without `states` clears the others (`[]` = focused, no other state). Values: [`XDG_STATE_MAXIMIZED`], [`XDG_STATE_SUSPENDED`].
     /// The client's `ack_configure(serial)` comes back as [`Event::Acked`] but is not forwarded: the compositor never sent that serial, and it would drop the client for it (`client_to_server`). Inject after the first [`Event::Acked`], as [`Proxy::inject_pointer`]: nothing is written before the window exists.
@@ -1100,7 +1111,10 @@ impl Proxy {
     fn queue(&self, item: Injection) -> Result<()> {
         let input = matches!(
             item,
-            Injection::Pointer { .. } | Injection::Touch { .. } | Injection::Key { .. }
+            Injection::Pointer { .. }
+                | Injection::Touch { .. }
+                | Injection::Key { .. }
+                | Injection::KeyboardEnter { .. }
         );
         if input && self.drop_input.load(Ordering::Relaxed) {
             return Ok(());
@@ -1770,6 +1784,20 @@ fn server_to_client(
                     ),
                     None => {
                         eprintln!("wayland proxy: key {code} dropped, the client has no keyboard");
+                        continue;
+                    }
+                },
+                Injection::KeyboardEnter { time_ms } => match (keyboard, surface) {
+                    // serial = timestamp; the keys array is empty
+                    (Some(keyboard), Some(surface)) => event(
+                        keyboard,
+                        WL_KEYBOARD_ENTER,
+                        &[time_ms.to_ne_bytes(), surface.to_ne_bytes(), [0; 4]].concat(),
+                    ),
+                    _ => {
+                        eprintln!(
+                            "wayland proxy: keyboard enter dropped, the client has no keyboard and window surface yet"
+                        );
                         continue;
                     }
                 },
