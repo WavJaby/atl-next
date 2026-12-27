@@ -489,7 +489,8 @@ fn down_body(d: &DownSlot, host: &mut AtlLanes) {
     // break `down_noenv` (qemu-jni gate, checks o, m and x): the kind is not read, so the guest gets the host's env or vm
     #[cfg(atl_nb_down_noenv)]
     let _ = d.kind;
-    super::qemu::call_down(d.target, &mut guest);
+    let stack = guest.stack;
+    super::qemu::call_down(d.target, &mut guest, &stack);
     if let Some(h) = scoped {
         super::handles::release(h);
     }

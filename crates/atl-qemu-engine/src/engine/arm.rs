@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! arm-linux-user (arm32 guests, phase 4): the guest registers, AAPCS32 guest calls and the command line of the engine `.so`, core registers only.
-//! Lanes (engine ABI 4.0): r0..r3 = `regs[0..4]` (zero-extended), the stack arguments = `stack[0..16]`, one 32-bit word each at sp + 4i; answer r0 / r1 in `ret` (a 64-bit result's pair). No fp lane: Android armeabi-v7a is softfp, FP values travel in core registers.
+//! Lanes: r0..r3 = `regs[0..4]` (zero-extended), a stack argument one 32-bit word at sp + 4i (a trap's: `stack[0..16]`; a call's: its own slice, any count); answer r0 / r1 in `ret` (a 64-bit result's pair). No fp lane: Android armeabi-v7a is softfp, FP values travel in core registers.
 
-use atl_engine_api::{AtlLanes, LANE_STACK};
+use atl_engine_api::AtlLanes;
 
 use super::{Env, Guest, ret_stub};
 
@@ -35,8 +35,6 @@ pub(super) type StackWord = u32;
 const WORD: u64 = size_of::<StackWord>() as u64;
 /// AAPCS32 core argument registers r0..r3.
 const ARG_REGS: usize = 4;
-/// Stack slots of the lanes' window this target reads and writes: all of it (16 words = 64 bytes of stack arguments).
-const STACK_SLOTS: usize = LANE_STACK;
 
 impl Guest {
     /// The Linux syscall numbers of this ABI that [`crate::trap`] answers itself.
@@ -94,7 +92,7 @@ impl Guest {
         std::array::from_fn(|i| if i < ARG_REGS { self.arg(i) } else { 0 })
     }
 
-    /// The engine ABI lanes of a CALL or binding trap whose argument registers are `args` (r0..r3 in `args[0..4]`): `regs[0..4]`, the [`STACK_SLOTS`] words at sp in `stack` (a word past the guest's mapped memory is 0), no fp lane (softfp).
+    /// The engine ABI lanes of a CALL or binding trap whose argument registers are `args` (r0..r3 in `args[0..4]`): `regs[0..4]`, the window's words at sp in `stack` (a word past the guest's mapped memory is 0), no fp lane (softfp).
     #[cfg_attr(
         not(feature = "engine-so"),
         allow(dead_code, reason = "the C ABI's trap only")
@@ -135,8 +133,8 @@ impl Guest {
         self.set_reg(TPIDRURO, v);
     }
 
-    /// Calls guest function `f` (bit 0 set = Thumb, the interworking address the guest's own `blx` takes) with `lanes` on thread pointer `tp`: r0..r3 from `regs[0..4]`, the [`STACK_SLOTS`] words at the callee's sp from `stack` (low 32 bits each). Answers r0 / r1 in `ret`; returns the thread pointer the call returned with. Nested as on aarch64; the whole CPU state is saved and restored around the call.
-    pub fn call_lanes(&self, tp: u64, f: u64, lanes: &mut AtlLanes) -> u64 {
+    /// Calls guest function `f` (bit 0 set = Thumb, the interworking address the guest's own `blx` takes) with `lanes` on thread pointer `tp`: r0..r3 from `regs[0..4]`, and `stack`, the callee's stack arguments (low 32 bits each), at its sp, which moves down by as many words. Answers r0 / r1 in `ret`; returns the thread pointer the call returned with. Nested as on aarch64; the whole CPU state is saved and restored around the call.
+    pub fn call_lanes(&self, tp: u64, f: u64, lanes: &mut AtlLanes, stack: &[u64]) -> u64 {
         let ret = ret_stub();
         assert!(ret != 0, "no BOOT trap yet: no return stub");
         let saved = self.save();
@@ -145,9 +143,9 @@ impl Guest {
             self.set_r(i, lanes.regs[i] as u32);
         }
         // AAPCS32: sp 8-aligned at a public interface; below the interrupted frame with a margin for a stray store
-        let sp = (self.sp() - 256) & !7;
-        for (i, w) in lanes.stack[..STACK_SLOTS].iter().enumerate() {
-            // SAFETY: sp..sp+64 lies in the CPU's guest stack below the interrupted sp, where the callee's own frame goes too; the host address is mapped (identity).
+        let sp = (self.sp() - 256 - WORD * stack.len() as u64) & !7;
+        for (i, w) in stack.iter().enumerate() {
+            // SAFETY: the words end at or below the margin under the interrupted sp, in the CPU's guest stack, where the callee's own frame goes too; the host address is mapped (identity).
             unsafe {
                 (self.host_addr(sp + WORD * i as u64) as *mut u32).write_unaligned(*w as u32)
             };

@@ -6,15 +6,15 @@
 use core::ffi::{c_char, c_int, c_void};
 
 /// Major version: a host refuses an engine with another major.
-pub const ABI_MAJOR: u32 = 4;
+pub const ABI_MAJOR: u32 = 5;
 /// Minor version: additions only, appended to a struct.
-pub const ABI_MINOR: u32 = 3;
+pub const ABI_MINOR: u32 = 0;
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 16;
 /// `ATL_LANE_FP`: lanes of [`AtlLanes::fp`].
 pub const LANE_FP: usize = 16;
-/// `ATL_LANE_STACK`: lanes of [`AtlLanes::stack`], the stack window.
+/// `ATL_LANE_STACK`: lanes of [`AtlLanes::stack`], a trap's stack window.
 pub const LANE_STACK: usize = 16;
 
 /// `ATL_PROT_READ`.
@@ -56,7 +56,7 @@ pub struct AtlLanes {
     pub regs: [u64; LANE_REGS],
     /// The low 64 bits of the fp argument registers (aarch64 v0..v7; arm softfp none); out: `fp[0]` = the fp result.
     pub fp: [u64; LANE_FP],
-    /// The stack window: one guest stack slot per lane at the callee's sp (aarch64 8 bytes, arm 4).
+    /// A trap's stack window: one guest stack slot per lane at the trapping code's sp (aarch64 8 bytes, arm 4). A call's stack arguments are [`CallExFn`]'s own parameter.
     pub stack: [u64; LANE_STACK],
     /// Out: the integer result registers (aarch64 x0, x1; arm r0, r1).
     pub ret: [u64; 2],
@@ -123,13 +123,15 @@ pub type AttachExFn = unsafe extern "C" fn(
 ) -> c_int;
 /// `atl_engine::detach`.
 pub type DetachFn = unsafe extern "C" fn(engine: *mut AtlEngineHandle, cpu: *mut AtlCpu);
-/// `atl_engine::call_ex`: `tp` in and out; `lanes` in and out (the answer is `ret` and `fp[0]`).
+/// `atl_engine::call_ex`: `tp` in and out; `lanes` in and out (the answer is `ret` and `fp[0]`); `stack` the callee's `stack_words` stack arguments, any count, one guest stack slot each (null allowed when 0).
 pub type CallExFn = unsafe extern "C" fn(
     engine: *mut AtlEngineHandle,
     cpu: *mut AtlCpu,
     tp: *mut u64,
     f: u64,
     lanes: *mut AtlLanes,
+    stack: *const u64,
+    stack_words: u64,
 );
 /// `atl_engine::fault`: `info` is the kernel's `siginfo_t *`, `ucontext` its `ucontext_t *`; true when the engine took the signal. Signal context; may not return (header).
 pub type FaultFn =
@@ -253,6 +255,8 @@ mod tests {
         _: *mut u64,
         _: u64,
         _: *mut AtlLanes,
+        _: *const u64,
+        _: u64,
     ) {
     }
     extern "C" fn fault(_: c_int, _: *mut c_void, _: *mut c_void) -> bool {
@@ -297,29 +301,29 @@ mod tests {
     }
 
     #[test]
-    fn admits_a_full_4_0_engine() {
-        assert_eq!(check_engine_table(&full(4, 0)), Ok(()));
+    fn admits_a_full_5_0_engine() {
+        assert_eq!(check_engine_table(&full(5, 0)), Ok(()));
     }
 
     #[test]
-    fn refuses_a_3_1_engine_naming_the_major() {
-        // a complete 3.1 table (the last 3.x minor) is still another major: 4.0 reshaped `atl_lanes` (guest-neutral banks)
+    fn refuses_a_4_3_engine_naming_the_major() {
+        // a complete 4.3 table (the last 4.x minor) has the same entries, but its `call_ex` takes no stack arguments of its own
         assert_eq!(
-            check_engine_table(&full(3, 1)),
-            Err(format!("engine ABI 3.1 refused, host speaks {}", host()))
+            check_engine_table(&full(4, 3)),
+            Err(format!("engine ABI 4.3 refused, host speaks {}", host()))
         );
     }
 
     #[test]
-    fn refuses_a_4_0_engine_without_fault_by_name() {
+    fn refuses_a_5_0_engine_without_fault_by_name() {
         let table = AtlEngine {
             fault: None,
-            ..full(4, 0)
+            ..full(5, 0)
         };
         assert_eq!(
             check_engine_table(&table),
             Err(format!(
-                "engine ABI 4.0 lacks [fault], host needs {}",
+                "engine ABI 5.0 lacks [fault], host needs {}",
                 host()
             ))
         );

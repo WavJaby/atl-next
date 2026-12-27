@@ -262,7 +262,17 @@ mod refused {
         let mut tp = 0u64;
         let call = table.call_ex.expect("call_ex");
         // SAFETY: engine and cpu are live, on the attaching thread; f is a fixture function that uses no thread pointer.
-        unsafe { call(engine, cpu, &mut tp, f as u64, &mut lanes) };
+        unsafe {
+            call(
+                engine,
+                cpu,
+                &mut tp,
+                f as u64,
+                &mut lanes,
+                std::ptr::null(),
+                0,
+            )
+        };
     }
 
     impl Run {

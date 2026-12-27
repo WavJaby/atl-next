@@ -12,10 +12,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ATL_ENGINE_ABI_MAJOR 4
-#define ATL_ENGINE_ABI_MINOR 3
+#define ATL_ENGINE_ABI_MAJOR 5
+#define ATL_ENGINE_ABI_MINOR 0
 
-/* Lanes per bank of atl_lanes: the widest guest convention's registers (arm r0..r15 / aarch64 x0..x15 cover every argument register), and a stack window of 16 guest stack slots. */
+/* Lanes per bank of atl_lanes: the widest guest convention's registers (arm r0..r15 / aarch64 x0..x15 cover every argument register), and a trap's stack window of 16 guest stack slots. */
 #define ATL_LANE_REGS 16
 #define ATL_LANE_FP 16
 #define ATL_LANE_STACK 16
@@ -42,7 +42,7 @@ typedef struct atl_cpu atl_cpu;       /* opaque, one per attached host thread */
 /* The lanes of a call or trap, guest-neutral: each bank holds one convention's slots in order, zero-extended to 64 bits, unused lanes 0. Which lanes a guest uses is its calling convention's, not the ABI's:
  * regs: the integer argument registers (aarch64 AAPCS64 x0..x7; arm AAPCS32 r0..r3).
  * fp: the low 64 bits of the fp argument registers (aarch64 v0..v7; arm softfp none: fp values travel in regs and stack); out, fp[0] is the fp result (aarch64 v0).
- * stack: the stack window, the argument slots at the callee's sp, one guest stack slot per lane (aarch64 8 bytes, arm 4 bytes); a slot past the guest's mapped memory reads 0. aarch64 reads and writes stack[0..8], arm stack[0..16].
+ * stack: a trap's stack window, the argument slots at the trapping code's sp, one guest stack slot per lane (aarch64 8 bytes, arm 4 bytes); a slot past the guest's mapped memory reads 0. Unused by call_ex, whose stack arguments have their own parameter.
  * ret: out, the integer result registers (aarch64 x0, x1; arm r0, r1: a 64-bit or softfp double result is the pair). The answer of a call or trap is ret and fp[0]. */
 typedef struct atl_lanes {
     uint64_t regs[ATL_LANE_REGS];
@@ -80,8 +80,8 @@ typedef struct atl_engine {
     /* Gives the calling thread its guest CPU (a copy of the boot CPU, as clone makes one) on a sized guest stack: stack in (size, guard; 0 = default) and out (base, len). */
     int (*attach_ex)(atl_engine_handle *engine, atl_stack *stack, atl_cpu **out);
     void (*detach)(atl_engine_handle *engine, atl_cpu *cpu);
-    /* Runs guest f(lanes) on cpu; *tp is the thread pointer in and out. lanes in and out: regs, fp and stack are the callee's arguments (stack at the callee's sp, below the interrupted sp); the answer is lanes->ret and lanes->fp[0]. */
-    void (*call_ex)(atl_engine_handle *engine, atl_cpu *cpu, uint64_t *tp, uint64_t f, atl_lanes *lanes);
+    /* Runs guest f on cpu; *tp is the thread pointer in and out. lanes in and out: regs and fp are the callee's register arguments; the answer is lanes->ret and lanes->fp[0]. stack: the callee's stack_words stack arguments, any count, one guest stack slot each (aarch64 8 bytes, arm the low 4), written in order from the callee's sp, which lies that far below the interrupted sp; read only before the guest runs, NULL allowed when stack_words is 0. */
+    void (*call_ex)(atl_engine_handle *engine, atl_cpu *cpu, uint64_t *tp, uint64_t f, atl_lanes *lanes, const uint64_t *stack, uint64_t stack_words);
     /* The engine's part of a host SIGSEGV / SIGBUS handler, for a special handler in front of the process's user action (ART sigchain via NativeBridge getSignalHandler). info is the kernel's siginfo_t *, ucontext its ucontext_t *. True: the engine took the signal (a guest fault, delivered to the guest; or the translator's own fatal exit). False: not the engine's, pass it on. Signal context, on the thread that took the signal, with every signal blocked; may not return (it longjmps into the guest CPU loop), so the caller registers it as no-return (sigchain SIGCHAIN_ALLOW_NORETURN). False before create has booted. */
     bool (*fault)(int sig, void *info, void *ucontext);
     /* From inside a CALL or BIND trap callback, on the trapping thread: when the innermost trap of this thread returns, the guest call it interrupted (the innermost call_ex on this thread's CPU) ends at once with the trap's answer as its answer, instead of resuming the trapping guest code. For a thread-exit call that never returns to its guest caller (bionic pthread_exit). 0, or -EINVAL when no trap of this thread is running. */

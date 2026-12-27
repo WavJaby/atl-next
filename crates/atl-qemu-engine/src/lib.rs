@@ -395,15 +395,23 @@ mod capi {
         tp: *mut u64,
         f: u64,
         lanes: *mut AtlLanes,
+        stack: *const u64,
+        stack_words: u64,
     ) {
         if !is_engine(engine) || cpu.is_null() || tp.is_null() || lanes.is_null() {
             fail("call_ex: not this process's engine, or no CPU, thread pointer or lanes");
         }
+        let stack = match stack_words {
+            0 => &[][..],
+            _ if stack.is_null() => fail("call_ex: stack words without a stack"),
+            // SAFETY: the caller's `stack_words` readable words, which nothing writes while this call reads them (the ABI).
+            n => unsafe { std::slice::from_raw_parts(stack, n as usize) },
+        };
         // SAFETY: cpu came from attach and lives until detach, on this thread (the ABI).
         let cpu = unsafe { &*cpu.cast::<Cpu>() };
         // SAFETY: lanes is a live AtlLanes that the call reads and answers, and tp is writable (the ABI).
         let (lanes, t) = unsafe { (&mut *lanes, *tp) };
-        let tp_out = cpu.guest().call_lanes(t, f, lanes);
+        let tp_out = cpu.guest().call_lanes(t, f, lanes, stack);
         // SAFETY: tp is writable (the ABI).
         unsafe { *tp = tp_out };
     }
