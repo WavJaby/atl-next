@@ -20,7 +20,9 @@ use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCo
 use binder::{Interface, SpIBinder, StatusCode, Strong, declare_binder_interface};
 
 use atl_compositor::model::CompositorConfig;
-use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, Ui, WindowAttributes};
+use atl_platform_ui::{
+    DisplayInvoker, LooperPoster, PhysSize, PlatformUi, Scale, Ui, WindowAttributes,
+};
 
 use crate::host::{Composer, ComposerConfig, Presenter, VmHost};
 use crate::input::{self, InputSender, Message};

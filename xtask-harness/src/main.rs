@@ -62,6 +62,7 @@ mod nested_wayland;
 mod observe;
 mod parcel;
 mod platform_ui;
+mod priority;
 mod provider;
 mod qemu_a64int;
 mod qemu_abi;
@@ -251,6 +252,8 @@ enum Test {
     App(app::Args),
     /// The A1a audio gate (xtask-harness/testdata/audio): AudioSystem's session ids, AudioTrack's minimum buffer and a track's player id, served by atl-audioflinger in the app process (audio_app.rs).
     AudioApp(audio_app::Args),
+    /// The thread tiers on a running app (xtask-harness/testdata/priority): every thread's nice in front, after focus out and in again; `--h0` without the grant; `--load` late frames and sound underruns under busy loops (priority.rs).
+    Priority(priority::Args),
     /// Broadcast delivery P1: two fixture apps (xtask-harness/testdata/broadcast) under atld; a runtime receiver, a sticky returned and replayed, an explicit manifest receiver cold-started headless, a denied sticky send, an unexported receiver skipped.
     ///
     /// Each check prints pass / FAIL; the services' counters are printed either way, the logs' tails on failure.
@@ -532,6 +535,9 @@ fn main() -> Result<ExitCode> {
             test: Test::AudioApp(args),
         } => audio_app::run(&root, &args),
         Command::Test {
+            test: Test::Priority(args),
+        } => priority::run(&root, &args),
+        Command::Test {
             test: Test::Broadcast(args),
         } => broadcast::run(&root, &args),
         Command::Test {
@@ -792,6 +798,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::Sandbox(_) => "sandbox",
             Test::App(_) => "app",
             Test::AudioApp(_) => "audio-app",
+            Test::Priority(_) => "priority",
             Test::Broadcast(_) => "broadcast",
             Test::Instrument(_) => "instrument",
             Test::Keystore(_) => "keystore",
