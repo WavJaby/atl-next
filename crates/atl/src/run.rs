@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use atl_data_root::holder::IdleExit;
+use atl_data_root::holder::{IdleExit, IdleExitArg};
 use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use serde::Serialize;
@@ -112,8 +112,8 @@ struct PackageFile {
 pub enum Launch<'a> {
     /// `atl run`: the target starts, and atld ends with the last app.
     Run(&'a Target),
-    /// `atl start`: nothing is launched; atld ends by the value.
-    Background(IdleExit),
+    /// `atl start`: nothing is launched; atld ends by the value, None: by the user's setting.
+    Background(Option<IdleExit>),
 }
 
 /// The options that are atld's own, fixed at its start: the same ones for `atl run` and `atl start`, and a running atld cannot take them.
@@ -172,7 +172,7 @@ pub fn plan(
             Some(target)
         }
         Launch::Background(idle_exit) => {
-            session.idle_exit = idle_exit;
+            session.idle_exit = idle_exit.map_or(IdleExitArg::Setting, IdleExitArg::Value);
             None
         }
     };

@@ -1122,6 +1122,18 @@ impl<K: Kinds> Services<K> {
         expired
     }
 
+    /// The first service that keeps the run in use: foreground in a live process, or promised by startForegroundService (its process starting, or the service not yet at startForeground).
+    /// A service waiting for its restart after a death is neither.
+    pub fn foreground_holder(&self) -> Option<(String, String)> {
+        self.records
+            .iter()
+            .find(|r| {
+                let hosted = r.app.is_some();
+                (hosted && r.foreground.is_some()) || (r.fg_required && (hosted || r.pending))
+            })
+            .map(|r| r.component.clone())
+    }
+
     /// The foreground services hosted by process `pid`, read before the process dies: their notifications go and their uid's FGS reason ends (AS bringDownServiceLocked, cancelForegroundNotificationLocked :3519).
     pub fn foreground_of_pid(&self, pid: i32) -> Vec<((String, String), Foreground)> {
         self.records
@@ -2175,6 +2187,23 @@ mod tests {
             [(component("S"), Foreground { id: 1, ty: 1 })]
         );
         assert!(s.foreground_of_pid(61).is_empty());
+    }
+
+    /// A startForegroundService holds from the call on (no process yet), through startForeground, to stopForeground; a plain start never does.
+    #[test]
+    fn a_promised_or_running_foreground_service_is_a_holder() {
+        let mut s = Services::<T>::default();
+        let mut out = Vec::new();
+        s.start(start_req("Plain", "a"), None, || 8, 0, &mut out);
+        assert_eq!(s.foreground_holder(), None);
+        s.start(fg_start_req("S", "a"), None, || 9, 0, &mut out);
+        assert_eq!(s.foreground_holder(), Some(component("S")), "pending");
+        s.attach(60, "p", 10_001, &"t", 200, &mut out);
+        assert_eq!(s.foreground_holder(), Some(component("S")), "delivered");
+        s.set_foreground(&9, Foreground { id: 1, ty: 1 });
+        assert_eq!(s.foreground_holder(), Some(component("S")), "foreground");
+        s.stop_foreground(&9, true, false);
+        assert_eq!(s.foreground_holder(), None);
     }
 
     /// stopService drops the start only: a bound service stays until its last BIND_AUTO_CREATE client unbinds.

@@ -100,7 +100,7 @@ pub struct Spawn {
     /// What the app's manifest permissions give ([`rights_of`]). Some: an app process; [`Right::Net`] lets it create AF_INET / AF_INET6 sockets (seccomp) and mounts the host's resolver configuration.
     /// None: not an app (a system service, the shell uid, adbd, a probe run by hand). No manifest means no Landlock grants; AOSP's netd gives such a uid INTERNET by default, so its sockets are not refused.
     pub rights: Option<Vec<Right>>,
-    /// The app's desktop identity (`atl.<package>`, atl_launch::app_id) the host gives the web processes it spawns for this process ([`webspawn::AppView::app_id`]); None: a process of no package.
+    /// The app's desktop identity (`atl.<package>`, atl_platform_types::app_id) the host gives the web processes it spawns for this process ([`webspawn::AppView::app_id`]); None: a process of no package.
     pub app_id: Option<String>,
     pub program: PathBuf,
     pub args: Vec<OsString>,

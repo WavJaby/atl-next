@@ -168,12 +168,10 @@ pub enum Request {
     LauncherSync {
         packages: Vec<String>,
     },
-    /// The death of app process `pid` left no activity in any Task, and the process had a Task (a launched app; system packages' processes have none). `finished`: it held no activity
-    /// that was not finishing (its Task was removed or it finished its last activity); false: it died with a live one (a crash, or its own exit). The host decides whether the run ends
-    /// (atld `--idle-exit`). Answered [`Response::Noted`].
-    LastAppEnded {
-        pid: i32,
-        finished: bool,
+    /// What the services hold in use now (a window, a foreground service, an install, an instrumentation run), named for `status`; None: nothing. Sent when the answer changes, first once their boot is over.
+    /// The host's idle clock runs while it is None (atld `--idle-exit`). Answered [`Response::Noted`].
+    Use {
+        holder: Option<String>,
     },
     /// The host's default network now, read outside the sandbox (atld watches it there: GIO's verdict, the kernel's events and the desktop's proxy setting need the host). Answered [`Response::Network`]. The services ask once at start, then wait on [`Request::NetworkChange`].
     Network,
@@ -280,7 +278,7 @@ impl Request {
             | Request::Withdraw { .. }
             | Request::LauncherEntries { .. }
             | Request::LauncherSync { .. }
-            | Request::LastAppEnded { .. }
+            | Request::Use { .. }
             | Request::Network
             | Request::DiskSpace => Lane::Inline,
         }

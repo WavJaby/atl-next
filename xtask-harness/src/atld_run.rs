@@ -2666,7 +2666,7 @@ impl Runtime {
         session.mouse_touch = self.mouse_touch;
         session.esc_back = self.esc_back;
         session.follow_desktop_theme = self.follow_desktop_theme;
-        session.idle_exit = self.idle_exit;
+        session.idle_exit = atl_data_root::holder::IdleExitArg::Value(self.idle_exit);
         session.network_as_wifi = self.network_as_wifi;
         session.tilt_keys = self.tilt_keys;
         session.flatpak_spawn = self.webspawn;

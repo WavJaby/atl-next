@@ -896,6 +896,7 @@ impl Inner {
     /// A foreground service waiting for its restart holds no FGS reason: it drops with the process and returns with the new one (realStartServiceLocked :6060).
     fn foreground_effects_locked(&self, st: &mut State) {
         let fx = st.services.take_foreground();
+        self.use_changed();
         let now = self.now_ms();
         for component in fx.arms {
             self.arm(
@@ -1104,6 +1105,7 @@ impl Inner {
         if let Some(old) = set.cancel {
             self.notices.cancel(&component.0, old);
         }
+        self.use_changed();
         atl_diag::answered(AM, "setServiceForeground: foreground (notification posted)");
         // setServiceForegroundInnerLocked :2626: the notification is the foreground one (fixNotification keeps the flag)
         let mut notification = notification.clone();

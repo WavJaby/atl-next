@@ -644,6 +644,8 @@ enum Timer {
     },
     /// a launch's fixed-orientation turn that changed other Tasks' display (start_process_locked): its fan-out runs here, once the state lock is released (display_turned, "launch")
     LaunchTurn(DisplayChange),
+    /// something that may be in use changed: the report runs here, once the state and machine locks are released ([`Inner::report_use`])
+    Use,
 }
 
 /// The thread of an attached process and the death link on its binder (AppDeathRecipient, ActivityManagerService.java:4600); the recipient is only held so the link outlives the attach call.
@@ -727,6 +729,8 @@ struct State {
     open_tasks: std::collections::BTreeMap<TaskId, u32>,
     /// PackageFreezer's mFrozenPackages: each frozen package's freezes; a frozen package starts nothing (start_process_locked)
     frozen: std::collections::BTreeMap<String, Freeze>,
+    /// install sessions being committed, from before their freeze (in use: the host must not end under an installer run)
+    commits: u32,
     /// the packages that got the boot broadcasts at a first process start this run (D2 clause 2, broadcast::first_start_boot)
     booted: std::collections::BTreeSet<String>,
     /// AppErrors' crash times, crash counts and bad processes (app_errors.rs)
@@ -960,7 +964,9 @@ struct Inner {
     packages: Arc<PackageTable>,
     permissions: Arc<Permissions>,
     control: Arc<dyn ProcessControl>,
-    /// `ro.hw_timeout_multiplier`: scales the process-start timer here and the broadcast timers in the dispatcher (hw_timeouts.rs)
+    /// what the host was last told is in use ([`Inner::report_use`]); None: nothing yet, the boot is not over. Taken before the state lock, never under it
+    use_report: Mutex<Option<Option<String>>>,
+    /// `ro.hw_timeout_multiplier`:scales the process-start timer here and the broadcast timers in the dispatcher (hw_timeouts.rs)
     hw: HwTimeouts,
     state: Mutex<State>,
     reporter: Reporter,
@@ -1075,28 +1081,24 @@ pub struct Frozen {
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        let relaunch = {
-            let mut st = self.inner.state();
-            let Some(freeze) = st.frozen.get_mut(&self.package) else {
-                return;
-            };
-            freeze.count -= 1;
-            if freeze.count > 0 {
-                return;
-            }
-            st.frozen.remove(&self.package).is_some_and(|f| f.relaunch)
+        // one hold of the state lock from the unfreeze to the relaunch's record: no report in between can see nothing in use
+        let mut st = self.inner.state();
+        let Some(freeze) = st.frozen.get_mut(&self.package) else {
+            return;
         };
-        if !relaunch {
+        freeze.count -= 1;
+        if freeze.count > 0 {
+            return;
+        }
+        self.inner.use_changed();
+        if !st.frozen.remove(&self.package).is_some_and(|f| f.relaunch) {
             return;
         }
         let package = &self.package;
         log(format_args!(
             "relaunching {package}: its update stopped a live activity"
         ));
-        let am = ActivityManager {
-            inner: Arc::clone(&self.inner),
-        };
-        if let Err(e) = am.start_launcher(package, None) {
+        if let Err(e) = self.inner.start_launcher_locked(&mut st, package, None) {
             log(format_args!("relaunch of {package} failed: {e}"));
         }
     }
@@ -1105,6 +1107,22 @@ impl Drop for Frozen {
 impl crate::install::PackageStops for ActivityManager {
     fn freeze(&self, package: &str) -> Box<dyn Send> {
         Box::new(self.freeze_package(package))
+    }
+
+    fn committing(&self) -> Box<dyn Send> {
+        self.inner.state().commits += 1;
+        self.inner.use_changed();
+        Box::new(Committing(Arc::clone(&self.inner)))
+    }
+}
+
+/// A session being committed ([`crate::install::PackageStops::committing`]).
+struct Committing(Arc<Inner>);
+
+impl Drop for Committing {
+    fn drop(&mut self) {
+        self.0.state().commits -= 1;
+        self.0.use_changed();
     }
 }
 
@@ -1218,13 +1236,21 @@ impl ActivityManager {
                     BinderFeatures::default(),
                 )
                 .as_binder();
+                let atm = Arc::new(ActivityTasks::new(
+                    Arc::clone(&packages),
+                    Arc::clone(&permissions),
+                    Arc::clone(&tasks),
+                    controller.clone(),
+                ));
+                let watched = inner.clone();
+                atm.on_change(move || {
+                    if let Some(inner) = watched.upgrade() {
+                        inner.use_changed();
+                    }
+                });
                 Inner {
-                    atm: Arc::new(ActivityTasks::new(
-                        Arc::clone(&packages),
-                        Arc::clone(&permissions),
-                        Arc::clone(&tasks),
-                        controller.clone(),
-                    )),
+                    atm,
+                    use_report: Mutex::new(None),
                     packages,
                     permissions,
                     control,
@@ -1266,6 +1292,16 @@ impl ActivityManager {
                 }
             }),
         }
+    }
+
+    /// The boot is over, `--launch` included: the host gets the first report of what is in use, and every change from now on.
+    pub fn open_use_report(&self) {
+        self.inner.report_use(true);
+    }
+
+    /// Reports a change now, ahead of the reply of the call that made it: a start's reply never overtakes its use.
+    pub(crate) fn report_use(&self) {
+        self.inner.report_use(false);
     }
 
     /// The services' start pass for persistent apps, after their registration (system_services.rs): see `Inner::start_persistent_apps`.
@@ -1326,19 +1362,7 @@ impl ActivityManager {
     pub fn start_launcher(&self, package: &str, class: Option<&str>) -> Result<(), String> {
         // state lock first, record read after it: a publish that waited for the lock is seen; start_process_locked refuses a record with no launcher
         let mut st = self.inner.state();
-        let packages = self.inner.packages.snapshot();
-        let p = packages
-            .by_name(package)
-            .ok_or_else(|| format!("no package {package}"))?;
-        self.inner
-            .start_process_locked(
-                &mut st,
-                p,
-                None,
-                Some(&Root::Launcher(class.map(str::to_owned))),
-                None,
-            )
-            .map_err(|e| format!("starting {package}: {e}"))
+        self.inner.start_launcher_locked(&mut st, package, class)
     }
 
     /// The services' own bind (the job runner: JobServiceContext.executeRunnableJob's bindServiceAsUser): bindServiceLocked as the system uid. bindService's code: 1 bound, 0 no such service, -1 denied.
@@ -1383,6 +1407,7 @@ impl ActivityManager {
             }
             self.inner.force_stop_package_locked(&mut st, package)
         };
+        self.inner.use_changed();
         self.inner.deliver(fx);
         Frozen {
             inner: Arc::clone(&self.inner),
@@ -2255,6 +2280,50 @@ impl Inner {
             r.touched = now;
             self.arm(Timer::EmptyProcess(r.start_seq), now + self.empty_grace_ms);
         }
+        self.use_changed();
+    }
+
+    /// Something that may be in use changed, under any lock: the report follows on the handler thread.
+    fn use_changed(&self) {
+        self.arm(Timer::Use, self.now_ms());
+    }
+
+    /// What is in use, named for `atl status`: an activity record in any Task, a foreground service, an install, an instrumentation run. Started and bound services, receivers and jobs are not:
+    /// Google services hold some almost always, and ending is a reboot to them.
+    fn holder_locked(&self, st: &State) -> Option<String> {
+        if let Some(package) = self.atm.window_package() {
+            return Some(format!("window of {package}"));
+        }
+        if let Some((package, class)) = st.services.foreground_holder() {
+            return Some(format!("foreground service {package}/{class}"));
+        }
+        if let Some(package) = st.frozen.keys().next() {
+            return Some(format!("installing {package}"));
+        }
+        if st.commits > 0 {
+            return Some("installing a package".to_owned());
+        }
+        st.processes
+            .iter()
+            .find(|r| r.instr.is_some())
+            .map(|r| format!("instrumentation of {}", r.package))
+    }
+
+    /// Tells the host what is in use, when the answer changed. The answer is computed inside `use_report`, so reports leave in the order of what they saw: a late "nothing" cannot follow a newer use.
+    /// `boot_over`: the first report ([`ActivityManager::open_use_report`]). Never called with the state or the machine lock held.
+    fn report_use(&self, boot_over: bool) {
+        let mut sent = self.use_report.lock().unwrap_or_else(|e| e.into_inner());
+        if sent.is_none() && !boot_over {
+            return;
+        }
+        let holder = self.holder_locked(&self.state());
+        if sent.as_ref() == Some(&holder) {
+            return;
+        }
+        if let Err(e) = self.control.in_use(holder.as_deref()) {
+            log(format_args!("reporting what is in use: {e}"));
+        }
+        *sent = Some(holder);
     }
 
     fn touch_all(&self) {
@@ -2325,6 +2394,7 @@ impl Inner {
             Timer::FgsAnr(pid) => self.foreground_anr(pid),
             Timer::HeldLaunch(seq) => self.attach_activities(seq),
             Timer::LaunchTurn(change) => self.display_turned(change, "launch"),
+            Timer::Use => self.report_use(false),
         }
     }
 
@@ -2886,7 +2956,28 @@ impl Inner {
         self.kill(&fx.pids);
     }
 
-    /// ProcessList.startProcessLocked (ProcessList.java:2093-2168) + Process.start: a new startSeq, the pending record, the start request. The process is a record at once (mPendingStarts + mPidsSelfLocked).
+    /// [`ActivityManager::start_launcher`] under the state lock.
+    fn start_launcher_locked(
+        &self,
+        st: &mut State,
+        package: &str,
+        class: Option<&str>,
+    ) -> Result<(), String> {
+        let packages = self.packages.snapshot();
+        let p = packages
+            .by_name(package)
+            .ok_or_else(|| format!("no package {package}"))?;
+        self.start_process_locked(
+            st,
+            p,
+            None,
+            Some(&Root::Launcher(class.map(str::to_owned))),
+            None,
+        )
+        .map_err(|e| format!("starting {package}: {e}"))
+    }
+
+    /// ProcessList.startProcessLocked (ProcessList.java:2093-2168) + Process.start:a new startSeq, the pending record, the start request. The process is a record at once (mPendingStarts + mPidsSelfLocked).
     fn start_process_locked(
         &self,
         st: &mut State,
@@ -3388,15 +3479,12 @@ impl Inner {
         };
         self.deliver(fx);
         if let Some(finished) = last_app {
-            // read by the harness's run-apk verdict (`finished` / `live`); the host decides whether the run ends (atld --idle-exit)
+            // read by the harness's run-apk verdict (`finished` / `live`); whether the run ends is the host's idle clock ([`Inner::report_use`])
             log(format_args!(
                 "last app process ended: pid {pid} {} at={}",
                 if finished { "finished" } else { "live" },
                 atl_diag::wall_stamp()
             ));
-            if let Err(e) = self.control.last_app_ended(pid, finished) {
-                log(format_args!("last app ended: reporting pid {pid}: {e}"));
-            }
         }
     }
 
@@ -5316,9 +5404,74 @@ mod tests {
         fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
             Ok(pid)
         }
-        fn last_app_ended(&self, _: i32, _: bool) -> std::io::Result<()> {
+        fn in_use(&self, _: Option<&str>) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Records the reports in the order they arrive; with `hold` set, the next one is kept on its way until `release`.
+    struct SlowReports {
+        told: Mutex<Vec<Option<String>>>,
+        hold: AtomicBool,
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl ProcessControl for SlowReports {
+        fn start(&self, _: &StartRequest) -> std::io::Result<i32> {
+            Err(std::io::Error::other("no processes in this test"))
+        }
+        fn kill(&self, _: i32) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
+            Ok(pid)
+        }
+        fn in_use(&self, holder: Option<&str>) -> std::io::Result<()> {
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.entered.send(()).expect("the test waits");
+                let release = self.release.lock().expect("one report held");
+                release.recv().expect("released");
+            }
+            self.told
+                .lock()
+                .expect("no panic under it")
+                .push(holder.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    /// A "nothing in use" still on its way when a use begins arrives before that use: the other order would end the host under it.
+    #[test]
+    fn a_late_idle_report_never_follows_a_newer_use() {
+        let (entered, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let control = Arc::new(SlowReports {
+            told: Mutex::default(),
+            hold: AtomicBool::new(false),
+            entered,
+            release: Mutex::new(released),
+        });
+        let am = manager_with(control.clone());
+        let commits = |n| am.inner.state().commits = n;
+        am.open_use_report();
+        commits(1);
+        am.report_use();
+        commits(0);
+        control.hold.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            s.spawn(|| am.report_use());
+            held.recv().expect("the idle report is on its way");
+            commits(1);
+            s.spawn(|| am.report_use());
+            // time for a report that does not wait to overtake; a waiting one is not affected by its length
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            release.send(()).expect("the held report waits");
+        });
+        let used = Some("installing a package".to_owned());
+        assert_eq!(
+            *control.told.lock().expect("no panic under it"),
+            [None, used.clone(), None, used]
+        );
     }
 
     fn no_app_manager() -> ActivityManager {
@@ -5787,7 +5940,7 @@ mod tests {
         fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
             Ok(pid)
         }
-        fn last_app_ended(&self, _: i32, _: bool) -> std::io::Result<()> {
+        fn in_use(&self, _: Option<&str>) -> std::io::Result<()> {
             Ok(())
         }
     }

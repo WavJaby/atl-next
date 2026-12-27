@@ -17,7 +17,7 @@ use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, delegate_noo
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1;
 
-/// The sandbox engine name every context carries: the root of the desktop identities ATL gives apps (`atl.<package>`, atl-launch `app_id`), so app id + engine name one app, as the protocol asks.
+/// The sandbox engine name every context carries: the root of the desktop identities ATL gives apps (`atl.<package>`, atl-platform-types `app_id`), so app id + engine name one app, as the protocol asks.
 pub const SANDBOX_ENGINE: &str = "atl";
 
 /// The interface the probe looks for.

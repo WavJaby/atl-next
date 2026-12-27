@@ -194,6 +194,8 @@ pub struct Failure {
 /// PackageFreezer (freezePackage, :65-97): stops the package's processes and freezes the package until the returned guard drops; a frozen package starts nothing. ActivityManager implements it.
 pub trait PackageStops: Send + Sync {
     fn freeze(&self, package: &str) -> Box<dyn Send>;
+    /// A session is being committed until the returned guard drops: in use, from the installer run that precedes the freeze.
+    fn committing(&self) -> Box<dyn Send>;
 }
 
 /// The one install path (PMS installPackagesTraced): boot's sessions and a running session's commit.
@@ -347,6 +349,7 @@ impl Installer {
             source,
             requests_ownership,
         } = request;
+        let _committing = self.stops.committing();
         if let Some(package) = inherit {
             // validateApkInstallLocked: "Missing existing base package" is the first refusal of a partial install
             if self.table.snapshot().by_name(package).is_none() {
@@ -1621,6 +1624,9 @@ mod tests {
         fn freeze(&self, _package: &str) -> Box<dyn Send> {
             Box::new(())
         }
+        fn committing(&self) -> Box<dyn Send> {
+            Box::new(())
+        }
     }
 
     /// The services' installer over `control`, `table` and `state` (the table's user state): the device's ABI, a fresh id pool, the permissions of the table's list.
@@ -1667,6 +1673,9 @@ mod tests {
     impl PackageStops for CountingStops {
         fn freeze(&self, _package: &str) -> Box<dyn Send> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(())
+        }
+        fn committing(&self) -> Box<dyn Send> {
             Box::new(())
         }
     }

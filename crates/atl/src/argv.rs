@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use atl_data_root::holder::IdleExit;
+use atl_data_root::holder::{IdleExit, IdleExitArg};
 use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 
@@ -17,7 +17,7 @@ pub struct Session {
     /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, ATL ends with its last app (`--idle-exit`, the one that `atl start` turns off), the host network as Wi-Fi, dark mode following the desktop, held keys tilting the device (`auto`: only a host without an accelerometer).
     pub mouse_touch: bool,
     pub esc_back: bool,
-    pub idle_exit: IdleExit,
+    pub idle_exit: IdleExitArg,
     pub network_as_wifi: bool,
     pub follow_desktop_theme: bool,
     pub tilt_keys: TiltKeys,
@@ -60,7 +60,7 @@ impl Session {
         Session {
             mouse_touch: true,
             esc_back: true,
-            idle_exit: IdleExit::Now,
+            idle_exit: IdleExitArg::Value(IdleExit::Now),
             network_as_wifi: true,
             follow_desktop_theme: true,
             tilt_keys: TiltKeys::Auto,

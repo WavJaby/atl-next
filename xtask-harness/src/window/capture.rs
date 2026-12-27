@@ -49,10 +49,9 @@ const KILLED_LINE: &str = " removed: killing ";
 const TIMED_OUT: &str = ": no destroy within ";
 /// How long a killed pid may take to disappear: atld SIGKILLs the sandbox and its reaper thread waits on it; generous for a loaded host.
 const GONE_WAIT: Duration = Duration::from_secs(5);
-/// atld's line when the services' `LastAppEnded` ends the run (atld main.rs `last_app_ended`), and when it does not because the adaptation is off.
-const RUN_ENDS: &str = "the run ends";
+/// atld's line when the services report nothing in use (atld main.rs `idle_line`): the run ends, or goes on because the adaptation is off.
+const RUN_ENDS: &str = "atld: nothing in use: the run ends (--idle-exit 0)";
 const RUN_GOES_ON: &str = "the run goes on (--idle-exit never)";
-const LAST_APP: &str = "last app ended (";
 /// The reply hook's count of a refused REMOVE_TASK, and the cause naming the fixture's foreign Task (Main.java FOREIGN_TASK = i32::MAX).
 const FOREIGN_REFUSAL: &str = "status:PERMISSION_DENIED ICompositorRegistry.REMOVE_TASK";
 const FOREIGN_CAUSE: &str = "does not own task 2147483647";
@@ -885,9 +884,7 @@ fn pin_tree(atld: u32, cpus: &[u32]) -> Result<usize, String> {
 
 /// atld logged that the last app's end ends the run (`--idle-exit 0`).
 pub(super) fn ended_with_last_app(atld_log: &str) -> bool {
-    atld_log
-        .lines()
-        .any(|l| l.contains(LAST_APP) && l.trim_end().ends_with(RUN_ENDS))
+    atld_log.lines().any(|l| l.trim_end() == RUN_ENDS)
 }
 
 /// Sub-gate (c) atld-end: with `expect_end` (atld `--idle-exit 0`) the close's end of the last app ended the run: atld logged it, exited 0 by itself (`ended`), and none of the
@@ -925,7 +922,7 @@ fn atld_end_judged(
         };
     }
     if !ended_with_last_app(atld_log) {
-        return Err(format!("atld never logged `{LAST_APP}..: {RUN_ENDS}`"));
+        return Err(format!("atld never logged `{RUN_ENDS}`"));
     }
     let status = ended.ok_or("atld logged the end but was still running at the window's end")?;
     if !status.success() {
@@ -1231,7 +1228,7 @@ mod tests {
             ran: vec![std::process::id()],
             ..Seen::default()
         });
-        let ends = "atld: last app ended (pid 77, finished): the run ends\n";
+        let ends = "atld: nothing in use: the run ends (--idle-exit 0)\n";
         let survived = atld_end_timed(&alive, ends, exit, true);
         assert!(survived.sub.1.is_err() && survived.cpu.is_some());
         let unlogged = atld_end_timed(&alive, "", exit, true);
@@ -1291,7 +1288,7 @@ mod tests {
         assert!(ended_judged(&timed, Some(vec![])).is_err());
     }
 
-    /// atld-end both ways, with atld's lines as main.rs `last_app_ended` writes them. The recorded pid is above pid_max (2^22), so it is gone; an empty record fails.
+    /// atld-end both ways, with atld's lines as main.rs `idle_line` writes them. The recorded pid is above pid_max (2^22), so it is gone; an empty record fails.
     #[test]
     fn atld_end_needs_status_0_and_no_survivor_or_the_run_going_on() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -1303,13 +1300,13 @@ mod tests {
             ran: vec![u32::MAX],
             ..Seen::default()
         });
-        let ends = "atld: last app ended (pid 77, finished): the run ends\n";
+        let ends = "atld: nothing in use: the run ends (--idle-exit 0)\n";
         assert!(atld_end_judged(&gone, ends, exit(0), true).is_ok());
         assert!(atld_end_judged(&gone, ends, exit(1), true).is_err());
         assert!(atld_end_judged(&gone, ends, None, true).is_err());
         assert!(atld_end_judged(&gone, "", exit(0), true).is_err());
         assert!(atld_end_judged(&Mutex::new(Seen::default()), ends, exit(0), true).is_err());
-        let goes_on = "atld: last app ended (pid 77): the run goes on (--idle-exit never)\n";
+        let goes_on = "atld: nothing in use: the run goes on (--idle-exit never)\n";
         assert!(atld_end_judged(&gone, goes_on, None, false).is_ok());
         assert!(atld_end_judged(&gone, goes_on, exit(0), false).is_err());
         // the break: atld ran with the adaptation off while the check expects the end

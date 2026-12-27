@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Value types both platform halves share: the app side (atl-platform-ui-api: a window's monitor) and the host side (atl-platform-host-api: the desktop's monitors for atld). One definition, so the two sides cannot disagree on a monitor.
+//! The desktop identity of an app (`app_id`, `atl.<package>`) is shared the same way: the window's application id and the desktop file ID must be one string.
 //! Sizes are physical pixels with an explicit [`Scale`]; [`Monitor::from_desktop`] is the one conversion from a desktop's report (logical size, milli-Hz, scale factor, panel mm), used by every `-<os>` implementation.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -127,9 +128,34 @@ impl Monitor {
     }
 }
 
+/// `app_id` was given something that is not an Android package name.
+#[derive(Debug, thiserror::Error)]
+#[error("package name {0:?} is not an Android package name ([A-Za-z0-9_.])")]
+pub struct InvalidPackage(pub String);
+
+/// The app's desktop identity `atl.<package>`: the desktop file ID without `.desktop` (spec "Desktop File ID": reverse-DNS, no clash with a native app's own ID), also the window's application id, the notification `desktop-entry` and the audio stream name.
+/// The launcher entries (platform-host `LauncherEntries`) are written under it.
+pub fn app_id(package: &str) -> Result<String, InvalidPackage> {
+    if package.is_empty()
+        || !package
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return Err(InvalidPackage(package.to_owned()));
+    }
+    Ok(format!("atl.{package}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_id_refuses_what_is_not_a_package_name() {
+        assert!(app_id("com/evil").is_err());
+        assert!(app_id("").is_err());
+        assert_eq!(app_id("com.example.game").unwrap(), "atl.com.example.game");
+    }
 
     /// A scale must be a usable divisor: zero, negative and non-finite factors are refused.
     #[test]

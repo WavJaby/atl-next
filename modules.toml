@@ -48,15 +48,15 @@ uses = ["platform-host", "android-paths", "flock"]
 # M2 wiring: binderd, servicemanager, the services and the apps, each a process started through the broker; serves the services' process control; the install step reads the package records (services' plain types); the VINTF manifests declare the graphics HALs (gralloc's definitions); the system font files come from the desktop's fonts (fonts); the run's end summary parses every process's counter lines (diag); its web engine probe loads the WebView module through the facade (platform-ui) to decide FEATURE_WEBVIEW; the services' notifications go to the desktop through platform-host under the app's desktop id (launch: `app_id`)
 [atld]
 crates = ["atld"]
-uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root", "apk-sig", "atl"]
+uses = ["binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-types", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root", "apk-sig", "atl"]
 
-# the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU and launcher-entry preferences (the entries are written by atld through platform-host's `LauncherEntries`); it execs the ATL command (or switcherooctl); exports the app's desktop id (`app_id`), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry;
+# the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU and launcher-entry preferences (the entries are written by atld through platform-host's `LauncherEntries`); it execs the ATL command (or switcherooctl); checks a package with the app's desktop id rule (`app_id`, platform-types), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry;
 # its `google-apps` subcommands are the user-facing import (system-import); platform-host: `set-gpu` / `set-desktop-entry` re-render the launcher entries of a root's record (main.rs only)
 [launch]
 crates = ["atl-launch"]
 exports = ["atl-launch"]
 # system-import: `google-apps import|remove|status|setup`, data-root: the data root the import writes (its lock and partitions) and setup's GSF path; atl: the install root's manifest, whose ABIs the import checks the package against; exec-fixture: the tests' fake tools, written with write_exe (dev-dependency)
-uses = ["exec-fixture", "system-import", "data-root", "atl", "platform-host"]
+uses = ["exec-fixture", "system-import", "data-root", "atl", "platform-host", "platform-types"]
 
 # the APK certificate reader (plan U1b): the signing certificate of an APK, with no ATL runtime crate so xtask's bootstrap closure may use it; xtask's test APKs and system-import read signers through it
 [apk-sig]
@@ -72,7 +72,7 @@ uses = ["data-root", "apk-sig"]
 # the app process's entry: JNI invocation of the converter's ART, liblog's logger, bionic's property and target-SDK API, all resolved at run time by name in libatl_bionic.so (no link to atl-bionic: one copy of its state); the process's SurfaceFlinger (composer), started in app mode; UI mode's GTK session (platform-ui), attached before Java; the installer's output frames (services-types); native-bridge: the executables' `sigaction` interposer, whose hook the bridge registers (atl-sigaction-hook); looper: the main thread's Looper and the platform's liveness poster on it
 [launcher]
 crates = ["atl-app-launcher"]
-uses = ["generators", "android-paths", "composer", "gralloc", "platform-ui", "service-view", "audioflinger", "codec-store", "resource-manager", "media-player", "media-extractors", "services-types", "native-bridge", "launch", "looper"]
+uses = ["generators", "android-paths", "composer", "gralloc", "platform-ui", "service-view", "audioflinger", "codec-store", "resource-manager", "media-player", "media-extractors", "services-types", "native-bridge", "platform-types", "looper"]
 
 # libandroid's ALooper API for the process's own code and the one `post` executor over it (display-thread plan D2): closures from any thread run on one Looper's thread inside its poll; the launcher's main Looper now, the WebView's Looper next (display-thread S2)
 [looper]
@@ -126,7 +126,7 @@ uses = ["generators"]
 [composer]
 crates = ["atl-composer"]
 exports = ["atl-composer"]
-uses = ["aidl", "compositor", "libgui-parcel", "ime", "libinput", "platform-ui", "scene-buffer", "services-wire", "services-types", "generators", "android-paths", "service-view", "gralloc", "diag", "launch", "looper", "egl-host"]
+uses = ["aidl", "compositor", "libgui-parcel", "ime", "libinput", "platform-ui", "scene-buffer", "services-wire", "services-types", "generators", "android-paths", "service-view", "gralloc", "diag", "platform-types", "looper", "egl-host"]
 
 # framework natives (libandroid_runtime) ATL implements itself instead of building their AOSP sources; broker: the zygote child's sandbox builder and plan channel (atl-specialize); generators: jni.h's layout (build)
 [android-runtime]
@@ -218,7 +218,7 @@ crates = ["atl-ime"]
 exports = ["atl-ime"]
 uses = ["aidl", "platform-ui", "generators"]
 
-# the value types both platform halves speak (physical size, scale, monitor) and the one conversion from a desktop's report into them; no OS or toolkit dependency
+# the value types both platform halves speak (physical size, scale, monitor) and the one conversion from a desktop's report into them; the app's desktop id (`app_id`) both halves carry; no OS or toolkit dependency
 [platform-types]
 crates = ["atl-platform-types"]
 exports = ["atl-platform-types"]
