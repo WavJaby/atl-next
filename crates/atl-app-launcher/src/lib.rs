@@ -310,6 +310,7 @@ fn install_service_view() -> Result<()> {
 /// The PCM output opens on its first use (atl-audioflinger), so the audio server is named here only: an unreachable server does not fail the launch. The server is atld's grant (`--pipewire-socket`), the stream's app atld's `--package`.
 #[cfg(feature = "converter")]
 fn serve_media_services(launch: &args::Launch) -> Result<()> {
+    tracing::info!("{}", atl_thread_tier::describe(atl_thread_tier::granted()));
     if !launch.no_audio_service {
         // the stream carries the app's desktop identity (its window's app_id)
         let id = launch

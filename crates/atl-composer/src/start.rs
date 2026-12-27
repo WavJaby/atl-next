@@ -218,6 +218,10 @@ fn shared_parts(
     toolkit: Arc<PlatformUi>,
 ) -> Result<Arc<Process>, String> {
     let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(host)?);
+    // the display thread composes and hands over every frame: on the frame chain from the attach
+    toolkit
+        .invoker()
+        .invoke(Box::new(atl_thread_tier::join_frame_chain));
     let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
     Ok(Arc::new(Process {
         composer: Arc::clone(composer),

@@ -64,6 +64,7 @@ atl-audio-bridge = { path = "../atl-audio-bridge" }
 atl-platform-ui = { path = "../atl-platform-ui" }
 atl-service-view = { path = "../atl-service-view" }
 atl-services-wire = { path = "../atl-services-wire" }
+atl-thread-tier = { path = "../atl-thread-tier" }
 rustix.workspace = true
 tracing.workspace = true
 

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "atl-thread-tier"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The one call that raises a thread's nice above what an app asked for (CPU priority plan C2): the sound output path, and the front app's frame chain. A leaf crate.
+
+[dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

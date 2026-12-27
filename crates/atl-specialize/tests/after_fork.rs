@@ -74,6 +74,7 @@ fn plan(uid: u32, pkg: &str, net: bool, extra: Vec<Mount>) -> Plan {
         files: vec![(CONTEXT.into(), "u:r:a:s0".to_owned())],
         net,
         nice: true,
+        birth_nice: None,
         seccomp: Some(
             atl_broker::seccomp_filter(atl_broker::Profile::App, net).expect("app seccomp program"),
         ),
@@ -534,6 +535,7 @@ fn parent_plan() -> Result<Plan, String> {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
+        birth_nice: None,
         landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,

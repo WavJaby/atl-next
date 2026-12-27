@@ -191,6 +191,10 @@ pub(crate) fn confine(plan: &Plan) -> Result<Confined, Error> {
         )
         .step("rlimit nice")?;
     }
+    if let Some(nice) = plan.birth_nice {
+        // a host that refuses it leaves the process as it was
+        let _ = rustix::process::setpriority_process(None, nice);
+    }
     let landlock = match plan.landlock {
         Landlock::Off => Effect::Off,
         Landlock::Required | Landlock::WhenAvailable => landlock(plan)?,

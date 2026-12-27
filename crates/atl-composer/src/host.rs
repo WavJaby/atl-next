@@ -730,11 +730,16 @@ impl Composer {
                     .flatten()
                     .any(|(_, m)| m.latch().taker() == Some(tid));
                 // only a buffer can leave this thread waiting in dequeueBuffer; its geometry-only transactions (ViewRootImpl) block nothing
-                if from_taker && t.composer_states.iter().any(|s| s.sets_buffer()) {
+                let presents = t.composer_states.iter().any(|s| s.sets_buffer());
+                if from_taker && presents {
                     st.taker_queued.push(t.id);
                 }
                 st.compositor.queue_transaction(t);
                 drop(st);
+                // the in-process binder call runs on the thread that queued the buffer (EGL, Vulkan, hwui, a Surface drawn in software alike): that thread is on the frame chain
+                if presents {
+                    atl_thread_tier::join_frame_chain();
+                }
                 self.notify();
                 Ok(())
             }

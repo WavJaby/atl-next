@@ -67,6 +67,8 @@ atl-scene-buffer = { path = "../atl-scene-buffer" }
 atl-services-wire = { path = "../atl-services-wire" }
 atl-services-types = { path = "../atl-services-types" }
 atl-service-view = { path = "../atl-service-view" }
+# the frame chain: the presenting threads and the display thread, raised while a window of the app is in front
+atl-thread-tier = { path = "../atl-thread-tier" }
 rustix.workspace = true
 tracing.workspace = true
 
