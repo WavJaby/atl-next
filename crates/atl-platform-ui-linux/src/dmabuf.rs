@@ -16,20 +16,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use atl_compositor::scene::SceneBuffer;
 use atl_gralloc::format::{DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888};
+use atl_platform_ui_api::ImportTier as Tier;
 use atl_scene_buffer::{DmabufView, read_pixels};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::gl_import;
-
-/// How a buffer reaches GSK.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Tier {
-    Dmabuf,
-    Gl,
-    Memory,
-}
 
 /// Every tier, the one tried first first.
 const TIERS: [Tier; 3] = [Tier::Dmabuf, Tier::Gl, Tier::Memory];
@@ -48,13 +41,13 @@ enum Refusal {
 struct Refused(HashMap<(Tier, u32, u64), String>);
 
 impl Refused {
-    /// `attempt`'s texture from the first tier that takes the pair; else what each tier said.
+    /// `attempt`'s texture from the first tier that takes the pair, with that tier; else what each tier said.
     fn first<T>(
         &mut self,
         fourcc: u32,
         modifier: u64,
         mut attempt: impl FnMut(Tier) -> Result<T, Refusal>,
-    ) -> Result<T, String> {
+    ) -> Result<(T, Tier), String> {
         let mut why = Vec::new();
         for tier in TIERS {
             if let Some(said) = self.0.get(&(tier, fourcc, modifier)) {
@@ -62,7 +55,7 @@ impl Refused {
                 continue;
             }
             match attempt(tier) {
-                Ok(texture) => return Ok(texture),
+                Ok(texture) => return Ok((texture, tier)),
                 Err(Refusal::Pair(said)) => {
                     tracing::info!(
                         "atl-platform-ui: {tier:?} tier refuses fourcc {} modifier {modifier:#x}: {said}",
@@ -190,13 +183,13 @@ fn dmabuf_texture(
     })
 }
 
-/// `buffer` (whose dma-buf `view` describes) as a texture of `display`. Android buffers hold premultiplied colour.
+/// `buffer` (whose dma-buf `view` describes) as a texture of `display`, with the tier that built it. Android buffers hold premultiplied colour.
 pub fn texture(
     display: &gdk::Display,
     buffer: &SceneBuffer,
     view: &DmabufView<'_>,
     opaque: bool,
-) -> Result<gdk::Texture, String> {
+) -> Result<(gdk::Texture, Tier), String> {
     let fourcc = shown_fourcc(view.layout.fourcc, opaque);
     let modifier = view.layout.modifier;
     REFUSED.with_borrow_mut(|refused| {
@@ -258,7 +251,7 @@ mod tests {
             let got = refused.first(fourcc, DRM_FORMAT_MOD_LINEAR, |t| {
                 gdk_lacks_565(fourcc, &mut tried, t)
             });
-            assert_eq!(got, Ok(expected));
+            assert_eq!(got.map(|(_, tier)| tier), Ok(expected));
         }
         assert_eq!(tried, [Tier::Dmabuf, Tier::Gl, Tier::Gl, Tier::Dmabuf]);
     }
@@ -268,7 +261,7 @@ mod tests {
     fn refusals_end_at_the_memory_tier_and_buffer_failures_are_not_kept() {
         let mut refused = Refused::default();
         let mut tried = Vec::new();
-        let got: Result<(), String> = refused.first(1, 0, |tier| {
+        let got: Result<((), Tier), String> = refused.first(1, 0, |tier| {
             tried.push(tier);
             match tier {
                 Tier::Memory => Err(Refusal::Buffer("tiled".to_owned())),
@@ -280,7 +273,7 @@ mod tests {
             said.contains("Gl: no") && said.contains("Memory: tiled"),
             "{said}"
         );
-        assert_eq!(refused.first(1, 0, Ok), Ok(Tier::Memory));
+        assert_eq!(refused.first(1, 0, Ok), Ok((Tier::Memory, Tier::Memory)));
         assert_eq!(tried, [Tier::Dmabuf, Tier::Gl, Tier::Memory]);
     }
 

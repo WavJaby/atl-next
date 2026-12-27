@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test translation-cost`: what translation costs, by kind of work. One C source of CPU workloads (xtask-harness/testdata/translation-cost/src/workloads.c), built by one NDK clang with one set of flags for two sides:
 //! - translated: an arm64 library in an APK, run by ATL's QEMU engine;
-//! - native: a static program of the host's own ABI, started directly. ATL loads no app library of a riscv64 host's own ISA (arches.toml `identity`), so the program stands in for one: same source, compiler, flags and libc, no ATL around it.
+//! - native: a dynamic glibc program of the host's own ISA, started directly (it loads the host's EGL and GLES). ATL loads no app library of a riscv64 host's own ISA (arches.toml `identity`), so the program stands in for one: same source, compiler and flags, no ATL around it; its libc is the host's glibc, the app's is bionic.
 //!
-//! The gate runs both on this machine and compares results only: every workload prints one line and its checksum must be equal on both sides. Times are printed, never judged.
-//! `--break-result` builds the arm64 side with one workload's result changed: the gate must fail.
+//! GL workloads (src/gl.c, raylib's rlgl) time the whole path: app code, GL crossing, driver. The app renders offscreen and then shows the frame in its window; the program renders offscreen only.
 //!
-//! The speed run is for a board, on demand: `--pack DIR` builds two APKs (arm64 with NEON, arm64 without any 4-float vectors) and the host program; each prints its lines where it runs; `--table LOG..` reads them and prints the table.
+//! The gate runs both sides on this machine and compares results only: every workload prints one line and its checksum must be equal on both sides; a GL workload's offscreen pixels too, exactly, which holds because both sides must name the same GL driver. Times are printed, never judged.
+//! `--break-result` builds the arm64 side with one CPU result and one GL colour changed: the gate must fail.
+//!
+//! The speed run is for a board, on demand: `--pack DIR` builds two APKs (arm64 with NEON, arm64 without any 4-float vectors) and the host program; each prints its lines where it runs; `--table LOG..` reads them and prints the tables.
 //! The one difference the flags cannot remove: arm64 has NEON, rv64gc has no vector unit. The scalar APK tells that effect from translation.
 
 use std::collections::BTreeMap;
@@ -61,8 +63,14 @@ pub const GUEST: &str = "arm64";
 const MIN_SDK: u32 = 28;
 /// Enough for the translator's code of every frame to be reused; the results are what counts.
 const GATE_FRAMES: u32 = 20;
-/// workloads.c's table, in order.
-const WORKLOADS: [&str; 5] = ["anim", "skin", "cull", "calls", "jobs"];
+/// workloads.c's table, then gl.c's, in order.
+const WORKLOADS: [&str; 8] = [
+    "anim", "skin", "cull", "calls", "jobs", "gl-skin", "gl-draws", "gl-mixed",
+];
+/// gl.c's line naming the GL driver: the images of the two sides are compared exactly, so it must be one driver.
+const RENDERER: &str = "gl renderer=";
+/// Upstream directories of the GL workloads' headers: raylib's rlgl and its GLES loader, and AOSP's Khronos headers (EGL, KHR), one set for both sides.
+const GL_INCLUDES: [&str; 2] = ["raylib/src", "aosp/frameworks/native/opengl/include"];
 const DONE: &str = "workloads done";
 /// A cold start (ART without a boot image interprets framework.jar's class init), as `xtask test app`'s limit: a hang bound, no speed check.
 const LIMIT: Duration = Duration::from_secs(180);
@@ -94,6 +102,15 @@ struct Line {
     cpu_us: f64,
     wall_us: f64,
     sum: String,
+    /// GL workloads only.
+    gpu: Option<Gpu>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Gpu {
+    gl_cpu_us: f64,
+    gpu_us: f64,
+    img: String,
 }
 
 /// The workload lines of a program's output or an app's log (each behind liblog's prefix there). A line that names a workload but lacks a field is an error: a cut log must not read as a shorter one.
@@ -120,6 +137,16 @@ fn lines(text: &str) -> Result<Vec<Line>> {
                 cpu_us: get("cpu_us")?.parse()?,
                 wall_us: get("wall_us")?.parse()?,
                 sum: get("sum")?.to_owned(),
+                gpu: name
+                    .starts_with("gl-")
+                    .then(|| -> Result<Gpu> {
+                        Ok(Gpu {
+                            gl_cpu_us: get("gl_cpu_us")?.parse()?,
+                            gpu_us: get("gpu_us")?.parse()?,
+                            img: get("img")?.to_owned(),
+                        })
+                    })
+                    .transpose()?,
             })
         })
         .collect()
@@ -151,6 +178,12 @@ fn judge(native: &[Line], translated: &[Line], abi: &str, guest_abi: &str) -> Ve
                 ),
                 n.frames == t.frames && n.sum == t.sum,
             ));
+            if let (Some(a), Some(b)) = (&n.gpu, &t.gpu) {
+                rows.push((
+                    format!("{name}: images equal ({}, {})", a.img, b.img),
+                    a.img == b.img,
+                ));
+            }
         }
     }
     rows
@@ -204,12 +237,72 @@ fn table(all: &[Line], guest_abi: &str) -> Result<(String, Vec<String>)> {
             by(s, n)
         ));
         let mut runs = all.iter().filter(|l| l.name == name);
-        let first = runs.next().map(|l| (l.frames, &l.sum));
-        if runs.any(|l| Some((l.frames, &l.sum)) != first) {
+        let of = |l: &Line| {
+            (
+                l.frames,
+                l.sum.clone(),
+                l.gpu.as_ref().map(|g| g.img.clone()),
+            )
+        };
+        let first = runs.next().map(of);
+        if runs.any(|l| Some(of(l)) != first) {
             differ.push(name.to_owned());
         }
     }
+    text.push_str(&gl_table(all, guest_abi));
     Ok((text, differ))
+}
+
+/// Where a GL workload's frame goes, per side (native, translated, translated scalar; means): CPU in GL calls (crossing + driver on the app thread), GPU finish, and the whole frame (wall + finish) with its factor over native. Empty without GL lines.
+fn gl_table(all: &[Line], guest_abi: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for l in all.iter().filter(|l| l.gpu.is_some()) {
+        if !names.contains(&l.name.as_str()) {
+            names.push(&l.name);
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\n| GL workload | side | app cpu ms | in GL calls cpu ms | wall ms | gpu finish ms | frame ms | frame factor |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for name in names {
+        let mut base = None;
+        for (side, build, native) in [
+            ("native", "simd", true),
+            ("translated", "simd", false),
+            ("translated scalar", "scalar", false),
+        ] {
+            let v: Vec<(&Line, &Gpu)> = all
+                .iter()
+                .filter(|l| {
+                    l.name == name && (l.abi != guest_abi) == native && (native || l.build == build)
+                })
+                .filter_map(|l| Some((l, l.gpu.as_ref()?)))
+                .collect();
+            if v.is_empty() {
+                continue;
+            }
+            let mean = |of: &dyn Fn(&(&Line, &Gpu)) -> f64| {
+                v.iter().map(of).sum::<f64>() / v.len() as f64 / 1e3
+            };
+            let cpu = mean(&|(l, _)| l.cpu_us);
+            let gl = mean(&|(_, g)| g.gl_cpu_us);
+            let wall = mean(&|(l, _)| l.wall_us);
+            let finish = mean(&|(_, g)| g.gpu_us);
+            let frame = wall + finish;
+            if native {
+                base = Some(frame);
+            }
+            let factor = base.map_or("-".to_owned(), |b| format!("{:.1}", frame / b));
+            text.push_str(&format!(
+                "| {name} | {side} | {:.3} | {gl:.3} | {wall:.3} | {finish:.3} | {frame:.3} | {factor} |\n",
+                cpu - gl
+            ));
+        }
+    }
+    text
 }
 
 /// The compiler for `arch` at the lowest level both it and [`MIN_SDK`] allow, and that level.
@@ -220,22 +313,78 @@ fn target(root: &Path, arch: &str) -> Result<(NdkTarget, u32)> {
     Ok((NdkTarget::new(root, &ndk, arch, api)?, api))
 }
 
-/// The native side: a static program for `arch` (an arches.toml key) at `bin`.
+/// `-isystem` for the GL workloads' headers (third-party code: its warnings are not ours).
+fn gl_includes(root: &Path) -> Result<Vec<std::ffi::OsString>> {
+    let layout = Layout::of(root)?;
+    Ok(GL_INCLUDES
+        .iter()
+        .flat_map(|d| ["-isystem".into(), layout.locate(Path::new(d)).dir.into()])
+        .collect())
+}
+
+/// The native side: a program for `arch` (an arches.toml key) at `bin`, the NDK's clang and [`CFLAGS`] against the arch's glibc (its sysroot row when cross). Not a static bionic one: it could not load the host's EGL and GLES, and the NDK's riscv64 libc.a needs vector and Zb instructions that rv64gc boards lack. Answers the ABI name of the APKs' side.
 fn program(root: &Path, arch: &str, frames: u32, bin: &Path) -> Result<String> {
     let (t, _) = target(root, arch)?;
+    let arches = arches::load(root)?;
+    let (build, _) = arches::build_machine(root, &arches)?;
     let src = root.join(FIXTURE).join("src");
+    let mut cc = t.cmd("clang");
+    // the last --target wins over the NDK wrapper's android one
+    cc.arg(format!("--target={arch}-linux-gnu"))
+        .arg("-fuse-ld=lld");
+    if arch != build {
+        let row = arches::find_host(&arches, arch)
+            .and_then(|h| h.host.sysroot.clone())
+            .with_context(|| format!("arches.toml [{arch}.host] has no sysroot"))?;
+        cc.arg(format!(
+            "--sysroot={}",
+            xtask::deps::sysroot_root(root, &row)?.display()
+        ));
+    }
     host_art::exec(
-        t.cmd("clang")
-            .arg("-static")
-            .args(CFLAGS)
+        cc.args(CFLAGS)
             .arg(format!("-DWL_FRAMES={frames}"))
-            .args([src.join("workloads.c"), src.join("main.c")])
+            .args(gl_includes(root)?)
+            .args([
+                src.join("workloads.c"),
+                src.join("gl.c"),
+                src.join("main.c"),
+            ])
             .arg("-o")
             .arg(bin)
-            .arg("-latomic"),
+            // the .so by name: the NDK's own Android libatomic.a would win `-latomic`
+            .args(["-lm", "-ldl", "-lpthread", "-l:libatomic.so.1"]),
         "NDK clang translation-cost program",
     )?;
     Ok(t.abi)
+}
+
+/// Runs `bin` with `env` and answers its output.
+fn output(bin: &Path, env: &[(&str, &str)]) -> Result<String> {
+    let done = Command::new(bin)
+        .envs(env.iter().copied())
+        .output()
+        .with_context(|| format!("running {}", bin.display()))?;
+    ensure!(done.status.success(), "{}: {}", bin.display(), done.status);
+    Ok(String::from_utf8(done.stdout)?)
+}
+
+/// The program's output on the app's GL driver `wanted`: as this process's environment picks it, else with a render path's variables (atl-broker's table: atld gives apps those where its probe finds that GPU).
+fn output_on(bin: &Path, wanted: Option<&str>) -> Result<String> {
+    let mut text = output(bin, &[])?;
+    for path in atl_broker::gpu::render_paths() {
+        if wanted.is_none() || renderer(&text) == wanted {
+            break;
+        }
+        text = output(bin, path.env)?;
+    }
+    Ok(text)
+}
+
+/// The GL driver a side's lines name.
+fn renderer(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|l| Some(l.split_once(RENDERER)?.1.trim()))
 }
 
 /// The arm64 app library, built into `dir` with `extra` flags.
@@ -251,11 +400,12 @@ fn library(root: &Path, frames: u32, dir: &Path, extra: &[&str]) -> Result<Nativ
             .arg(EXCLUSIVES)
             .args(extra)
             .arg(format!("-DWL_FRAMES={frames}"))
-            .args([src.join("workloads.c"), src.join("app.c")])
+            .args(gl_includes(root)?)
+            .args([src.join("workloads.c"), src.join("gl.c"), src.join("app.c")])
             .arg(format!("-Wl,-soname,{LIB}"))
             .arg("-o")
             .arg(&lib)
-            .arg("-llog"),
+            .args(["-llog", "-landroid", "-ldl", "-lm"]),
         "NDK clang translation-cost library",
     )?;
     Ok(NativeLibs {
@@ -289,6 +439,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 
 fn print_table(root: &Path, logs: &[PathBuf]) -> Result<ExitCode> {
     let mut all = Vec::new();
+    let mut drivers = std::collections::BTreeSet::new();
     for log in logs {
         let text =
             std::fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
@@ -298,13 +449,19 @@ fn print_table(root: &Path, logs: &[PathBuf]) -> Result<ExitCode> {
             log.display()
         );
         all.extend(lines(&text).with_context(|| log.display().to_string())?);
+        drivers.extend(renderer(&text).map(str::to_owned));
     }
     let (text, differ) = table(&all, &target(root, GUEST)?.0.abi)?;
     print!("{text}");
-    if differ.is_empty() {
+    if drivers.len() > 1 {
+        println!("translation-cost: the logs name different GL drivers: {drivers:?}");
+    }
+    if differ.is_empty() && drivers.len() <= 1 {
         return Ok(ExitCode::SUCCESS);
     }
-    println!("translation-cost: results differ: {}", differ.join(", "));
+    if !differ.is_empty() {
+        println!("translation-cost: results differ: {}", differ.join(", "));
+    }
     Ok(ExitCode::FAILURE)
 }
 
@@ -352,11 +509,6 @@ fn gate(root: &Path, args: &Args, host: &str, arch: &str) -> Result<ExitCode> {
 
     let bin = work.join("native");
     let abi = program(root, arch, args.frames, &bin)?;
-    let done = Command::new(&bin)
-        .output()
-        .with_context(|| format!("running {}", bin.display()))?;
-    ensure!(done.status.success(), "{}: {}", bin.display(), done.status);
-    let native = String::from_utf8(done.stdout)?;
 
     let broken: &[&str] = if args.break_result {
         &["-DWL_BREAK"]
@@ -394,8 +546,14 @@ fn gate(root: &Path, args: &Args, host: &str, arch: &str) -> Result<ExitCode> {
     if args.verbose {
         println!("---- app log\n{app}");
     }
+    let native = output_on(&bin, renderer(&app))?;
+    let drivers = (renderer(&native), renderer(&app));
     let (native, translated) = (lines(&native)?, lines(&app)?);
-    let checks = judge(&native, &translated, &abi, &guest_abi);
+    let mut checks = judge(&native, &translated, &abi, &guest_abi);
+    checks.push((
+        format!("one GL driver on both sides ({drivers:?})"),
+        drivers.0.is_some() && drivers.0 == drivers.1,
+    ));
     let rows: Vec<(&str, bool)> = checks.iter().map(|(w, ok)| (w.as_str(), *ok)).collect();
     if let Err(miss) = &outcome {
         let whys = match miss {
@@ -448,7 +606,12 @@ mod tests {
             .iter()
             .map(|n| {
                 format!(
-                    "I AtlTranslationCost: workload {n} abi={abi} build={build} frames=20 cpu_us={cpu:.1} wall_us={cpu:.1} wall_p50_us=1.0 sum={sum}\n"
+                    "I AtlTranslationCost: workload {n} abi={abi} build={build} frames=20 cpu_us={cpu:.1} wall_us={cpu:.1} wall_p50_us=1.0 sum={sum}{}\n",
+                    if n.starts_with("gl-") {
+                        " gl_cpu_us=1000.0 gpu_us=500.0 img=00000001"
+                    } else {
+                        ""
+                    }
                 )
             })
             .collect()
@@ -474,6 +637,10 @@ mod tests {
         );
         let cut: String = app.lines().skip(1).map(|l| format!("{l}\n")).collect();
         assert_eq!(failed(&native, &cut), 1);
+        assert_eq!(
+            failed(&native, &app.replacen("img=00000001", "img=00000002", 1)),
+            1
+        );
         // the host's own library ran instead of the translated one
         assert_eq!(failed(&native, &native), WORKLOADS.len());
         assert!(lines("I AtlTranslationCost: workload anim abi=arm64-v8a build=si").is_err());
@@ -491,6 +658,11 @@ mod tests {
             "{t}"
         );
         assert!(differ.is_empty());
+        // wall 9000 + finish 500 over 2000 + 500; 8000 of the translated CPU are the app's own
+        assert!(
+            t.contains("| gl-skin | translated | 8.000 | 1.000 | 9.000 | 0.500 | 9.500 | 3.8 |"),
+            "{t}"
+        );
         let all = lines(&text.replacen("sum=1", "sum=2", 1)).expect("lines");
         assert_eq!(table(&all, "arm64-v8a").expect("table").1, ["anim"]);
     }

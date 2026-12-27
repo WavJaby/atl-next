@@ -764,6 +764,10 @@ reason = "Apache-2.0 header; the added note that poly1305-donna is public domain
 # Reference only (sources.toml): nothing of it is compiled, so no file reaches the checked set; its LICENSE is Apache-2.0.
 unlabelled = "Apache-2.0"
 
+[upstream.raylib]
+# Test fixture only (xtask test translation-cost compiles rlgl.h into the fixture's app and program), never shipped, so no file reaches the checked set. Its LICENSE, rlgl.h's and raymath.h's notices are zlib; src/external/glad_gles2.h carries `SPDX-License-Identifier: (WTFPL OR CC0-1.0) AND Apache-2.0`.
+unlabelled = "Zlib"
+
 [upstream.llvm-android]
 # Reference only (sources.toml): nothing of it is compiled, so no file reaches the checked set; its LICENSE is Apache-2.0.
 unlabelled = "Apache-2.0"
