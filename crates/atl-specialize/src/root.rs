@@ -134,7 +134,7 @@ fn ordered(plan: &Plan) -> Vec<Op<'_>> {
     ops
 }
 
-/// One recursive bind, remounted read-only for [`Grant::Ro`].
+/// One recursive bind, remounted read-only for [`Grant::Ro`] and [`Grant::Search`].
 fn bind(stage: &Path, m: &crate::Mount) -> Result<(), Error> {
     {
         let target = inside(stage, &m.at);
@@ -156,7 +156,7 @@ fn bind(stage: &Path, m: &crate::Mount) -> Result<(), Error> {
                 std::io::Error::new(e.kind(), format!("{}: {e}", m.host.display()))
             })
             .step("bind")?;
-        if m.grant == Grant::Ro {
+        if matches!(m.grant, Grant::Ro | Grant::Search) {
             let flags = kept_flags(&target).step("statvfs bind")?;
             rustix::mount::mount_remount(
                 &target,

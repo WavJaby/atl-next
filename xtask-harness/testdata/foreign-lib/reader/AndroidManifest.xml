@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test foreign-lib`: reads the code of other packages in /data/app, some installed or updated by itself while it runs (INSTALL_PACKAGES by the product privapp allowlist). `.hidden` is left out of its queries. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlforeignreader"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
+
+    <queries>
+        <package android:name="com.example.atlforeigncode.before" />
+        <package android:name="com.example.atlforeigncode.after" />
+        <package android:name="com.example.atlforeigncode.updated" />
+    </queries>
+
+    <application android:label="ATL foreign reader">
+        <!-- no window, no hardware rendering: this gate stages no EGL driver -->
+        <activity android:name=".Main" android:exported="true"
+            android:hardwareAccelerated="false"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

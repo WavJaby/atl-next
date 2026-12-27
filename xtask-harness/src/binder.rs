@@ -137,6 +137,7 @@ pub(crate) fn spawn_of(cmd: &Command, uid: u32, context: &str) -> Result<Spawn> 
     Ok(Spawn {
         uid,
         context_manager: false,
+        code_view: None,
         // the gate's processes see the host's pids, as before sandbox tags existed: its checks read sender pids as host pids
         binder_pids: atl_broker::BinderPids::Host,
         context: context.to_owned(),

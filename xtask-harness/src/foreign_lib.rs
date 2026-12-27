@@ -10,6 +10,9 @@
 //!
 //! The caller and the owner carry one ABI: the host's own, or `--fixture-arch`'s, translated (by hand, as `test app`'s: check's rows build no engine).
 //! A compressed entry (the owner's library, deflated by the caller into a zip of its own) stays refused, by name.
+//!
+//! A second run (`code`) reads packages of /data/app: the reader, a system app that may install, opens the APK, the record, a resource and a class of packages installed before it started, installed by it, and updated by it,
+//! and of one its `<queries>` leave out: that one answers by its file only (AOSP: the files are world-readable, the package manager decides who hears of them). /data/app is not listed and no data dir shows.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -49,6 +52,9 @@ const GATE: &str = "foreign-lib";
 const FIXTURE: &str = "xtask-harness/testdata/foreign-lib";
 const CALLER: &str = "com.example.atlforeigncaller";
 const MODULE: &str = "AtlForeignOwner";
+const READER: &str = "com.example.atlforeignreader";
+/// The packages the reader reads: `<CODE><name>`.
+const CODE: &str = "com.example.atlforeigncode.";
 /// The library of loader kind `bare`: the one the caller looks up and deflates.
 const LIB: &str = "libatlforeign-bare.so";
 /// The first API level with 64-bit ABIs' full NDK and ELF TLS: any level the pinned NDK targets serves, the library uses neither.
@@ -123,6 +129,72 @@ fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
     rows
 }
 
+/// The checks over the reader's log (testdata/foreign-lib/reader). A device: base.apk is 0644 in a 0755 dir, so any app opens a path it knows; the package manager alone decides who hears of the package.
+fn judge_code(log: &str) -> Vec<(String, bool)> {
+    let is = |what: &str, want: &str| answer(log, &format!("{what}: ")) == Some(want);
+    let mut rows = Vec::new();
+    // STATUS_SUCCESS; the message is Android's own
+    for install in ["after install", "updated install"] {
+        rows.push((
+            format!("{install}: done while the reader runs"),
+            answer(log, &format!("{install}: ")).is_some_and(|a| a.starts_with("0 ")),
+        ));
+    }
+    rows.push((
+        "after: no code before its install".to_owned(),
+        is("after absent", "false"),
+    ));
+    rows.push((
+        "outdated file: version 1 before the update".to_owned(),
+        is("outdated file", "1"),
+    ));
+    for (phase, package, version) in [
+        ("before", "before", "1"),
+        ("after", "after", "1"),
+        ("updated", "updated", "2"),
+    ] {
+        let record = format!("{version} /data/app/{CODE}{package}/base.apk");
+        for (way, want) in [
+            ("file", version),
+            ("record", &record),
+            ("resource", version),
+            ("class", version),
+        ] {
+            rows.push((
+                format!("{phase} {way}: version {version}"),
+                is(&format!("{phase} {way}"), want),
+            ));
+        }
+    }
+    rows.push((
+        "hidden file: opens at its known path".to_owned(),
+        is("hidden file", "1"),
+    ));
+    for way in ["record", "resource", "class"] {
+        rows.push((
+            format!("hidden {way}: the package manager does not name it"),
+            answer(log, &format!("hidden {way}: ")).is_some_and(|a| {
+                a.starts_with("failed android.content.pm.PackageManager$NameNotFoundException")
+            }),
+        ));
+    }
+    // AOSP init.rc: /data/app is 0771 system:system, an app may pass it and not list it
+    rows.push((
+        "the dir of the installed packages is not listed".to_owned(),
+        is("list", "refused"),
+    ));
+    rows.push((
+        "another package's data dir stays hidden".to_owned(),
+        is("data", "false"),
+    ));
+    rows.push((
+        "another package's code is not writable".to_owned(),
+        answer(log, "write: ")
+            .is_some_and(|a| a.starts_with("failed java.io.FileNotFoundException")),
+    ));
+    rows
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let _ = Layout::of(root)?;
     let isa = args.fixture_arch.as_deref().unwrap_or(&args.host);
@@ -131,7 +203,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         "--host {}: no identity engine (arches.toml), so the caller needs a foreign --fixture-arch",
         args.host
     );
-    let rt = Runtime::new(
+    Ok(crate::system_scan::worst(&[
+        library_run(root, args, isa)?,
+        code_run(root, args)?,
+    ]))
+}
+
+fn runtime(root: &Path, args: &Args) -> Result<Runtime> {
+    Runtime::new(
         root,
         GATE,
         &args.host,
@@ -139,7 +218,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         args.java_out.as_deref(),
         GATE,
         args.verbose,
-    )?;
+    )
+}
+
+/// The caller's run: the owner's library through each loader.
+fn library_run(root: &Path, args: &Args, isa: &str) -> Result<ExitCode> {
+    let rt = runtime(root, args)?;
     let rt = if isa == args.host {
         rt
     } else {
@@ -193,9 +277,89 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         shell: None,
         log_tags: "*:d".into(),
     };
+    drive(&rt, &run, CALLER, &format!("{isa} caller"), args, |log| {
+        judge(log, &t.abi, &at)
+    })
+}
+
+/// The reader's run: packages of /data/app installed before it started, by itself while it runs, updated while it runs, and one its queries do not name.
+fn code_run(root: &Path, args: &Args) -> Result<ExitCode> {
+    let rt = runtime(root, args)?;
+    let work = rt.out.join(GATE).join("code");
+    std::fs::create_dir_all(&work)?;
+    let build = |name: &str, version: &str| -> Result<PathBuf> {
+        let source = work.join(format!("{name}-{version}-source"));
+        if source.exists() {
+            std::fs::remove_dir_all(&source)?;
+        }
+        crate::broadcast::copy_tree(&root.join(FIXTURE).join("code"), &source)?;
+        for file in [
+            "AndroidManifest.xml",
+            "res/values/strings.xml",
+            "java/com/example/atlforeigncode/Code.java",
+        ] {
+            let file = source.join(file);
+            let text = std::fs::read_to_string(&file)?;
+            ensure!(text.contains("VERSION"), "{}: no VERSION", file.display());
+            std::fs::write(
+                &file,
+                text.replace("VERSION", version).replace("NAME", name),
+            )?;
+        }
+        rt.apk.build(
+            &source,
+            &work.join(format!("{name}-{version}")),
+            &[],
+            None,
+            None,
+        )
+    };
+    let assets = work.join("assets");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::copy(build("after", "1")?, assets.join("after.apk"))?;
+    std::fs::copy(build("updated", "2")?, assets.join("updated2.apk"))?;
+    let packages = vec![
+        Package::base(build("before", "1")?),
+        Package::base(build("hidden", "1")?),
+        Package::base(build("updated", "1")?),
+    ];
+    let source = root.join(FIXTURE).join("reader");
+    let reader = rt
+        .apk
+        .build(&source, &work.join("reader"), &[], None, Some(&assets))?;
+    let product = atl_android_paths::PRODUCT;
+    let rt = rt
+        .with_fixture_file(
+            reader,
+            &format!("{product}/priv-app/AtlForeignReader/AtlForeignReader.apk"),
+        )
+        .with_fixture_file(
+            source.join("privapp-permissions.xml"),
+            &format!("{product}/etc/permissions/privapp-permissions-atl-foreign.xml"),
+        );
+    let run = Run {
+        root: work.join("root"),
+        scratch: work.join("scratch"),
+        launch: Some(READER.to_owned()),
+        packages,
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    drive(&rt, &run, READER, "code reader", args, judge_code)
+}
+
+/// Runs `run` until `app` logs [`DONE`], then prints the verdict of `judge` over its log.
+fn drive(
+    rt: &Runtime,
+    run: &Run,
+    app: &str,
+    who: &str,
+    args: &Args,
+    judge: impl Fn(&str) -> Vec<(String, bool)>,
+) -> Result<ExitCode> {
     let began = Instant::now();
-    let mut atld = rt.start_atld(&run)?;
-    let log = run.log(CALLER);
+    let mut atld = rt.start_atld(run)?;
+    let log = run.log(app);
     let done_line = |t: &str| t.contains(DONE);
     let done = Wait::log(
         "foreign-lib-done",
@@ -213,12 +377,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let read = atl_diag::logfiles::read;
     let text = read(&log);
     if args.verbose {
-        println!("---- caller log\n{text}");
+        println!("---- {who} log\n{text}");
     }
     for l in text.lines().filter(|l| l.contains("AtlForeignLib: ")) {
-        println!("{GATE}: {isa}: {}", l.trim_end());
+        println!("{GATE}: {who}: {}", l.trim_end());
     }
-    let checks = judge(&text, &t.abi, &at);
+    let checks = judge(&text);
     let checks: Vec<(&str, bool)> = checks.iter().map(|(w, ok)| (w.as_str(), *ok)).collect();
     let mut whys = match &outcome {
         Err(late @ Miss::Late { .. }) => stopped_at(GATE, &checks, late),
@@ -229,7 +393,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     }
     if whys.is_empty() {
         println!(
-            "{GATE}: pass ({} checks, {isa} caller, in {:.1?})",
+            "{GATE}: pass ({} checks, {who}, in {:.1?})",
             checks.len(),
             began.elapsed()
         );
@@ -243,11 +407,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     {
         return Ok(code);
     }
-    for (what, text) in [
-        ("atld", &atld_text),
-        ("services", &services),
-        ("caller", &text),
-    ] {
+    for (what, text) in [("atld", &atld_text), ("services", &services), (who, &text)] {
         let lines: Vec<&str> = text.lines().collect();
         println!(
             "---- {what} log (last {TAIL})\n{}",
@@ -321,5 +481,55 @@ stored compressed: failed java.lang.UnsatisfiedLinkError: /z: entry lib/arm64-v8
                 "a compressed entry is refused by name"
             ]
         );
+    }
+
+    /// The reader's lines of a good run.
+    const READ: &str = "before file: 1
+before record: 1 /data/app/com.example.atlforeigncode.before/base.apk
+before resource: 1
+before class: 1
+after absent: false
+after install: 0 INSTALL_SUCCEEDED
+after file: 1
+after record: 1 /data/app/com.example.atlforeigncode.after/base.apk
+after resource: 1
+after class: 1
+outdated file: 1
+updated install: 0 INSTALL_SUCCEEDED
+updated file: 2
+updated record: 2 /data/app/com.example.atlforeigncode.updated/base.apk
+updated resource: 2
+updated class: 2
+hidden file: 1
+hidden record: failed android.content.pm.PackageManager$NameNotFoundException: com.example.atlforeigncode.hidden
+hidden resource: failed android.content.pm.PackageManager$NameNotFoundException: Application package com.example.atlforeigncode.hidden not found
+hidden class: failed android.content.pm.PackageManager$NameNotFoundException: Application package com.example.atlforeigncode.hidden not found
+list: refused
+data: false
+write: failed java.io.FileNotFoundException: /data/app/com.example.atlforeigncode.before/base.apk: open failed: EROFS (Read-only file system)";
+
+    /// Every line of the reader is judged: a good run passes, and a line with another answer fails exactly one check.
+    #[test]
+    fn each_line_of_the_reader_has_its_check() {
+        let failed = |changed: Option<&str>| {
+            let log: Vec<String> = READ
+                .lines()
+                .map(|l| match l.split_once(": ") {
+                    Some((what, _)) if changed == Some(what) => {
+                        format!("I AtlForeignLib: {what}: other")
+                    }
+                    _ => format!("I AtlForeignLib: {l}"),
+                })
+                .collect();
+            judge_code(&log.join("\n"))
+                .iter()
+                .filter(|(_, ok)| !ok)
+                .count()
+        };
+        assert_eq!(failed(None), 0);
+        for line in READ.lines() {
+            let what = line.split_once(": ").expect("a line").0;
+            assert_eq!(failed(Some(what)), 1, "{what}");
+        }
     }
 }
