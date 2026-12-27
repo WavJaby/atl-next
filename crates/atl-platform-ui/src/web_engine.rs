@@ -143,6 +143,9 @@ impl WebEngine for PlatformWebEngine {
                     }
                 }
                 web_event::POPUP_CLOSED => WebEvent::PopupClosed,
+                web_event::RENDER_PROCESS_GONE => WebEvent::RenderProcessGone {
+                    crashed: e.flags & web_event::FLAG_CRASHED != 0,
+                },
                 _ => return,
             };
             deliver(&events, ev);

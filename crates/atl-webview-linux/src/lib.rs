@@ -248,7 +248,7 @@ struct Events {
     provider_load: std::cell::Cell<bool>,
     /// The main frame is loading (load-changed Started .. Finished): a navigation decision for an engine-loaded scheme, of type "other", without gesture or redirect, in this window is taken for a subframe's first load.
     main_loading: std::cell::Cell<bool>,
-    /// The URL of the main-frame navigation last let through, reported by the next load start: after a cross-site navigation (WebKit swaps the web process) the view's URI still names the old
+    /// The URL of the main-frame navigation last let through, reported by the next load start: after a cross-site navigation the view's URI may still name the old
     /// page at load-changed Started (measured: test app row webview-http). Taken by the next load start, cleared by every decision.
     navigating: RefCell<Option<String>>,
     /// The current main-frame load's URL for its LOAD_FINISHED: the started one, then the view's from redirect / commit on; a load that failed before commit keeps the URL it was started for.
@@ -617,12 +617,8 @@ fn connect_popups(web: &webkit6::WebView, events: &Rc<Events>) {
         }
         // an open inside an evaluate this view started is no gesture (AOSP; `Events::evaluating`), whatever WebKit's evaluate grants
         let gesture = action.is_user_gesture() && ev.evaluating.get() == 0;
-        // the related view shares the opener's web process, script controller and (WebKit default) settings: the settings are made private here, the destination's replace them at adoption
-        let child = webkit6::WebView::builder().related_view(parent).build();
-        let private = webkit6::Settings::new();
-        private.set_enable_javascript(false);
-        private.set_enable_html5_local_storage(false);
-        child.set_settings(&private);
+        // the opener's related view, made as every view is; the destination's settings replace its own at adoption
+        let child = new_web_view(Some(parent));
         let cev = Events::new(SendCallback::new(|_: &WebEventView| {}));
         cev.active.set(false);
         cev.park.replace(Some(Park {
@@ -657,32 +653,36 @@ fn connect_popups(web: &webkit6::WebView, events: &Rc<Events>) {
     let ev = events.clone();
     web.connect_close(move |_| {
         if ev.park.borrow().is_some() {
-            // a parked popup closed by its page before adoption: cancelled, its opener told
-            let Some((opener, p)) = PENDING.with_borrow_mut(|m| {
-                let k = m
-                    .iter()
-                    .find(|(_, p)| Rc::ptr_eq(&p.events, &ev))
-                    .map(|(k, _)| *k)?;
-                m.remove(&k).map(|p| (k, p))
-            }) else {
-                return;
-            };
-            let token = p.token;
-            discard_popup(p);
-            if let Some(oev) = VIEWS.with_borrow(|m| m.get(&opener).map(|v| Rc::clone(&v.events))) {
-                oev.push(Pending {
-                    kind: web_event::POPUP_CANCELLED,
-                    popup_token: token,
-                    ..Pending::default()
-                });
-            }
-            return;
+            // a parked popup closed by its page before adoption
+            return cancel_parked(&ev);
         }
         // a retired view (view_drop's own try_close) pushes nothing; an adopted popup reports once
         if ev.popup.get() && !ev.closed.replace(true) {
             ev.emit(web_event::POPUP_CLOSED, "", "", 0, 0, None);
         }
     });
+}
+
+/// Cancels the parked popup whose events are `ev` (its opener told); none: nothing.
+fn cancel_parked(ev: &Rc<Events>) {
+    let Some((opener, p)) = PENDING.with_borrow_mut(|m| {
+        let k = m
+            .iter()
+            .find(|(_, p)| Rc::ptr_eq(&p.events, ev))
+            .map(|(k, _)| *k)?;
+        m.remove(&k).map(|p| (k, p))
+    }) else {
+        return;
+    };
+    let token = p.token;
+    discard_popup(p);
+    if let Some(oev) = VIEWS.with_borrow(|m| m.get(&opener).map(|v| Rc::clone(&v.events))) {
+        oev.push(Pending {
+            kind: web_event::POPUP_CANCELLED,
+            popup_token: token,
+            ..Pending::default()
+        });
+    }
 }
 
 unsafe extern "C" fn view_cancel_popup(key: i32, token: u64) {
@@ -807,7 +807,8 @@ fn create(key: i32, events: SendCallback<WebEventView>, mut shown: SendCallback<
             webkit6::functions::micro_version()
         );
     });
-    let (web, events) = build_view(events);
+    let web = new_web_view(None);
+    let events = Events::new(events);
     events.key.set(key);
     connect_view(&web, &events);
     connect_popups(&web, &events);
@@ -828,27 +829,72 @@ fn create(key: i32, events: SendCallback<WebEventView>, mut shown: SendCallback<
     });
 }
 
-/// The engine defaults and the event sink; no signal connected yet ([`connect_view`]).
-fn build_view(events: SendCallback<WebEventView>) -> (webkit6::WebView, Rc<Events>) {
+/// A view with the engine defaults; no signal connected yet ([`connect_view`]). Android runs all WebViews of an app in one renderer process: the view is related to `related` (else any live view),
+/// which makes WebKit reuse that view's web process while one lives; after the last one the process ends. Settings are the view's own, scripts and the network session the app's.
+fn new_web_view(related: Option<&webkit6::WebView>) -> webkit6::WebView {
+    let other = related.cloned().or_else(|| {
+        VIEWS
+            .with_borrow(|m| m.values().next().map(|v| v.web.clone()))
+            .or_else(|| PENDING.with_borrow(|m| m.values().next().map(|p| p.web.clone())))
+    });
+    let settings = webkit6::Settings::new();
+    settings.set_enable_javascript(false);
+    settings.set_enable_html5_local_storage(false);
     // autoplay is the app's setting alone (WebSettings.setMediaPlaybackRequiresUserGesture -> media-playback-requires-user-gesture): WebKit's own policy, ALLOW_WITHOUT_SOUND by default,
     // would refuse an audible play() the app allowed (NotAllowedError), which Android's WebView plays. Construct-only on the view, so set here once.
-    let web = webkit6::WebView::builder()
+    let builder = webkit6::WebView::builder()
+        .settings(&settings)
         .user_content_manager(&with_scripts(|s| s.ucm.clone()))
         .website_policies(
             &webkit6::WebsitePolicies::builder()
                 .autoplay(webkit6::AutoplayPolicy::Allow)
                 .build(),
-        )
-        .build();
-    if let Some(s) = WebViewExt::settings(&web) {
-        s.set_enable_javascript(false);
-        s.set_enable_html5_local_storage(false);
+        );
+    let web = match &other {
+        Some(o) => builder.related_view(o),
+        None => builder,
     }
-    (web, Events::new(events))
+    .build();
+    // on the built view: set on the settings before the view is made it has no effect (measured: 4 related views, 7 processes)
+    one_process_across_sites(&settings);
+    web
+}
+
+/// WebKit otherwise swaps to another web process on each cross-site navigation and keeps the old one cached (measured: 8 related views on 8 sites, 15 processes, all kept after the views
+/// were destroyed). Android's WebView has no site isolation: its one renderer holds every site. Not `UsesSingleWebProcess`: measured without effect.
+fn one_process_across_sites(settings: &webkit6::Settings) {
+    let features = webkit6::Settings::all_features();
+    let swap = features
+        .iter()
+        .flat_map(|l| (0..l.length()).filter_map(|i| l.get(i)))
+        .find(|f| {
+            f.identifier()
+                .is_some_and(|id| id == "ProcessSwapOnCrossSiteNavigation")
+        });
+    match swap {
+        Some(f) => settings.set_feature_enabled(&f, false),
+        None => tracing::warn!(
+            "webview: no ProcessSwapOnCrossSiteNavigation feature; web processes are per site"
+        ),
+    }
 }
 
 /// Connects every engine signal of `web` to `events`; [`Events::retire`] silences them all.
 fn connect_view(web: &webkit6::WebView, events: &Rc<Events>) {
+    let ev = events.clone();
+    web.connect_web_process_terminated(move |_, reason| {
+        // a parked popup has no key to report under; its opener shares the process and reports for itself
+        if ev.park.borrow().is_some() {
+            return cancel_parked(&ev);
+        }
+        let crashed = reason == webkit6::WebProcessTerminationReason::Crashed;
+        tracing::warn!("webview[{}]: web process gone: {reason:?}", ev.key.get());
+        ev.push(Pending {
+            kind: web_event::RENDER_PROCESS_GONE,
+            flags: if crashed { web_event::FLAG_CRASHED } else { 0 },
+            ..Pending::default()
+        });
+    });
     let ev = events.clone();
     web.connect_uri_notify(move |w| ev.location_changed(w));
     if let Some(list) = web.back_forward_list() {

@@ -251,6 +251,11 @@ pub enum WebEvent {
     /// A Cancel claim ([`InputClaim::Cancel`]: a parent intercepted) found the page mid-press: its Down's press reached the page, and no toolkit API sends the page a cancel (webview plan S2.2), a divergence
     /// the provider counts. Reported while the claim's held events are processed, before any later claim's.
     PressNotCancelled,
+    /// The view's web process is gone. Every view of the app shares it, so each reports it; a later load starts another.
+    RenderProcessGone {
+        /// It crashed; false: it was killed (memory limit).
+        crashed: bool,
+    },
     /// A navigation's response is one the engine does not show (a type it cannot render, or `Content-Disposition: attachment`): the navigation was dropped, nothing is saved.
     Download {
         /// The response's URL.

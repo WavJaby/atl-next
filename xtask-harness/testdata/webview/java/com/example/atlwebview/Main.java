@@ -8,9 +8,11 @@ import android.os.Looper;
 import android.os.Message;
 import android.util.Log;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -22,6 +24,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -116,6 +119,12 @@ public class Main extends Activity {
     static final int[] CHILD_RECT = {400, 280, 720, 480};
     static final int POPUP_TIMEOUT_MS = 10000;
     static final int PHASE_CONTROL = 0, PHASE_REAL = 1, PHASE_SCRIPT = 2;
+    static final int RENDERER_VIEWS = 4, RENDERER_START_MS = 500;
+    private WebView child;
+    private View next;
+    private final ArrayList<WebView> rendered = new ArrayList<>();
+    private int renderersUp;
+    private int rendererPhase;
     private Handler main;
     private WebView opener;
     private volatile int port;
@@ -342,6 +351,12 @@ public class Main extends Activity {
         Log.i(TAG, "wv popup create n=" + creates + " gesture=" + isUserGesture + " phase=" + phase);
         if (phase == PHASE_SCRIPT) {
             Log.i(TAG, "wv popup script-open gesture=" + isUserGesture + " creates=" + creates);
+            main.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    startRendererGate();
+                }
+            }, RENDERER_START_MS);
             return false;
         }
         if (phase != PHASE_REAL || creates != 1) {
@@ -352,6 +367,7 @@ public class Main extends Activity {
         }
         gesture = isUserGesture;
         final WebView c = new WebView(this);
+        child = c;
         c.getSettings().setJavaScriptEnabled(true);
         c.setWebViewClient(new WebViewClient() {
             @Override
@@ -402,6 +418,106 @@ public class Main extends Activity {
             }
         });
         return true;
+    }
+
+    /**
+     * The renderer gate (webview.rs drive_renderer), after the popup cases: AOSP's WebViews of one app share one renderer process. {@code RENDERER_VIEWS} more views, alternating between two
+     * sites, view 0 alone with a JavaScript interface and the last one with JavaScript off (neither may show in another view). The harness counts web processes and clicks `next` between
+     * phases: ready (all views up) -> armed (the other views destroyed; the harness kills the process) -> gone (each view told once) -> reloaded (a new view's load starts one process) ->
+     * destroyed (all destroyed).
+     */
+    private void startRendererGate() {
+        next = new View(this);
+        next.setBackgroundColor(OVERLAY);
+        next.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                advanceRendererGate();
+            }
+        });
+        place(next, 40, 400, 60, 40);
+        for (int i = 0; i < RENDERER_VIEWS; i++) {
+            final WebView w = rendererView(i);
+            if (i == 0) {
+                w.addJavascriptInterface(new PopupBridge(), "secretA");
+            }
+            if (i == RENDERER_VIEWS - 1) {
+                w.getSettings().setJavaScriptEnabled(false);
+            }
+            place(w, 40 + 70 * i, 300, 60, 60);
+            w.loadUrl("http://" + (i % 2 == 0 ? "127.0.0.1" : "localhost") + ":" + port + "/renderer?" + i);
+        }
+    }
+
+    private WebView rendererView(final int i) {
+        final WebView w = new WebView(this);
+        w.getSettings().setJavaScriptEnabled(true);
+        rendered.add(w);
+        w.setWebViewClient(new WebViewClient() {
+            private boolean finished;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                if (i == RENDERER_VIEWS) {
+                    Log.i(TAG, "wv renderer reloaded");
+                } else if (++renderersUp == RENDERER_VIEWS) {
+                    // the titles follow their pages' load; one second is past any of them
+                    main.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            Log.i(TAG, "wv renderer ready titles=" + titles() + " next=" + rect(next));
+                        }
+                    }, 1000);
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                Log.i(TAG, "wv renderer gone view=" + i + " crashed=" + detail.didCrash());
+                return true;
+            }
+        });
+        return w;
+    }
+
+    private String titles() {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < rendered.size(); i++) {
+            s.append(i == 0 ? "" : "|").append(rendered.get(i).getTitle());
+        }
+        return s.toString();
+    }
+
+    private void advanceRendererGate() {
+        rendererPhase++;
+        if (rendererPhase == 1) {
+            destroy((WebView) web);
+            destroy(opener);
+            destroy(child);
+            opener = null;
+            Log.i(TAG, "wv renderer armed");
+        } else if (rendererPhase == 2) {
+            WebView w = rendererView(RENDERER_VIEWS);
+            place(w, 40 + 70 * RENDERER_VIEWS, 300, 60, 60);
+            w.loadUrl(base() + "/renderer?new");
+        } else {
+            for (WebView w : rendered) {
+                destroy(w);
+            }
+            Log.i(TAG, "wv renderer destroyed");
+        }
+    }
+
+    private static void destroy(WebView w) {
+        if (w == null) {
+            return;
+        }
+        ((ViewGroup) w.getParent()).removeView(w);
+        w.destroy();
     }
 
     /** Starts the popup scenario (after the keyboard cases): the opener is placed and loads the control route, whose script clicks the anchor with popups disabled. */
@@ -523,6 +639,9 @@ public class Main extends Activity {
         if ("/opener".equals(route)) {
             return "<html><head><title>opener</title></head><body style='margin:0;background:#204060'>" + anchor
                     + "<script>if (window.atlBridge) atlBridge.report('opener', navigator.userAgent, String(window.opener === null));</script></body></html>";
+        }
+        if ("/renderer".equals(route)) {
+            return "<html><head><title>nojs</title></head><body style='margin:0;background:#204060'><script>document.title='secret-' + typeof window.secretA;</script></body></html>";
         }
         if ("/popup".equals(route)) {
             return "<html><head><title>popup</title></head><body style='margin:0;background:#ffd800' onclick='atlBridge.tap()'>"
