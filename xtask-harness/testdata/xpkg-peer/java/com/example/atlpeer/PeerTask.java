@@ -17,8 +17,8 @@ import android.widget.TextView;
  * its application context, as a worker thread of an app does: allowed, as this uid shows a window.
  */
 public class PeerTask extends Activity {
-    /** Longer than the caller waits before its second start (Xpkg.Caller AGAIN_MS), counted from this activity's own resume, which is later than the first start. */
-    private static final long SHOWN_MS = 6000;
+    /** Holds this process's Task past the xpkg-again sheets (PeerAgain, started after the caller's second start): the process lives while they show (app.rs xpkg_again_failures). */
+    private static final long SHOWN_MS = 15000;
     private boolean bgStarted;
 
     @Override

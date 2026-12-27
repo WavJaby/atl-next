@@ -1263,7 +1263,7 @@ const XPKG_BG_PROCESS: &str = "com.example.atlpeer:bg";
 /// xpkg-task: the peer's launch intent (NEW_TASK) started for a result: the result is cancelled at once (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718; a resumed caller is paused
 /// around its delivery, ActivityThread.handleSendResult: p, s34, r), the peer's :task process starts and shows a Task of its own; the caller's window stays visible beside it, so it is not stopped (multi-window: every visible Task's top stays resumed, Android 10+).
 /// The second start of the same intent only brings that Task to front (complyActivityFlags :2590-2596): no second activity, no new intent.
-const XPKG_LINES: [Line; 4] = [
+const XPKG_LINES: [Line; 5] = [
     Line {
         row: "xpkg-result",
         prefix: "AtlTest: xpkg-result: ",
@@ -1290,7 +1290,34 @@ const XPKG_LINES: [Line; 4] = [
         want: Want::Exact("Caller[p,s34:0:none,r]"),
         timing: Timing::Async,
     },
+    Line {
+        row: "xpkg-again",
+        prefix: "AtlTest: xpkg-again: ",
+        want: Want::Exact("results=2"),
+        timing: Timing::Async,
+    },
 ];
+
+/// xpkg-again: the caller starts PeerAgain for a result twice, after PeerTask has its own Task open in the peer's ":task" process; each sheet is a sheet of the caller's Task, a second OPEN_TASK
+/// of it in that process after the first sheet closed. Both results arrive (XPKG_LINES, `results=2`), and the process opens the caller's Task's window twice and presents each: a window
+/// the process refuses is silent otherwise, and results alone prove nothing (each sheet finishes itself, window or not). The PeerTask window and the two sheets make three of each line.
+fn xpkg_again_failures(task_log: &str) -> Vec<String> {
+    let count = |needle: &str| task_log.lines().filter(|l| l.contains(needle)).count();
+    let mut whys = Vec::new();
+    for (needle, want) in [
+        ("AtlPeer: again created ", 2),
+        ("opening the window of task ", 3),
+        ("first present", 3),
+    ] {
+        let n = count(needle);
+        if n != want {
+            whys.push(format!(
+                "xpkg-again: {n} lines {needle:?} in the task process, want {want}"
+            ));
+        }
+    }
+    whys
+}
 
 /// Every judged prefix line: LOG_LINES, FLAG_LINES, TASK_LINES and XPKG_LINES.
 fn judged_lines() -> impl Iterator<Item = &'static Line> {
@@ -5667,6 +5694,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             + &read(&run.log(XPKG_TASK_PROCESS))
             + &read(&run.log(XPKG_BG_PROCESS));
         whys.extend(xpkg_failures(&peer_log, &services_log));
+        whys.extend(xpkg_again_failures(&read(&run.log(XPKG_TASK_PROCESS))));
     }
     // the application context's software-layer limit (Main.drawingCache): 0 hides every software-layer view
     if passed {
@@ -7081,6 +7109,25 @@ mod tests {
 
     /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle request, one child window, the parent applied
     /// when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
+    /// xpkg-again: the second sheet needs its own open and present lines (counts of 2, 3, 3); each short count is its own reason.
+    #[test]
+    fn xpkg_again_needs_both_opens_and_presents() {
+        let task = [
+            "AtlPeer: again created pid=1",
+            "atl-composer: ui: opening the window of task 3 as a child window",
+            "atl-composer: ui: task 3 first present after_open_ms=5",
+            "AtlPeer: again created pid=2",
+            "atl-composer: ui: opening the window of task 3 as a child window",
+            "atl-composer: ui: task 3 first present after_open_ms=6",
+        ];
+        let base = "atl-composer: ui: opening the window of task 1\natl-composer: ui: task 1 first present after_open_ms=4\n";
+        let full = format!("{}{base}", task.join("\n"));
+        assert_eq!(xpkg_again_failures(&full), Vec::<String>::new());
+        // the refused second open: the process logs no open and no present for it
+        let refused: String = full.lines().take(3).map(|l| format!("{l}\n")).collect();
+        assert_eq!(xpkg_again_failures(&refused).len(), 3);
+    }
+
     #[test]
     fn xpkg_needs_each_callee_fact() {
         let peer = "I AtlPeer: process created pid=7\n\
