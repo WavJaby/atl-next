@@ -17,8 +17,8 @@ use atl_libgui_parcel::state::FloatRect;
 use crate::audio::AudioError;
 use crate::webview::{CookiePolicy, WebSetting};
 use crate::{
-    LooperPoster, MmSize, Monitor, Painted, PhysSize, QuadRelease, Rotation, Scale, TextInputEvent,
-    UiError,
+    Imports, LooperPoster, MmSize, Monitor, Painted, PhysSize, QuadRelease, Rotation, Scale,
+    TextInputEvent, UiError,
 };
 
 /// The module's file name, found by the dynamic loader's search path (the runtime library dir the process's `LD_LIBRARY_PATH` names, as for the GL driver).
@@ -718,6 +718,7 @@ impl TextInputEventView {
 pub struct PaintedView {
     releases: *const ReleaseView,
     len: usize,
+    imports: ImportsView,
 }
 
 /// One [`QuadRelease`]; `fence` -1 = none.
@@ -726,6 +727,35 @@ pub struct ReleaseView {
     layer_id: i32,
     buffer_key: u64,
     fence: c_int,
+}
+
+/// [`Imports`] for one call; `present` 0 = the frame had no buffer quad (the counts are then 0).
+#[repr(C)]
+pub struct ImportsView {
+    present: u32,
+    dmabuf: u32,
+    gl: u32,
+    memory: u32,
+}
+
+impl ImportsView {
+    fn of(imports: Option<Imports>) -> Self {
+        let counts = imports.unwrap_or_default();
+        Self {
+            present: u32::from(imports.is_some()),
+            dmabuf: counts.dmabuf,
+            gl: counts.gl,
+            memory: counts.memory,
+        }
+    }
+
+    fn get(&self) -> Option<Imports> {
+        (self.present != 0).then_some(Imports {
+            dmabuf: self.dmabuf,
+            gl: self.gl,
+            memory: self.memory,
+        })
+    }
 }
 
 impl PaintedView {
@@ -740,6 +770,7 @@ impl PaintedView {
         Self {
             releases: storage.as_ptr(),
             len: storage.len(),
+            imports: ImportsView::of(p.imports),
         }
     }
 
@@ -760,7 +791,53 @@ impl PaintedView {
                     release_fence: (r.fence >= 0).then(|| unsafe { OwnedFd::from_raw_fd(r.fence) }),
                 })
                 .collect(),
+            imports: self.imports.get(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ImportTier;
+
+    /// The releases and the tier counts cross the view intact; a frame without a buffer quad stays None (not zero counts).
+    #[test]
+    fn painted_round_trips_through_the_view() {
+        for imports in [
+            None,
+            Some(Imports {
+                dmabuf: 2,
+                gl: 1,
+                memory: 0,
+            }),
+            Some(Imports::of([ImportTier::Memory])),
+        ] {
+            let mut storage = Vec::new();
+            let painted = Painted {
+                releases: Vec::new(),
+                imports,
+            };
+            let view = PaintedView::of(painted, &mut storage);
+            // SAFETY: `storage` is alive for the view, and this is its only take.
+            let got = unsafe { view.take() };
+            assert_eq!(got.imports, imports);
+            assert!(got.releases.is_empty());
+        }
+    }
+
+    /// The counts of a hand-written tier list: one per buffer, each in its own tier.
+    #[test]
+    fn imports_count_one_per_buffer_per_tier() {
+        assert_eq!(
+            Imports::of([ImportTier::Dmabuf, ImportTier::Gl, ImportTier::Dmabuf]),
+            Imports {
+                dmabuf: 2,
+                gl: 1,
+                memory: 0,
+            }
+        );
+        assert_eq!(Imports::of([]), Imports::default());
     }
 }
 

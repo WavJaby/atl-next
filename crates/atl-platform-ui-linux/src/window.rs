@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use atl_gralloc_dmabuf::{SYNC_WRITE, export_sync_file};
 use atl_platform_ui_api::{
-    Capture, CursorShape, FrameClock, FrameTick, InputEvent, InputSource, Locks, Monitor,
+    Capture, CursorShape, FrameClock, FrameTick, Imports, InputEvent, InputSource, Locks, Monitor,
     OverlayRow, Painted, PhysSize, PointerPhase, PresentError, PresentTiming, QuadRelease, Scale,
     Scene, TouchPhase, UiError, Window, WindowAttributes,
 };
@@ -168,12 +168,18 @@ impl Shared {
             tracing::info!("atl-platform-ui: opening size granted");
         }
         let retired = std::mem::take(&mut *self.retired.borrow_mut());
-        self.release(retired);
+        // the buffers the painted scene draws, by the tier each was built with; no buffer quad: None (the frame says nothing new)
+        let imports = {
+            let shown = self.shown.borrow();
+            (!shown.is_empty()).then(|| Imports::of(shown.iter().map(|s| s.tier)))
+        };
+        self.release(retired, imports);
     }
 
     /// Gives `buffers` back, each with the reservation fences of its dma-buf as release fence (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` for a write: every pending GPU read of it, by the last paint or an earlier one; design §3.4).
     /// A driver that attaches no implicit fences (WSL: GSK on llvmpipe, which finishes rendering before the swap) yields an already-signalled fence.
-    fn release(&self, buffers: Vec<scene::Shown>) {
+    /// `imports`: the painted frame's buffers by tier, reported with them.
+    fn release(&self, buffers: Vec<scene::Shown>, imports: Option<Imports>) {
         let releases = buffers
             .into_iter()
             .map(|s| {
@@ -195,7 +201,7 @@ impl Shared {
                 }
             })
             .collect();
-        self.on_painted.call(|f| f(Painted { releases }));
+        self.on_painted.call(|f| f(Painted { releases, imports }));
     }
 
     /// Reports the presentation samples that came since the last report, in order (presentation.rs); their feedback totals go on the paint line.
@@ -868,7 +874,7 @@ impl Window for GtkWindow {
         self.window.destroy();
         let mut buffers = std::mem::take(&mut *self.shared.shown.borrow_mut());
         buffers.append(&mut self.shared.retired.borrow_mut());
-        self.shared.release(buffers);
+        self.shared.release(buffers, None);
     }
 
     fn set_size(&self, size: PhysSize) {

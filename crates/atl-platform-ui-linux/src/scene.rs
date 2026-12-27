@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 
 use atl_compositor::scene::{Content, Quad, Scene};
 use atl_libgui_parcel::state::FloatRect;
-use atl_platform_ui_api::{DeviceNumber, PresentError};
+use atl_platform_ui_api::{DeviceNumber, ImportTier, PresentError};
 use atl_scene_buffer::DmabufView;
 use gtk4::prelude::*;
 use gtk4::{gdk, graphene, gsk};
@@ -35,6 +35,8 @@ pub struct Shown {
     pub frame_number: u64,
     pub opaque: bool,
     pub texture: gdk::Texture,
+    /// The tier that built `texture` (dmabuf.rs); a reused texture keeps it.
+    pub tier: ImportTier,
 }
 
 impl Shown {
@@ -142,9 +144,9 @@ fn quad_node(
         .iter()
         .chain(shown.iter())
         .find(|s| s.same_content(b.buffer.id, b.frame_number, b.opaque))
-        .map(|s| s.texture.clone());
-    let texture = match reused {
-        Some(t) => t,
+        .map(|s| (s.texture.clone(), s.tier));
+    let (texture, tier) = match reused {
+        Some(built) => built,
         None => dmabuf::texture(display, &b.buffer, &view, b.opaque).map_err(fail)?,
     };
     let first = view
@@ -160,6 +162,7 @@ fn quad_node(
         frame_number: b.frame_number,
         opaque: b.opaque,
         texture: texture.clone(),
+        tier,
     });
     let (width, height) = (view.layout.width as f32, view.layout.height as f32);
     let whole = graphene::Rect::new(0.0, 0.0, width, height);

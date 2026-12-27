@@ -786,6 +786,10 @@ fn wire(
         let composer = Arc::clone(&session.process.composer);
         let mut first_paint = true;
         window.on_painted(move |p| {
+            // the overlay's import row: the painted frame's tiers, on this display thread (overlay.rs); a frame without a buffer says nothing new
+            if let Some(imports) = p.imports {
+                OVERLAYS.with_borrow_mut(|o| o.entry(task).or_default().record_imports(imports));
+            }
             reports.released(
                 p.releases
                     .into_iter()

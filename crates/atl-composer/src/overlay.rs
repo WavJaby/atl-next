@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The desktop debug overlay (req:92, plan debug-overlay.md S2 to S5): fps, render size against the window, the window's scale, the refused frames, the app's cpu, memory and gpu use, the path the GLES driver renders on, and the sensors in use, drawn by the window outside the app's surfaces (`Window::set_overlay`).
-//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`], of the driver's last report (atl-egl-host report.rs) and of the services' last sensor answer and its age; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
+//! The rows are a function of the last closed [`Second`] and its age, of the last [`Usage`], of the driver's last report (atl-egl-host report.rs), of the window's last painted import tiers and of the services' last sensor answer and its age; ui_window.rs owns the window, the time, the refresh and the reads (usage.rs).
 //! The chord (Right Shift + F12) is recognised here, in the input thread, and swallowed before dispatch.
 
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use atl_egl_host::report::{self, Destination, DriverReport, Lookup, WindowTier};
 use atl_gralloc::node::is_software_renderer;
-use atl_platform_ui::OverlayRow;
+use atl_platform_ui::{Imports, OverlayRow};
 use atl_services_types::compositor_registry::{AccelerometerSource, OverlayMode, SensorStatus};
 use atl_services_types::display_model::DENSITY_DEFAULT;
 
@@ -221,6 +221,30 @@ fn driver_rows(r: &DriverReport) -> Vec<OverlayRow> {
     rows
 }
 
+/// How the window drew the app's buffers: the tier of each, the slowest first, a count when there are several (`x2`). None before a frame with a buffer: `NONE_YET`.
+fn import_row(imports: Option<Imports>) -> OverlayRow {
+    let text = match imports {
+        None => NONE_YET.to_owned(),
+        Some(counts) => [
+            ("CPU copy", counts.memory),
+            ("GL draw", counts.gl),
+            ("GTK dmabuf", counts.dmabuf),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| {
+            if n == 1 {
+                name.to_owned()
+            } else {
+                format!("{name} x{n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", "),
+    };
+    row("gtk import", text)
+}
+
 /// The report of this process's GLES driver, at the path AOSP's libEGL loads it by.
 pub fn gl_driver() -> Lookup {
     report::read(
@@ -352,9 +376,16 @@ pub struct Overlay {
     usage: Usage,
     gl: Lookup,
     sensors: Sensors,
+    /// The window's last painted frame that drew buffers (ui_window.rs on_painted); kept across hide, since it is the window's fact.
+    imports: Option<Imports>,
 }
 
 impl Overlay {
+    /// A painted frame that drew buffers, by tier.
+    pub fn record_imports(&mut self, imports: Imports) {
+        self.imports = Some(imports);
+    }
+
     /// The services' answer, got at `at`.
     pub fn record_sensors(
         &mut self,
@@ -411,6 +442,7 @@ impl Overlay {
         self.visible().then(|| {
             let mut rows = rows_at(self.last.as_ref(), now, scale, &self.usage);
             rows.extend(gl_rows(&self.gl));
+            rows.push(import_row(self.imports));
             rows.extend(sensor_rows(&self.sensors, now));
             rows
         })
@@ -794,7 +826,62 @@ mod tests {
         let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["fps", "cpu", "memory", "gpu", "renderer", "sensors"]
+            [
+                "fps",
+                "cpu",
+                "memory",
+                "gpu",
+                "renderer",
+                "gtk import",
+                "sensors"
+            ]
+        );
+    }
+
+    /// Each tier's wording, a count only past one buffer, the slowest tier first (expectations written by hand).
+    #[test]
+    fn import_row_names_the_tiers_slowest_first() {
+        let said = |counts: Option<Imports>| import_row(counts).text;
+        assert_eq!(said(None), "none yet");
+        assert_eq!(
+            said(Some(Imports {
+                dmabuf: 1,
+                gl: 0,
+                memory: 0
+            })),
+            "GTK dmabuf"
+        );
+        assert_eq!(
+            said(Some(Imports {
+                dmabuf: 0,
+                gl: 1,
+                memory: 0
+            })),
+            "GL draw"
+        );
+        assert_eq!(
+            said(Some(Imports {
+                dmabuf: 0,
+                gl: 0,
+                memory: 1
+            })),
+            "CPU copy"
+        );
+        assert_eq!(
+            said(Some(Imports {
+                dmabuf: 2,
+                gl: 1,
+                memory: 0
+            })),
+            "GL draw, GTK dmabuf x2"
+        );
+        assert_eq!(
+            said(Some(Imports {
+                dmabuf: 1,
+                gl: 2,
+                memory: 1
+            })),
+            "CPU copy, GL draw x2, GTK dmabuf"
         );
     }
 
