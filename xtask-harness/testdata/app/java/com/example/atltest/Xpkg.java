@@ -30,8 +30,13 @@ public final class Xpkg {
     private static final int REQUEST_VISIBLE = 32;
     private static final int REQUEST_SENDER = 33;
     private static final int REQUEST_TASK = 34;
+    private static final int REQUEST_AGAIN = 35;
+    /** Starts of PeerAgain for a result, the second after the first's window closed: the same Task shown again by the same process (row xpkg-again). */
+    private static final int AGAIN_STARTS = 2;
     /** Until the second start of the launch intent; the peer's activity stays longer (PeerTask.SHOWN_MS). */
     private static final long AGAIN_MS = 2000;
+    /** From a sheet's result to the next sheet: the result comes before the sheet's destroy, and a start before that destroy reuses its window (measured: 38 ms after the finish) instead of opening one. Too short only fails the row. */
+    private static final long CLOSED_MS = 2000;
 
     static void start(Activity main) {
         main.startActivity(new Intent(main, Caller.class));
@@ -44,6 +49,7 @@ public final class Xpkg {
     public static class Caller extends Activity {
         private final StringBuilder events = new StringBuilder();
         private int stage;
+        private int againResults;
 
         private void event(String e) {
             if (events.length() > 0) events.append(',');
@@ -104,7 +110,7 @@ public final class Xpkg {
                         startActivity(getPackageManager().getLaunchIntentForPackage(PEER));
                         new Handler(Looper.getMainLooper()).postDelayed(() -> {
                             report("xpkg-task");
-                            finish();
+                            startAgain();
                         }, AGAIN_MS);
                     }, AGAIN_MS);
                 } catch (RuntimeException e) {
@@ -130,6 +136,17 @@ public final class Xpkg {
             String extra = data == null ? "none" : data.getStringExtra("peer") + "/" + data.getStringExtra("calling");
             if (data != null && data.hasExtra("third")) extra += "/" + data.getStringExtra("third");
             event("s" + requestCode + ":" + resultCode + ":" + extra);
+            if (requestCode == REQUEST_AGAIN && ++againResults < AGAIN_STARTS) {
+                new Handler(Looper.getMainLooper()).postDelayed(this::startAgain, CLOSED_MS);
+            } else if (requestCode == REQUEST_AGAIN) {
+                Log.i("AtlTest", "xpkg-again: results=" + againResults);
+                finish();
+            }
+        }
+
+        /** PeerAgain as a sheet of this Task, for a result: after xpkg-task, the caller's Task has the peer process's sheet, twice (row xpkg-again). */
+        private void startAgain() {
+            startActivityForResult(peer("PeerAgain"), REQUEST_AGAIN);
         }
     }
 

@@ -579,7 +579,7 @@ impl Composer {
         self.wake.kick();
     }
 
-    /// UI mode: `request` asks stack `stack`'s window for one frame, from any thread; the clock calls it after each publish into that stack's mailbox. Set once per stack, when its window exists.
+    /// UI mode: `request` asks stack `stack`'s window for one frame, from any thread; the clock calls it after each publish into that stack's mailbox. Set once per window, when it exists; [`Composer::window_closed`] ends it.
     pub fn set_frame_requester(&self, stack: u32, request: FrameRequest) {
         let mut requests = self.frame_request.lock().unwrap_or_else(|e| e.into_inner());
         if requests.contains_key(&stack) {
@@ -587,6 +587,16 @@ impl Composer {
             return;
         }
         requests.insert(stack, request);
+    }
+
+    /// UI mode: stack `stack`'s window is gone, its buffers reported: its requester goes with it, so the stack's next window (the Task shown again) sets its own, and the clock wakes to release
+    /// the buffers. A scene published from here on waits in the mailbox for that window. Takes no lock of the core.
+    pub fn window_closed(&self, stack: u32) {
+        self.frame_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stack);
+        self.wake.kick();
     }
 
     /// Asks stack `stack`'s window for a frame; nothing before it has a requester (its scene waits in the mailbox).
