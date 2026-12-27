@@ -951,6 +951,7 @@ version = "0.0.0"
 dependencies = [
  "atl-platform-ui-api",
  "gtk4",
+ "libloading",
  "tracing",
  "webkit6",
 ]

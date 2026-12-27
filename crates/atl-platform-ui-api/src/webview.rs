@@ -268,8 +268,8 @@ pub enum WebEvent {
         content_length: i64,
     },
     /// A navigation the page, the user or a redirect started is about to start; it waits until `reply` finishes (no `LoadStarted` before). Not reported: navigations the provider asked for
-    /// ([`WebView::load_uri`], [`WebView::load_bytes`], [`WebView::reload`], [`WebView::go_back_or_forward`]; a redirect of one is reported), POST navigations, and loads the engine takes for
-    /// a subframe's first load ([`NavigationRequest::main_frame`]).
+    /// ([`WebView::load_uri`], [`WebView::load_bytes`], [`WebView::reload`], [`WebView::go_back_or_forward`]; a redirect of one is reported), POST navigations, and, in a subframe, http,
+    /// https and about (Chromium's filter). An engine that names no frame (WebKitGTK below 2.56) drops every about: and the loads it takes for a subframe's first, and calls the rest main-frame.
     Navigation {
         /// What is about to load.
         request: NavigationRequest,
