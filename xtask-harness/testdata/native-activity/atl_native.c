@@ -200,11 +200,12 @@ static void check_activity(struct app* app) {
     SAY(app, "internal %s", yes(strstr(a->internalDataPath, PACKAGE) != NULL && ends_with(a->internalDataPath, "/files")));
     SAY(app, "external %s", yes(strstr(a->externalDataPath, PACKAGE) != NULL));
     SAY(app, "obb %s", yes(strstr(a->obbPath, PACKAGE) != NULL));
-    char text[32] = {0};
+    static const char want[] = "# SPDX-License-Identifier: AGPL-3.0-or-later\natl-asset\n";
+    char text[128] = {0};
     AAsset* asset = AAssetManager_open(a->assetManager, "probe.txt", AASSET_MODE_BUFFER);
     int got = asset == NULL ? -1 : AAsset_read(asset, text, sizeof(text) - 1);
     if (asset != NULL) AAsset_close(asset);
-    SAY(app, "asset %s", yes(got == 10 && strcmp(text, "atl-asset\n") == 0));
+    SAY(app, "asset %s", yes(got == (int)strlen(want) && strcmp(text, want) == 0));
 }
 
 EXPORT void atl_activity_create(ANativeActivity* a, void* saved, size_t size) {
