@@ -974,6 +974,9 @@ fn on_event(shared: &Shared, ev: WebEvent) {
             return shared.popup.borrow_mut().engine_cancelled(token);
         }
         WebEvent::PopupClosed => return on_popup_closed(env, shared),
+        WebEvent::RenderProcessGone { crashed } => {
+            return on_render_process_gone(env, shared, crashed);
+        }
         ev => ev,
     };
     match &ev {
@@ -2323,6 +2326,25 @@ fn on_popup_requested(env: Env, shared: &Shared, token: PopupToken, gesture: boo
 }
 
 /// PopupClosed on an adopted popup's thread: WebChromeClient.onCloseWindow with the current client, once; removing the view is the app's.
+/// The provider tells the app (WebViewClient.onRenderProcessGone; an app that does not handle it is ended there).
+fn on_render_process_gone(env: Env, shared: &Shared, crashed: bool) {
+    let provider = jni_call!(env, NewLocalRef, shared.provider.get() as Obj);
+    if provider.is_null() {
+        return;
+    }
+    call_void(
+        env,
+        provider,
+        c"renderProcessGone",
+        c"(Z)V",
+        &[jvalue {
+            z: u8::from(crashed),
+        }],
+    );
+    raise_uncaught(env);
+    delete_local(env, provider);
+}
+
 fn on_popup_closed(env: Env, shared: &Shared) {
     if !shared.close.borrow_mut().close(shared.content.get()) {
         return;

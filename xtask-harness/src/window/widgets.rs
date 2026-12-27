@@ -1436,6 +1436,7 @@ pub fn drive(
         idle: Some(Idle { from, to }),
         minimized: false,
         web_processes: None,
+        renderer: None,
         absent,
     })
 }
@@ -1500,6 +1501,7 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
         idle: None,
         minimized: false,
         web_processes: None,
+        renderer: None,
         absent,
     })
 }

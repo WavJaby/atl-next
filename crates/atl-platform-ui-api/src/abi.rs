@@ -1404,6 +1404,10 @@ pub mod web_event {
     pub const POPUP_CANCELLED: u32 = 12;
     /// `PopupClosed`.
     pub const POPUP_CLOSED: u32 = 13;
+    /// `RenderProcessGone { crashed = flags & FLAG_CRASHED }`.
+    pub const RENDER_PROCESS_GONE: u32 = 14;
+    /// `RENDER_PROCESS_GONE` flag bit: the process crashed (unset: it was killed).
+    pub const FLAG_CRASHED: u32 = 1;
     /// `NAVIGATION` flag bits (`FLAG_GESTURE` also for `POPUP_REQUESTED`).
     pub const FLAG_MAIN_FRAME: u32 = 1;
     /// See [`FLAG_MAIN_FRAME`].
