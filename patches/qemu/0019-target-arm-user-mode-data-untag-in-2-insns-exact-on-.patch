@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sun, 27 Dec 2026 20:30:41 +0800
+Subject: [PATCH] target/arm: user-mode data untag in 2 insns, exact on fault
+
+clean_data_tbi with tbid == 1 emitted sextract(0,56) + and: 3 host insns per guest load/store. extract(0,56) is 2 and equal for every address except one with bit 55 set (the 3-insn form keeps bits 63:56 there). Such a fault (SIGSEGV, or SIGBUS from an alignment check on the address) restarts the insn retranslated exact (tcg_exact_untag_refused), so si_addr and the signal are unchanged.
+
+The exact sites share patch 0012's site set (tcg_site_flags, one node per pc with TCG_SITE_* reasons): one lookup per insn in the translator, one drop path in tb_invalidate_phys_range.
+
+Upstream-Status: Pending
+Patch-Reason: the translator and the fault restart are QEMU internal, no launcher, loader or environment can change them.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/tb-internal.h        |  8 +--
+ accel/tcg/tb-maint.c           |  4 +-
+ accel/tcg/translator.c         |  2 +-
+ accel/tcg/user-exec.c          | 98 ++++++++++++++++++++++++++--------
+ include/tcg/tcg.h              |  9 +++-
+ include/user/cpu_loop.h        | 18 +++++++
+ linux-user/signal.c            |  6 +++
+ target/arm/tcg/translate-a64.c | 15 +++++-
+ tcg/tcg-op-ldst.c              |  3 +-
+ 9 files changed, 131 insertions(+), 32 deletions(-)
+
+diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
+index 88285f42549c93da3f99b32eb7749ab9ca99430c..a631256ae37ace93462e1d2d4195b2abbab5f5d7 100644
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -51,11 +51,11 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
+ 
+ #ifdef CONFIG_USER_ONLY
+ /*
+- * Guest insns whose misaligned accesses the host refused, by pc.
+- * Called with mmap_lock held.
++ * Guest insns translated again after a fault, by pc, with their TCG_SITE_*
++ * reasons.  Called with mmap_lock held.
+  */
+-bool split_site_test(vaddr pc);
+-void split_site_drop(vaddr start, vaddr last);
++unsigned tcg_site_flags(vaddr pc);
++void tcg_site_drop(vaddr start, vaddr last);
+ #endif
+ 
+ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index e5477be0ccc67a49c8a9b0d1e93bc4c80355afa7..7d9ae16e2698249c00d11877ed782e41da7d12a9 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1026,7 +1026,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+     PageForEachNext n;
+ 
+     assert_memory_lock();
+-    split_site_drop(start, last);
++    tcg_site_drop(start, last);
+ 
+     PAGE_FOR_EACH_TB(start, last, unused, tb, n) {
+         do_tb_phys_invalidate(tb, true);
+@@ -1076,7 +1076,7 @@ bool tb_invalidate_phys_page_unwind(CPUState *cpu, tb_page_addr_t addr,
+     last = addr | ~TARGET_PAGE_MASK;
+     addr &= TARGET_PAGE_MASK;
+     current_tb_modified = false;
+-    split_site_drop(addr, last);
++    tcg_site_drop(addr, last);
+ 
+     PAGE_FOR_EACH_TB(addr, last, unused, tb, n) {
+         if (current_tb == tb &&
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 784dbe411a962e104f8df70157b2661c21acff23..892a2319fdd69e16af17892a4934e004b28c4211 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -214,7 +214,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+          * the next instruction.
+          */
+ #ifdef CONFIG_USER_ONLY
+-        tcg_ctx->ldst_subalign = split_site_test(db->pc_next);
++        tcg_ctx->insn_site = tcg_site_flags(db->pc_next);
+ #endif
+         ops->translate_insn(db, cpu);
+ 
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index 7e1e0853f4d3df1b78c0cd94a59c5817fa622765..8c5284945dc55a49192f2c0c4da1fbb81076c147 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -161,27 +161,63 @@ bool handle_sigsegv_accerr_write(CPUState *cpu, sigset_t *old_set,
+ }
+ 
+ /*
+- * The guest insns whose accesses are split, one single-pc interval each.
+- * Every access is under mmap_lock.  A site lives as long as the code it was
+- * found in: tb_invalidate_phys_range drops it.
++ * The guest insns translated again after a host fault: one single-pc
++ * interval each, with the TCG_SITE_* reasons.  Every access is under
++ * mmap_lock.  A site lives as long as the code it was found in:
++ * tb_invalidate_phys_range drops it, and the insn is learned again if it
++ * faults again.
+  */
+-static IntervalTreeRoot split_root;
++typedef struct SiteNode {
++    IntervalTreeNode itree;
++    unsigned flags;
++} SiteNode;
++
++static IntervalTreeRoot site_root;
+ 
+-bool split_site_test(vaddr pc)
++unsigned tcg_site_flags(vaddr pc)
+ {
++    IntervalTreeNode *n;
++
+     assert_memory_lock();
+-    return interval_tree_iter_first(&split_root, pc, pc) != NULL;
++    n = interval_tree_iter_first(&site_root, pc, pc);
++    return n ? container_of(n, SiteNode, itree)->flags : 0;
+ }
+ 
+-void split_site_drop(vaddr start, vaddr last)
++void tcg_site_drop(vaddr start, vaddr last)
+ {
+     IntervalTreeNode *n;
+ 
+     assert_memory_lock();
+-    while ((n = interval_tree_iter_first(&split_root, start, last)) != NULL) {
+-        interval_tree_remove(n, &split_root);
+-        g_free(n);
++    while ((n = interval_tree_iter_first(&site_root, start, last)) != NULL) {
++        interval_tree_remove(n, &site_root);
++        g_free(container_of(n, SiteNode, itree));
++    }
++}
++
++/*
++ * Translate the insn at @pc again with @flag: its TBs are invalidated and
++ * the site keeps its other reasons.  True: retry the insn.  False: the site
++ * has @flag and @tb is current, so the fault stands.
++ */
++static bool tcg_site_learn(CPUState *cpu, vaddr pc, unsigned flag,
++                           TranslationBlock *tb)
++{
++    unsigned flags = tcg_site_flags(pc);
++    SiteNode *s;
++
++    if (flags & flag) {
++        /* Else another thread learned it while this one ran the old TB. */
++        return (tb_cflags(tb) & CF_INVALID) != 0;
+     }
++
++    /* Every TB that contains the insn; this drops the site as well. */
++    tb_invalidate_phys_range(cpu, pc, pc);
++
++    s = g_new0(SiteNode, 1);
++    s->itree.start = s->itree.last = pc;
++    s->flags = flags | flag;
++    interval_tree_insert(&s->itree, &site_root);
++    return true;
+ }
+ 
+ bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)
+@@ -200,27 +236,45 @@ bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)
+     cpu_restore_state_from_tb(cpu, tb, host_pc);
+     pc = cpu->cc->get_pc(cpu);
+ 
+-    if (!split_site_test(pc)) {
+-        IntervalTreeNode *n;
+-
+-        /* Every TB that contains the insn; this drops sites as well. */
+-        tb_invalidate_phys_range(cpu, pc, pc);
+-
+-        n = g_new0(IntervalTreeNode, 1);
+-        n->start = n->last = pc;
+-        interval_tree_insert(n, &split_root);
+-    } else if (!(tb_cflags(tb) & CF_INVALID)) {
+-        /* Translated after the site was known: the split did not help. */
++    if (!tcg_site_learn(cpu, pc, TCG_SITE_SPLIT, tb)) {
+         mmap_unlock();
+         return false;
+     }
+-    /* Else another thread found the site while this one ran the old TB. */
+ 
+     mmap_unlock();
+     sigprocmask(SIG_SETMASK, old_set, NULL);
+     cpu_loop_exit_noexc(cpu);
+ }
+ 
++bool tcg_exact_untag_refused(CPUState *cpu, vaddr addr,
++                             MMUAccessType access_type, uintptr_t ra)
++{
++    TranslationBlock *tb;
++    vaddr pc;
++    bool retry;
++
++    /* The 2-insn untag keeps bit 55: only an address with it set can differ. */
++    if (access_type == MMU_INST_FETCH || !(addr & (1ULL << 55))) {
++        return false;
++    }
++
++    mmap_lock();
++    tb = ra ? tcg_tb_lookup(ra) : NULL;
++    if (!tb) {
++        mmap_unlock();
++        return false;
++    }
++    cpu_restore_state_from_tb(cpu, tb, ra);
++    pc = cpu->cc->get_pc(cpu);
++    retry = tcg_site_learn(cpu, pc, TCG_SITE_EXACT_UNTAG, tb);
++    mmap_unlock();
++
++    if (!retry) {
++        return false;
++    }
++    cpu_loop_exit_noexc(cpu);
++}
++
+ typedef struct PageFlagsNode {
+     struct rcu_head rcu;
+     IntervalTreeNode itree;
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 2092c4db31430facda7734eba65c2a8e7e89c083..689d11788eb8bead97e8d519b34767f9737bd47e 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -367,7 +367,7 @@ struct TCGContext {
+     int nb_ops;
+     TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
+     TCGBar guest_mo;
+-    bool ldst_subalign;           /* split misaligned accesses by alignment */
++    unsigned insn_site;           /* TCG_SITE_* of the insn being translated (user-mode) */
+ 
+     TCGRegSet reserved_regs;
+     intptr_t current_frame_offset;
+@@ -460,6 +460,13 @@ static inline bool temp_readonly(TCGTemp *ts)
+     return ts->kind >= TEMP_FIXED;
+ }
+ 
++/*
++ * TCGContext::insn_site, user-mode: why the guest insn is translated again
++ * after a host fault (accel/tcg/user-exec.c).
++ */
++#define TCG_SITE_SPLIT        (1u << 0)  /* accesses split by alignment */
++#define TCG_SITE_EXACT_UNTAG  (1u << 1)  /* pointer untag in 3 insns, not 2 */
++
+ extern __thread TCGContext *tcg_ctx;
+ extern const void *tcg_code_gen_epilogue;
+ extern ptrdiff_t tcg_splitwx_diff;
+diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
+index 89988b8f21991ca298650a6da4400fdeec30114d..9680b88afa25847689f6eef576ef8cdcda0030ce 100644
+--- a/include/user/cpu_loop.h
++++ b/include/user/cpu_loop.h
+@@ -62,6 +62,24 @@ bool handle_sigsegv_accerr_write(CPUState *cpu, sigset_t *old_set,
+  */
+ bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc);
+ 
++/**
++ * tcg_exact_untag_refused:
++ * @cpu: the cpu context
++ * @addr: the guest address of the fault, untagged
++ * @access_type: read/write
++ * @ra: host pc of the fault, adjusted for the signal, or a helper's GETPC()
++ *
++ * A SIGSEGV or SIGBUS at @addr with bit 55 set may come from an insn whose address the
++ * 2-insn untag changed (it clears bits 63:56, the 3-insn form keeps them).
++ * Restore the insn at @ra and retranslate it exact, so that its access
++ * faults with the same address as before.
++ *
++ * Return false if that cannot help: @ra is not in a TB, @addr has no bit 55
++ * set, or the insn is exact already.  Otherwise does not return.
++ */
++bool tcg_exact_untag_refused(CPUState *cpu, vaddr addr,
++                             MMUAccessType access_type, uintptr_t ra);
++
+ /**
+  * cpu_loop_exit_sigsegv:
+  * @cpu: the cpu context
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+index cabcc2bb288c2f520ef130b170eb4367ede6e7bd..da4fdc1de4e1ea3f441dbad2b81e83d66f2d0f8d 100644
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -757,6 +757,9 @@ void cpu_loop_exit_sigsegv(CPUState *cpu, vaddr addr,
+ {
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
++    /* Does not return if the insn is retried exact (2-insn untag). */
++    tcg_exact_untag_refused(cpu, addr, access_type, ra);
++
+     if (tcg_ops->record_sigsegv) {
+         tcg_ops->record_sigsegv(cpu, addr, access_type, maperr, ra);
+     }
+@@ -773,6 +776,9 @@ void cpu_loop_exit_sigbus(CPUState *cpu, vaddr addr,
+ {
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
++    /* As above: the alignment check of the access saw the 2-insn address. */
++    tcg_exact_untag_refused(cpu, addr, access_type, ra);
++
+     if (tcg_ops->record_sigbus) {
+         tcg_ops->record_sigbus(cpu, addr, access_type, ra);
+     }
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index f8b253be6b71b08a6d5cbe8b65a8cbb75760d544..86ed553b2eb36faf70e2d0aed15116413ae14b97 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -29,6 +29,9 @@
+ #include "qemu/log.h"
+ #include "semihosting/semihost.h"
+ #include "cpregs.h"
++#ifdef CONFIG_USER_ONLY
++#include "user/cpu_loop.h"
++#endif
+ 
+ static TCGv_i64 cpu_X[32];
+ static TCGv_i64 cpu_gcspr[4];
+@@ -270,7 +273,17 @@ TCGv_i64 clean_data_tbi(DisasContext *s, TCGv_i64 addr)
+ {
+     TCGv_i64 clean = tcg_temp_new_i64();
+ #ifdef CONFIG_USER_ONLY
+-    gen_top_byte_ignore(s, clean, addr, s->tbid);
++    if (s->tbid == 1 && !(tcg_ctx->insn_site & TCG_SITE_EXACT_UNTAG)) {
++        /*
++         * Two insns, the same as the three of gen_top_byte_ignore for every
++         * address but one with bit 55 set: that fault restarts the insn exact
++         * (tcg_exact_untag_refused).  Residual: a 57-bit VA host that maps
++         * 2^55 on a hint faults nowhere; no start-up probe, accepted.
++         */
++        tcg_gen_extract_i64(clean, addr, 0, 56);
++    } else {
++        gen_top_byte_ignore(s, clean, addr, s->tbid);
++    }
+ #else
+     tcg_gen_mov_i64(clean, addr);
+ #endif
+diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
+index 4953af69d7d3dc1a034cb57c3dfb78aa42940c54..413aad7dd123a99e46c31c5ffad0c0e63e2fd767 100644
+--- a/tcg/tcg-op-ldst.c
++++ b/tcg/tcg-op-ldst.c
+@@ -52,7 +52,8 @@ static void check_max_alignment(unsigned a_bits)
+  */
+ static MemOp maybe_subalign_memop(MemOp op)
+ {
+-    if (tcg_ctx->ldst_subalign && (op & MO_ATOM_MASK) != MO_ATOM_WITHIN16) {
++    if ((tcg_ctx->insn_site & TCG_SITE_SPLIT) &&
++        (op & MO_ATOM_MASK) != MO_ATOM_WITHIN16) {
+         op = (op & ~MO_ATOM_MASK) | MO_ATOM_SUBALIGN;
+     }
+     return op;
