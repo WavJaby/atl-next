@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class Main extends Activity {
     private static final String TAG = "AtlAudio";
+    private static final String MEDIA_ASSET = "media";
     /** The volume run's asset: the music index to set, written by audio_app.rs `--volume`. */
     private static final String VOLUME_ASSET = "volume";
     /** How long the app's own mute lasts: long enough for the gate to read it on the node (app_volume.rs polls every 50 ms, within STEP_LIMIT). */
@@ -249,6 +250,14 @@ public class Main extends Activity {
      * extras and AudioManager's reading; a silent track keeps the stream up; setStreamVolume(STREAM_MUSIC, index) is the app-side write. After the host's mute and unmute, the app mutes
      * (adjustStreamVolume ADJUST_MUTE) and APP_MUTE_MS later unmutes, the app-side mute the gate reads on the node.
      */
+    private boolean hasAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private void volumeRun(AudioManager audio, int index) {
         Context app = getApplicationContext();
         app.registerReceiver(new BroadcastReceiver() {
@@ -414,6 +423,10 @@ public class Main extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (hasAsset(MEDIA_ASSET)) {
+            new Thread(new MediaRun(this)).start();
+            return;
+        }
         int volume = volumeIndex();
         if (volume >= 0) {
             volumeRun(audio, volume);

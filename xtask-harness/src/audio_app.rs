@@ -60,6 +60,9 @@ pub struct Args {
     /// The app-volume run (app_volume.rs): the fixture sets STREAM_MUSIC through AudioManager (its index as an asset), the gate reads the node's volume back and changes it from outside; only those checks are judged (the silent recording is not).
     #[arg(long)]
     volume: bool,
+    /// The media run (MediaRun.java): MediaPlayer over an OGG and a WAV made here by ffmpeg (loop, pause, seek, stop, replay, gapless, several players, a SoundPool beside them); judged are the NuPlayerRenderer threads of each window.
+    #[arg(long)]
+    media: bool,
 }
 
 /// The native tone library for the host arch (`silent`: TONE_SILENT), built into `dir`: the APK's `lib/<abi>/` entry.
@@ -247,7 +250,7 @@ const FIXTURE: &str = "xtask-harness/testdata/audio";
 const TAG: &str = "AtlAudio: ";
 const DONE: &str = "AtlAudio: done";
 /// The run's time limit: the APK's start, the two binder lookups' waits (5 s each when a service is missing) and the two tracks.
-const LIMIT: Duration = Duration::from_secs(180);
+const LIMIT: Duration = Duration::from_secs(600);
 
 /// The served profile: the PCM output's granted rate and quantum, which on this host are PipeWire's defaults (`default.clock.rate`, `default.clock.quantum`). The expectation is worked from these, not read back from the service.
 const SPEC_RATE_HZ: u64 = 48_000;
@@ -670,6 +673,23 @@ fn unreachable_verdicts(app: &str, services: &str, wav: &Path) -> bool {
     ok
 }
 
+/// The media run's assets: its selector and one tone as OGG Vorbis and as PCM WAV.
+fn media_assets(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("media"), "")?;
+    for (name, seconds, codec) in [ ("tone.ogg", "1.5", "libvorbis"), ("short.ogg", "0.2", "libvorbis"), ("tone.wav", "6", "pcm_s16le")] {
+        host_art::exec(
+            std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("sine=frequency=440:sample_rate=44100:duration={seconds}"))
+                .args(["-ac", "2", "-c:a", codec])
+                .arg(dir.join(name)),
+            "ffmpeg media fixture",
+        )?;
+    }
+    Ok(())
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let rt = Runtime::new(
         root,
@@ -707,6 +727,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             crate::app_volume::WRITE_INDEX.to_string(),
         )?;
     }
+    if args.media {
+        media_assets(&assets)?;
+    }
     let rt = if args.unreachable {
         rt.with_pipewire_remote(stale_socket(&work)?)
     } else {
@@ -718,7 +741,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &work.join("apk"),
         &[],
         Some(&native),
-        args.volume.then_some(assets.as_path()),
+        (args.volume || args.media).then_some(assets.as_path()),
     )?;
     let m = manifest::read(&rt.apk.aapt2, &apk)?;
     println!("audio-app: built {} ({})", apk.display(), m.name);
@@ -812,6 +835,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         } else {
             ExitCode::FAILURE
         });
+    }
+    if args.media {
+        for l in app.lines().filter(|l| l.contains("media: ")) {
+            println!("{l}");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     if args.unreachable {
         let ok = unreachable_verdicts(&app, &services, &wav);

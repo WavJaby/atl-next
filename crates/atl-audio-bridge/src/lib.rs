@@ -57,6 +57,16 @@ pub struct Removed {
     pub dropped: u64,
     /// The underruns its client read over its life (0 for a static track).
     pub underruns: u32,
+    /// Its counts as it was removed; None for an unknown name.
+    pub counts: Option<Counts>,
+}
+
+/// A track's server side in frames ([`Mix::counts`]): consumed by the mixer, written and still unread, discarded by flushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub released: i64,
+    pub ready: u64,
+    pub flushed: i64,
 }
 
 /// A VolumeShaper's state as AOSP's VolumeShaper::State holds it: the interpolated volume (y-axis) and the normalized time (x-axis).
@@ -315,6 +325,7 @@ impl Mix {
 
     /// Removes track `name`: the mixer forgets it first, then the track and its mappings are dropped. Returns what it left behind; all zero for an unknown name.
     pub fn remove(&mut self, name: i32) -> Removed {
+        let counts = self.counts(name);
         let Some(mut track) = self.tracks.remove(&name) else {
             return Removed::default();
         };
@@ -331,7 +342,27 @@ impl Mix {
             bridge::ffi::mix_destroy(self.inner.pin_mut(), name);
         }
         let underruns = track.proxy.as_ref().map_or(0, bridge::ffi::track_underruns);
-        Removed { dropped, underruns }
+        Removed {
+            dropped,
+            underruns,
+            counts,
+        }
+    }
+
+    /// Where track `name`'s server side stands; reads only (a pending flush stays pending). None for an unknown name.
+    pub fn counts(&mut self, name: i32) -> Option<Counts> {
+        let track = self.tracks.get_mut(&name)?;
+        let flushed = bridge::ffi::track_frames_flushed(track.proxy.pin_mut());
+        let released = bridge::ffi::track_frames_released(track.proxy.pin_mut());
+        let ready = track
+            .proxy
+            .as_ref()
+            .map_or(0, bridge::ffi::track_frames_ready_unflushed);
+        Some(Counts {
+            released,
+            ready,
+            flushed,
+        })
     }
 
     /// Applies an IAudioTrack playback call to track `name` (see [`Control`]). False for an unknown name.

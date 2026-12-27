@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use atl_audio_bridge::{Control, Mix, MixCell, MixGuard, Track as Server};
+use atl_audio_bridge::{Control, Counts, Mix, MixCell, MixGuard, Track as Server};
 use atl_platform_ui::PlatformAudioHost;
 use atl_platform_ui::audio::{AudioHost, PcmOutput, PcmSpec, StreamIdentity};
 
@@ -328,12 +328,12 @@ pub(crate) fn add_track(
 }
 
 /// Applies an IAudioTrack playback call to track `name` in the mix.
-pub(crate) fn control(mixer: &Shared, name: i32, call: Control) {
-    if let Some(mut mix) = lock(mixer)
-        && !mix.control(name, call)
-    {
+pub(crate) fn control(mixer: &Shared, name: i32, call: Control) -> Option<Counts> {
+    let mut mix = lock(mixer)?;
+    if !mix.control(name, call) {
         tracing::error!(name, ?call, "track unknown to the mixer");
     }
+    mix.counts(name)
 }
 
 /// status_t INVALID_OPERATION (ENOSYS): the mixer has no such track, or no mixer yet.
@@ -365,23 +365,23 @@ pub(crate) fn volume_shaper_state(
 }
 
 /// Removes track `name` from the mix; its server side is dropped with it. Its streaming frames never played count as dropped; the underruns its client saw over its life are logged per track.
-pub(crate) fn remove_track(mixer: &Shared, name: i32) {
-    if let Some(mut mix) = lock(mixer) {
-        let removed = mix.remove(name);
-        if removed.dropped > 0 {
-            DROPPED.fetch_add(removed.dropped, Ordering::Relaxed);
-            tracing::info!(
-                name,
-                dropped = removed.dropped,
-                "track removed with frames it never played"
-            );
-        }
-        if removed.underruns > 0 {
-            tracing::info!(
-                name,
-                underruns = removed.underruns,
-                "track removed after underruns"
-            );
-        }
+pub(crate) fn remove_track(mixer: &Shared, name: i32) -> Option<Counts> {
+    // the lock is gone before anything is logged: a held mixer is a silent cycle
+    let removed = lock(mixer)?.remove(name);
+    if removed.dropped > 0 {
+        DROPPED.fetch_add(removed.dropped, Ordering::Relaxed);
+        tracing::info!(
+            name,
+            dropped = removed.dropped,
+            "track removed with frames it never played"
+        );
     }
+    if removed.underruns > 0 {
+        tracing::info!(
+            name,
+            underruns = removed.underruns,
+            "track removed after underruns"
+        );
+    }
+    removed.counts
 }
