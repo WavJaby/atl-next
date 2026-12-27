@@ -113,30 +113,39 @@ impl Drop for Placed {
 /// Each table's guest function array (its guest address), built once ([`functions`]).
 static FUNCTIONS: [OnceLock<usize>; TABLES.len()] = [const { OnceLock::new() }; TABLES.len()];
 
-/// The guest function array of table `t`, as its guest address: guest words (thread.rs `write_word`) in guest-addressable memory (`Active::reserve`), so a 32-bit guest's `(*env)->Fn` reads 4-byte slots. Slot i = object stub i (a slot with no function refuses by name when called, dispatch.rs `refuse`), or the special's host function, bound with the slot's own lanes as its prototype (a 32-bit guest's arguments are placed by class). Built on the first call; the owner of a table passes the same specials every time. `host`: a live host object of the table, read only by the `jni_direct` break.
+/// The guest function array of table `t`, as its guest address: guest words (thread.rs `write_word`) in guest-addressable memory (`Active::reserve`) the guest cannot write, so a 32-bit guest's `(*env)->Fn` reads 4-byte slots. Slot i = object stub i (a slot with no function refuses by name when called, dispatch.rs `refuse`), or the special's host function, bound with the slot's own lanes as its prototype (a 32-bit guest's arguments are placed by class). Built on the first call; the owner of a table passes the same specials every time. `host`: a live host object of the table, read only by the `jni_direct` break.
 pub(super) fn functions(t: TableId, specials: &[(usize, usize)], host: usize) -> usize {
     *FUNCTIONS[t].get_or_init(|| {
         let word = active().guest_pointer_bits() as usize / 8;
         let len = TABLES[t].1.len();
+        let die =
+            |e: String| -> ! { super::unsupported(&format!("object table {}: {e}", TABLES[t].0)) };
+        // read-only to the guest, as ART's tables are on a device
         let at = active()
-            .reserve(len * word, (libc::PROT_READ | libc::PROT_WRITE) as u32)
-            .unwrap_or_else(|e| super::unsupported(&format!("object table {}: {e}", TABLES[t].0)));
-        for slot in 0..len {
-            let f = match specials.iter().find(|&&(s, _)| s == slot) {
-                Some(&(_, f)) => {
-                    let sig = lanes::LANES[t][slot].map_or(Sig::INT, |l| Sig {
-                        ret: l.ret,
-                        params: Some(l.params),
-                    });
-                    active().bind_result(f, sig).unwrap_or_else(|| {
-                        super::unsupported("object specials: host thunks used up")
-                    })
-                }
-                None => direct_break(t, slot, host).unwrap_or_else(|| active().object_stub(slot)),
-            };
-            // SAFETY: slot `slot` of the `len` guest words reserved above.
-            unsafe { super::thread::write_word((at + slot * word) as *mut u8, f) };
-        }
+            .reserve(len * word, libc::PROT_READ as u32)
+            .unwrap_or_else(|e| die(e));
+        let fill = || {
+            for slot in 0..len {
+                let f = match specials.iter().find(|&&(s, _)| s == slot) {
+                    Some(&(_, f)) => {
+                        let sig = lanes::LANES[t][slot].map_or(Sig::INT, |l| Sig {
+                            ret: l.ret,
+                            params: Some(l.params),
+                        });
+                        active().bind_result(f, sig).unwrap_or_else(|| {
+                            super::unsupported("object specials: host thunks used up")
+                        })
+                    }
+                    None => {
+                        direct_break(t, slot, host).unwrap_or_else(|| active().object_stub(slot))
+                    }
+                };
+                // SAFETY: slot `slot` of the `len` guest words reserved above.
+                unsafe { super::thread::write_word((at + slot * word) as *mut u8, f) };
+            }
+        };
+        // SAFETY: the window just reserved; its address is published by this return only
+        unsafe { super::fill_window(at, len * word, fill) }.unwrap_or_else(|e| die(e));
         at
     })
 }

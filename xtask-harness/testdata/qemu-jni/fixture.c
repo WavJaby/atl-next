@@ -21,6 +21,7 @@ static long long qj_seen[6];
 #define REFUSE_RESERVED 1
 #define REFUSE_VALIST 2
 #define REFUSE_FORGED 3
+#define REFUSE_TABLE_WRITE 5
 
 // REFUSE_VALIST: the gate gave the engine no shorty source in this case, so the V call is refused before its va_list is read
 static void call_valist(JNIEnv *env, ...) {
@@ -78,6 +79,10 @@ void qj_run(JNIEnv *env, long long *out, long long refuse) {
     if (refuse == REFUSE_RESERVED) {
         // jni.h reserved3: a `void *` field, so the call goes through a cast
         ((void (*)(JNIEnv *))(*env)->reserved3)(env);
+    }
+    if (refuse == REFUSE_TABLE_WRITE) {
+        // ART's table is const (jni_internal.cc gJniNativeInterface): a device faults on this write too
+        *(void *volatile *)&((struct JNINativeInterface *)*env)->reserved0 = NULL;
     }
     if (refuse == REFUSE_VALIST) {
         call_valist(env);

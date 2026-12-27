@@ -3092,6 +3092,7 @@ const BREAKS: &[(&str, &str)] = &[
     ("foreign_gs", "atl_nb_foreign_gs"),
     // gate 4.4 (engine/jni.rs): a guest env slot = the host function, no crossing
     ("jni_direct", "atl_nb_jni_direct"),
+    ("table_writable", "atl_nb_table_writable"),
     // C3 (engine/ndk.rs, jni.rs `host_env`): the NDK shims hand the host library the guest env unmapped
     ("ndk_env", "atl_nb_ndk_env"),
     // tr-first blocker 5 (engine/ndk.rs `call_mapped`): a guest callback reaches the host unmapped, no down shell (app gate, QEMU arm64: rows looperNow, looperLater)
