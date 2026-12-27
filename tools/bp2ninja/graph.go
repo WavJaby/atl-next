@@ -28,7 +28,7 @@ type graphFile struct {
 	Artifacts map[string]artifact `json:"artifacts"`
 	// the cc link driver every link here runs (Tools.CXX): an rlib's Link arguments are its arguments (its stl's -nostdlib++ / -lc++), so an outside build links with it too
 	LinkDriver string `json:"link_driver"`
-	// the product variables this build sets (productvars.go), what an upstream built outside the converter for the same product is configured with (platform_sdk_version)
+	// the product variables this build sets (productvars.go), what an upstream built outside the converter for the same product is configured with (platform_sdk_version, enforce_vintf_manifest)
 	ProductVariables map[string]Val `json:"product_variables"`
 	// the device platform flags (devicePlatform)
 	Device platform `json:"device"`

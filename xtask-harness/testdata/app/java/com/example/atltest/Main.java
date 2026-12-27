@@ -1292,6 +1292,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "fonts: default=" + advance(Typeface.DEFAULT) + " monospace=" + advance(Typeface.MONOSPACE));
         Log.i("AtlTest", "soundpool: " + soundPool());
         mediaPlayer();
+        mediaPlayerOpenPair();
         Log.i("AtlTest", "connectivity: " + connectivity());
         Log.i("AtlTest", "wifi: " + wifi());
         Log.i("AtlTest", "netactive: " + netActive());
@@ -4153,6 +4154,34 @@ public class Main extends Activity {
         } catch (Throwable t) {
             mediaPlayerLog("release " + thrown(t));
         }
+    }
+
+    /**
+     * Two sounds opened one after the other, each with mediaPlayer()'s steps after `new` (setLooping, setVolume, start, release); one line
+     * `mediaplayer-open: pair <ms> ms`, and `mediaplayer-open: <step> <throwable>` for each step that threw. Without ENFORCE_VINTF_MANIFEST
+     * each player's VINTF lookup logs "Potential race detected" (libhidl ServiceManagement.cpp getRawServiceInternal): the gate's criterion.
+     */
+    private static void mediaPlayerOpenPair() {
+        long t0 = System.nanoTime();
+        for (int i = 0; i < 2; i++) {
+            MediaPlayer mp;
+            try {
+                mp = new MediaPlayer();
+            } catch (Throwable t) {
+                Log.i("AtlTest", "mediaplayer-open: new " + thrown(t));
+                return;
+            }
+            try {
+                mp.setLooping(true);
+                mp.setVolume(0.5f, 0.5f);
+                mp.start();
+            } catch (Throwable t) {
+                Log.i("AtlTest", "mediaplayer-open: step " + thrown(t));
+            } finally {
+                mp.release();
+            }
+        }
+        Log.i("AtlTest", "mediaplayer-open: pair " + (System.nanoTime() - t0) / 1000000L + " ms");
     }
 
     private static void mediaPlayerLog(String text) {
