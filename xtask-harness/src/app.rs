@@ -2290,6 +2290,11 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
         "openmaxalProbe",
         "openmaxal functions 3 iids 41 bad - engine 0 6 45c58f40 2 create 12 1 2",
     ),
+    // atl_jni_test.c vulkanProbe: libvulkan.so by dlopen; 250 of the 251 libvulkan.map.txt symbols resolve, the one NBS's stub list lacks is vkGetImageSubresourceLayout2EXT (AOSP's libvulkan defines it nowhere). The stub HAL (api.cpp, driver.cpp, stubhal.cpp): version 1.4 (pinned release config: vulkan_1_4_instance_api ENABLED), 8 instance extensions (the loader's 7 plus VK_EXT_debug_report), 0 layers, vkCreateInstance VK_SUCCESS, 0 devices; a debug chain refused (-7) with a null handle (engine/vulkan.rs)
+    (
+        "vulkanProbe",
+        "vulkan functions 250 bad vkGetImageSubresourceLayout2EXT version 0 4210688 ext 0 8 layers 0 0 create 0 instance 1 devices 0 0 proc 1 1 debug -7 1",
+    ),
     // net-bp (engine/netdb.rs; atl_jni_test.c resolverProbe): getaddrinfo / freeaddrinfo / getnameinfo / gai_strerror through the bridge on both engines; the failures carry bionic's EAI_* codes (service 9, numerichost 8), the loop is 1000 lookups with every node freed; herr 1 = a failed gethostbyname left HOST_NOT_FOUND or TRY_AGAIN in the guest's h_errno
     (
         "resolverProbe",
