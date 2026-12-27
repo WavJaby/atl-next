@@ -309,7 +309,9 @@ fn close_now(task: i32) {
             window.destroy();
         }
         session.mailbox.closed();
-        session.process.composer.presenter_reported();
+        if let Some(stack) = crate::host::task_stack(task) {
+            session.process.composer.window_closed(stack);
+        }
         session.process.task_closed(task);
         tracing::info!("atl-composer: ui: task {task} closed");
     }
