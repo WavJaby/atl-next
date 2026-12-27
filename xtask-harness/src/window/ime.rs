@@ -489,6 +489,7 @@ fn steps(
         idle: None,
         minimized: false,
         web_processes: None,
+        renderer: None,
         absent,
     })
 }

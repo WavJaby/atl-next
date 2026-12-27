@@ -1263,7 +1263,7 @@ const XPKG_BG_PROCESS: &str = "com.example.atlpeer:bg";
 /// xpkg-task: the peer's launch intent (NEW_TASK) started for a result: the result is cancelled at once (sendNewTaskResultRequestIfNeeded, ActivityStarter.java:2718; a resumed caller is paused
 /// around its delivery, ActivityThread.handleSendResult: p, s34, r), the peer's :task process starts and shows a Task of its own; the caller's window stays visible beside it, so it is not stopped (multi-window: every visible Task's top stays resumed, Android 10+).
 /// The second start of the same intent only brings that Task to front (complyActivityFlags :2590-2596): no second activity, no new intent.
-const XPKG_LINES: [Line; 4] = [
+const XPKG_LINES: [Line; 5] = [
     Line {
         row: "xpkg-result",
         prefix: "AtlTest: xpkg-result: ",
@@ -1290,7 +1290,59 @@ const XPKG_LINES: [Line; 4] = [
         want: Want::Exact("Caller[p,s34:0:none,r]"),
         timing: Timing::Async,
     },
+    Line {
+        row: "xpkg-again",
+        prefix: "AtlTest: xpkg-again: ",
+        want: Want::Exact("results=2"),
+        timing: Timing::Async,
+    },
 ];
+
+/// xpkg-again: the caller starts PeerAgain for a result twice, the second after the first's window closed, while PeerTask's own Task keeps the peer's ":task" process alive. The process must open the
+/// caller's Task's window, present and close it, twice over: the order proves the close came between the opens (a second sheet started earlier reuses the window and proves nothing). Results alone
+/// (XPKG_LINES, `results=2`) prove nothing either: each sheet finishes itself, window or not.
+fn xpkg_again_failures(task_log: &str) -> Vec<String> {
+    let mut whys = Vec::new();
+    // one process for all three activities: a new process starts with no closed Task
+    let pids: Vec<&str> = ["AtlPeer: task created pid=", "AtlPeer: again created pid="]
+        .iter()
+        .flat_map(|p| task_log.lines().filter_map(move |l| l.split_once(p)))
+        .map(|(_, pid)| pid.trim())
+        .collect();
+    if pids.len() != 3 || pids.iter().any(|p| *p != pids[0]) {
+        whys.push(format!(
+            "xpkg-again: PeerTask and the two sheets were created in pids {pids:?}, want three times the same"
+        ));
+    }
+    let task = task_log.lines().find_map(|l| {
+        l.split_once("opening the window of task ")?
+            .1
+            .strip_suffix(" as a child window")
+    });
+    let Some(task) = task else {
+        whys.push("xpkg-again: the task process opened no child window".to_owned());
+        return whys;
+    };
+    let steps = [
+        (
+            "open",
+            format!("opening the window of task {task} as a child window"),
+        ),
+        ("present", format!("ui: task {task} first present ")),
+        ("close", format!("ui: task {task} closed")),
+    ];
+    let seen: Vec<&str> = task_log
+        .lines()
+        .filter_map(|l| steps.iter().find(|(_, s)| l.contains(s)).map(|(n, _)| *n))
+        .collect();
+    let want = ["open", "present", "close", "open", "present", "close"];
+    if seen != want {
+        whys.push(format!(
+            "xpkg-again: the task process's window of task {task} did {seen:?}, want {want:?}"
+        ));
+    }
+    whys
+}
 
 /// Every judged prefix line: LOG_LINES, FLAG_LINES, TASK_LINES and XPKG_LINES.
 fn judged_lines() -> impl Iterator<Item = &'static Line> {
@@ -1468,29 +1520,47 @@ fn xpkg_failures(peer: &str, services: &str) -> Vec<String> {
             added("PeerBgTarget")
         ));
     }
-    // one handle request per child window the Task's other process opens: the visible and the sender activity are started one after the other, and whether the first's destroy closes the child
-    // window before the second starts is the machine's timing, so one window serves both or two open in turn (1 or 2), each with its own answer
+    // the host is asked for its window's handle once per Task (Tasks::ask_handle), whatever the number of child windows that use the answer
     let exported = count(services, " handle exported");
     let none = count(services, " handle none");
-    let children = count(services, "child window in pid");
-    if exported + none != children || !(1..=2).contains(&children) {
+    if exported + none != 1 {
         whys.push(format!(
-            "xpkg: {} handle answers and {children} `child window in pid` lines in the services log, want equal, 1 or 2",
+            "xpkg: {} handle answers in the services log, want one",
             exported + none
         ));
     }
-    // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to the child, none leaves it unparented and counted
-    if count(peer, "window parent applied") != exported {
+    // child windows per process, in the order of their first: the main process's visible and sender activity are started one after the other, and whether the first's destroy closes the child window
+    // before the second starts is the machine's timing (1 or 2); the ":task" process opens one per PeerAgain sheet (2, row xpkg-again)
+    let mut children: Vec<(&str, usize)> = Vec::new();
+    for pid in services.lines().filter_map(|l| {
+        let (_, rest) = l.split_once("child window in pid ")?;
+        rest.split(',').next()
+    }) {
+        match children.iter_mut().find(|(p, _)| *p == pid) {
+            Some((_, n)) => *n += 1,
+            None => children.push((pid, 1)),
+        }
+    }
+    if !matches!(children[..], [(_, 1 | 2), (_, 2)]) {
         whys.push(format!(
-            "xpkg: the host exported {exported} handles but the child windows logged {} `window parent applied`",
-            count(peer, "window parent applied")
+            "xpkg: child windows by pid {children:?} in the services log, want 1 or 2 in the first and 2 in the second"
         ));
     }
-    if count(services, "parent none (unparented)") != none {
-        whys.push(
-            "xpkg: handles answered none, but the child windows are not all counted unparented"
-                .to_owned(),
-        );
+    let children: usize = children.iter().map(|(_, n)| n).sum();
+    // the desktop's answer decides the parent (capability, never an environment name): a handle the host exported must be applied to every child, none leaves each unparented and counted
+    let applied = count(peer, "window parent applied");
+    let want_applied = if exported > 0 { children } else { 0 };
+    if applied != want_applied {
+        whys.push(format!(
+            "xpkg: {exported} handles exported, {children} child windows, {applied} logged `window parent applied`, want {want_applied}"
+        ));
+    }
+    let unparented = count(services, "parent none (unparented)");
+    if unparented != children - want_applied {
+        whys.push(format!(
+            "xpkg: {unparented} of {children} child windows counted unparented, want {}",
+            children - want_applied
+        ));
     }
     // the IntentSender start reached the services once, as the PendingIntent's creator
     let starts = count(services, &format!("intent sender start {FIXTURE_PACKAGE} "));
@@ -1572,7 +1642,7 @@ struct Line {
 /// The `fgs` and `fgstimeout` rows are [`ForegroundCase`]'s, from their own processes' logs.
 /// provisioned: Main.provisioned polls Settings.Global.DEVICE_PROVISIONED and Settings.Secure.USER_SETUP_COMPLETE until both read 1, which AOSP's Provision writes once it has run (the boot's
 /// HOME start). `--provision-break` places no Provision: both stay 0 and the line never comes.
-const LOG_LINES: [Line; 42] = [
+const LOG_LINES: [Line; 43] = [
     Line {
         row: "provisioned",
         prefix: "AtlTest: provisioned: ",
@@ -1715,6 +1785,7 @@ const LOG_LINES: [Line; 42] = [
     WEBVIEW_LOOPER_THREAD,
     WEBVIEW_CLASSLOADER,
     COMPONENT_STATE,
+    COMPONENT_STATE_LIST,
     COMPONENT_STATE_RECEIVE,
 ];
 
@@ -1851,6 +1922,17 @@ const COMPONENT_STATE_RECEIVE: Line = Line {
     timing: Timing::Async,
 };
 
+/// Main.componentStateList (the list form of setComponentEnabledSettings, same two components as COMPONENT_STATE): an empty list is IllegalArgumentException; one list
+/// disables AtlStateReceiver and enables AtlOffReceiver, read back as COMPONENT_STATE does (disable=2 resolve=0 enable=1 offresolve=1); one list restores both to DEFAULT
+/// (default=0 resolve2=1 offdefault=0).
+const COMPONENT_STATE_LIST: Line = Line {
+    row: "componentstatelist",
+    prefix: "AtlTest: componentstatelist: ",
+    want: Want::Exact(
+        "empty=IllegalArgumentException disable=2 resolve=0 enable=1 offresolve=1 default=0 resolve2=1 offdefault=0",
+    ),
+    timing: Timing::Create,
+};
 /// The connectivity line (Main.connectivity) for this host, read with the host's own tools, not the platform layer's code: the default route's interface from iproute2 (`ip route show default`, IPv4 then IPv6, lowest metric);
 /// its agent from the run's switch, not the link (`wifi` = `--network-as-wifi`: the Wi-Fi agent "WIFI", else the Ethernet agent "Ethernet", on every host); the Internet verdict and metered flag as GIO's network monitor takes them from NetworkManager (`nmcli`: connectivity none -> offline,
 /// full / unknown -> VALIDATED, limited / portal -> not; device GENERAL.METERED yes) and, without NetworkManager, as its netlink base does (a default route = full, not metered).
@@ -2024,6 +2106,10 @@ const MEDIA_RESET: &str = "AtlTest: mediaplayer-reset: ";
 const MEDIA_RESET_ROUNDS: usize = 4;
 /// Main.ROUND_BOUND_MS: the most one round of the WAV and reset probes may take; a probe whose worker outlives rounds x this is named by the probe.
 const MEDIA_ROUND_BOUND_MS: u64 = 10_000;
+/// Main.mediaPlayerOpenPair's lines: `pair <ms> ms` once the probe ran (its span is logged, not judged: the probe thread does not sleep on the race).
+const MEDIA_OPEN: &str = "AtlTest: mediaplayer-open: ";
+/// libhidl's line for a getService that sleeps (ServiceManagement.cpp, built without ENFORCE_VINTF_MANIFEST); its absence is the gate's criterion.
+const VINTF_RACE: &str = "Potential race detected";
 /// The startActivityForResult round trip (Main.java, ResultChild.java): after the marker Main starts ResultChild for request 7; its RESULT_OK (-1) and extra come back in
 /// onActivityResult, then Main's singleTop self-start cancels request 9 (RESULT_CANCELED, 0) before its new intent. Lines are `AtlTest: result request=<r> code=<c> extra=<e>`.
 const RESULT: &str = "AtlTest: result ";
@@ -2197,6 +2283,12 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
     (
         "aaudioFloatProbe",
         "aaudio open 0 start 0 calls 1 frames 1 bad 0 stop 0 close 0",
+    ),
+    // atl_jni_test.c openmaxalProbe: the guest finds the libOpenMAXAL proxy; 3 functions and 41 IDs of libOpenMAXAL.map.txt, each ID wilhelm's (OpenSLES_IID.cpp). engine: XA_RESULT_SUCCESS, 6 interfaces (classes.cpp Engine_interfaces with USE_PROFILES=0: Object, DynamicInterfaceManagement, Engine, XAEngine, AndroidEffectCapabilities, XAVideoDecoderCapabilities), the 4th XA_IID_ENGINE, past the end XA_RESULT_PARAMETER_INVALID (2).
+    // create: XA_RESULT_FEATURE_UNSUPPORTED (12) with a null engine (engine/maxal.rs), a null pEngine 2. Red before the proxy: "openmaxal dlopen null"
+    (
+        "openmaxalProbe",
+        "openmaxal functions 3 iids 41 bad - engine 0 6 45c58f40 2 create 12 1 2",
     ),
     // net-bp (engine/netdb.rs; atl_jni_test.c resolverProbe): getaddrinfo / freeaddrinfo / getnameinfo / gai_strerror through the bridge on both engines; the failures carry bionic's EAI_* codes (service 9, numerichost 8), the loop is 1000 lookups with every node freed; herr 1 = a failed gethostbyname left HOST_NOT_FOUND or TRY_AGAIN in the guest's h_errno
     (
@@ -2957,6 +3049,32 @@ fn mediaplayer_looked_up(app: &str) -> bool {
             .any(|l| l.contains("media.player")),
         _ => false,
     }
+}
+
+/// Main.mediaPlayerOpenPair's lines: the probe must have run (a `pair` line), a throwing step is a failure, and the app log holds no VINTF_RACE line.
+fn mediaplayer_open_failures(app: &str) -> Vec<String> {
+    let mut why = Vec::new();
+    let mut ran = false;
+    for r in app
+        .lines()
+        .filter_map(|l| l.split_once(MEDIA_OPEN).map(|(_, r)| r.trim_end()))
+    {
+        if r.starts_with("pair ") {
+            ran = true;
+        } else {
+            why.push(format!("mediaplayer-open: a step threw: {r}"));
+        }
+    }
+    if !ran {
+        why.push("mediaplayer-open: no pair line, the probe did not run".to_owned());
+    }
+    let races = app.matches(VINTF_RACE).count();
+    if races > 0 {
+        why.push(format!(
+            "mediaplayer-open: {races} \"{VINTF_RACE}\" lines in the app log"
+        ));
+    }
+    why
 }
 
 /// Main.onCreate's MediaPlayer lines in order, joined: `new ok; setLooping ok; ...`.
@@ -5652,6 +5770,10 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             route(row, &mut whys, &mut absent, &mut late);
         }
     }
+    // two players opened in a row (Main.mediaPlayerOpenPair) log no VINTF race: a lookup without ENFORCE_VINTF_MANIFEST logs it
+    if passed {
+        whys.extend(mediaplayer_open_failures(&app));
+    }
     // a startActivity whose resultTo is not the calling package's (Main.java resultToSecurity): the app sees SecurityException, the reply hook counts it
     if passed {
         whys.extend(result_to_security_failures(&app, &services_log));
@@ -5667,6 +5789,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             + &read(&run.log(XPKG_TASK_PROCESS))
             + &read(&run.log(XPKG_BG_PROCESS));
         whys.extend(xpkg_failures(&peer_log, &services_log));
+        whys.extend(xpkg_again_failures(&read(&run.log(XPKG_TASK_PROCESS))));
     }
     // the application context's software-layer limit (Main.drawingCache): 0 hides every software-layer view
     if passed {
@@ -5824,6 +5947,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         println!(
             "app: pass mediaplayer-reset {MEDIA_RESET_ROUNDS} resets with a seek pending, each within {MEDIA_ROUND_BOUND_MS} ms"
         );
+        println!("app: pass mediaplayer-open two players in a row, no \"{VINTF_RACE}\" line");
         println!(
             "app: pass result {RESULT_CHILD}; {RESULT_CANCELED} before main new intent; permission-request {}",
             permission_want(grant_notifications)
@@ -6691,6 +6815,27 @@ mod tests {
         assert_eq!(why.len(), PLAYER_STEPS.len());
     }
 
+    #[test]
+    fn mediaplayer_open_judged_by_race_line_and_probe_run() {
+        assert_eq!(
+            mediaplayer_open_failures("AtlTest: mediaplayer-open: pair 2 ms\n"),
+            Vec::<String>::new()
+        );
+        // the old build: the race line is in the log
+        let old = "AtlTest: mediaplayer-open: pair 1 ms\n\
+                   E ServiceManagement: getService: Potential race detected. The VINTF manifest is not being enforced.\n";
+        let why = mediaplayer_open_failures(old);
+        assert_eq!(why.len(), 1);
+        assert!(why[0].contains("1 \"Potential race detected\" lines"));
+        // no pair line at all (the probe never ran) fails too
+        assert!(mediaplayer_open_failures("")[0].contains("the probe did not run"));
+        // a throwing step is named, the pair still judged
+        let threw = "AtlTest: mediaplayer-open: step java.lang.IllegalStateException: x\nAtlTest: mediaplayer-open: pair 40 ms\n";
+        let why = mediaplayer_open_failures(threw);
+        assert_eq!(why.len(), 1);
+        assert!(why[0].starts_with("mediaplayer-open: a step threw"));
+    }
+
     /// One slow round among in-bound ones: exactly one Late over its logged Mono stamps, the later rounds still in order. Its span inside the samples gets a budget; one outside
     /// (a clock mismatch) gets none.
     #[test]
@@ -7079,8 +7224,30 @@ mod tests {
         assert_eq!(dex_load_failures("").len(), 1);
     }
 
-    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle request, one child window, the parent applied
-    /// when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
+    /// xpkg-again: open, present, close, twice, in one process that also shows PeerTask's Task; a refused second open, a reused window and a restarted process each fail.
+    #[test]
+    fn xpkg_again_needs_a_close_between_two_opens() {
+        let base = "AtlPeer: task created pid=1\n\
+                    atl-composer: ui: opening the window of task 1\n\
+                    atl-composer: ui: task 1 first present after_open_ms=4\n";
+        let created = "AtlPeer: again created pid=1\n";
+        let shown = "atl-composer: ui: opening the window of task 3 as a child window\n\
+                     atl-composer: ui: task 3 first present after_open_ms=5\n";
+        let closed = "atl-composer: ui: task 3 closed\n";
+        let sheet = format!("{created}{shown}{closed}");
+        let full = format!("{base}{sheet}{sheet}atl-composer: ui: task 1 closed\n");
+        assert_eq!(xpkg_again_failures(&full), Vec::<String>::new());
+        let refused = format!("{base}{sheet}{created}");
+        assert_eq!(xpkg_again_failures(&refused).len(), 1);
+        let reused = format!("{base}{created}{shown}{created}{closed}");
+        assert_eq!(xpkg_again_failures(&reused).len(), 1);
+        let restarted = format!("{base}{sheet}{}", sheet.replace("pid=1", "pid=2"));
+        assert_eq!(xpkg_again_failures(&restarted).len(), 1);
+        assert_eq!(xpkg_again_failures("").len(), 2);
+    }
+
+    /// The callee side of the cross-package rows: one process start before the NoDisplay activity, the visible one shown (its window added, one handle answer, one child window, plus the two of the
+    /// xpkg-again sheets, the parent applied to each when the host exported a handle, counted unparented when it did not). Each part missing gives its own reason.
     #[test]
     fn xpkg_needs_each_callee_fact() {
         let peer = "I AtlPeer: process created pid=7\n\
@@ -7097,6 +7264,8 @@ mod tests {
                     I AtlPeer: task created pid=11\n\
                     I AtlPeer: task resumed\n\
                     atl-composer: ui: task 4 first present after_open_ms=1\n\
+                    atl-composer: ui: window parent applied task 3\n\
+                    atl-composer: ui: window parent applied task 3\n\
                     I AtlPeer: process created pid=13\n\
                     I AtlPeer: bg blocked starting\n\
                     I AtlPeer: bg blocked returned\n\
@@ -7109,12 +7278,14 @@ mod tests {
                         services: activity start makes task 4 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerTask\")) opener=0\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerTask type 1 attrs 1x1\n\
                         services: task 4 to front (opener 0)\n\
+                        services: task 3: child window in pid 11, parent exported\n\
+                        services: task 3: child window in pid 11, parent exported\n\
                         services: activity start aborted (background activity start blocked (the calling uid has no visible activity)): component=Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) flags=0x10000000 request_code=-1 caller=com.example.atlpeer uid=10124 pid=8 at=1.0\n\
                         services: activity start makes task 5 1x1 for Some((\"com.example.atlpeer\", \"com.example.atlpeer.PeerBgTarget\")) opener=0\n\
                         services: window add com.example.atlpeer/com.example.atlpeer.PeerBgTarget type 1 attrs 1x1\n";
         assert_eq!(xpkg_failures(peer, services), Vec::<String>::new());
-        // no window of the visible, sender or new-Task activity, no handle, no IntentSender start, no new Task, no abort, no allowed start's Task and window
-        assert_eq!(xpkg_failures(peer, "").len(), 10);
+        // no window of the visible, sender or new-Task activity, no handle answer, no child window (yet three applied parents), no IntentSender start, no new Task, no abort, no allowed start's Task and window
+        assert_eq!(xpkg_failures(peer, "").len(), 11);
         // the blocked background start threw (START_CANCELED made an exception) or reached its target; the abort or the allowed start's Task missing or doubled
         let threw = peer.replace(
             "bg blocked returned",
@@ -7136,9 +7307,8 @@ mod tests {
         let twice_sent = format!("{services}{services}");
         assert!(!xpkg_failures(peer, &twice_sent).is_empty());
         // the visible and the sender activity each open a child window when the first's destroy closed the window before the second started
-        let two_windows = format!(
-            "{services}services: task 3 handle exported\nservices: task 3: child window in pid 9, parent exported\n"
-        );
+        let two_windows =
+            format!("{services}services: task 3: child window in pid 9, parent exported\n");
         let two_applied = format!("{peer}atl-composer: ui: window parent applied task 3\n");
         assert_eq!(xpkg_failures(&two_applied, &two_windows).len(), 0);
         assert_eq!(xpkg_failures(peer, &two_windows).len(), 1);

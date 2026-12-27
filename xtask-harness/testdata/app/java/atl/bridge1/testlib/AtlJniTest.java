@@ -167,6 +167,9 @@ public final class AtlJniTest {
     /** aaudio-guest-route: the same stream in Angry Birds 2's FMOD shape, float at 24000 Hz (atl_jni_test.c aaudioFloatProbe). */
     public static native String aaudioFloatProbe();
 
+    /** libOpenMAXAL.so by name: every NDK symbol, the engine-interface queries and xaCreateEngine's answer (atl_jni_test.c openmaxalProbe). */
+    public static native String openmaxalProbe();
+
     /** ab2-load: the CPU count by every native route plus the caller's Runtime.availableProcessors, and the /proc/cpuinfo features word (atl_jni_test.c cpuProbe). */
     public static native String cpuProbe(int java);
 

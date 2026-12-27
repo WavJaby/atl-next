@@ -14,6 +14,8 @@
 //! Break `--break-webview-sound`: atld finds no pulse server, `share-sound` grants nothing, sound must fail.
 //! Web-process confinement (prefork plan D2-6): every web process under atld, probed while the page is up, cannot make a user namespace (web-process-cannot-unshare-user) and sees only lo
 //! (web-process-has-loopback-only). Break `--break-web-confinement`: atld runs its web processes loose (nested user namespaces, the app's network), both must fail.
+//! Renderer (drive_renderer; renderer-shared, renderer-isolation, renderer-gone): AOSP runs an app's WebViews in one renderer process. One web process with seven views on two sites, at most
+//! one (WebKit's kept one) once all are destroyed; a JavaScript interface and a JavaScript switch stay their view's own; a killed process is told to every view (onRenderProcessGone), a new load starts another.
 //! Popup (drive_popup; create-window, create-script-gesture): a real click on the opener's anchor (`target=_blank rel=noopener`) creates one popup with gesture true; the child is attached before its transport is sent, gets the UA and one bridge marker (none on the opener), and its solid target, sampled after adoption, is tapped through its bridge. A window.open from evaluateJavascript reports gesture false.
 
 use std::path::Path;
@@ -412,10 +414,46 @@ pub fn checks(
         "the window answered a ping",
         "no pong",
     )];
+    timed.extend(renderer_timed(app, liveness));
     timed.extend(input_timed(app, liveness, esc_back, |a| {
         popup_check(a, pictures)
     }));
     Checks { subs, timed }
+}
+
+/// The renderer gate's subs, timed by its waits ([`drive_renderer`]).
+fn renderer_timed(app: &str, liveness: &Result<Liveness, String>) -> Vec<Timed> {
+    let lacks = |needle: &str| !app.contains(needle);
+    let found = || match liveness {
+        Ok(l) => l.renderer.as_ref().ok_or_else(|| "not driven".to_owned()),
+        Err(e) => Err(e.clone()),
+    };
+    vec![
+        line_timed(
+            ("renderer-shared", found().and_then(renderer_shared)),
+            liveness,
+            &[
+                ("renderer-ready", lacks(RENDERER_READY)),
+                ("renderer-destroyed", lacks(RENDERER_DESTROYED)),
+            ],
+        ),
+        line_timed(
+            ("renderer-isolation", renderer_isolation(app)),
+            liveness,
+            &[("renderer-ready", lacks(RENDERER_READY))],
+        ),
+        line_timed(
+            ("renderer-gone", found().and_then(|r| renderer_gone(app, r))),
+            liveness,
+            &[
+                (
+                    "renderer-gone",
+                    app.matches(RENDERER_GONE).count() < RENDERER_VIEWS,
+                ),
+                ("renderer-reloaded", lacks(RENDERER_RELOADED)),
+            ],
+        ),
+    ]
 }
 
 /// The subs that read a drive wait's line, timed: each wait's budget weighs a failure only while its line is missing from `app` (a line after its wait gave up is an event, not an absence).
@@ -1039,15 +1077,18 @@ pub fn drive(
         &mut absent,
     )
     .is_some();
+    let mut renderer = None;
     if !no_webview {
         // drive_input and drive_popup read the content origin: the window is presented first
         super::await_presented(app_log)?;
         drive_input(&proxy, app_log, &mut absent)?;
         drive_popup(&proxy, app_log, probe, &mut absent)?;
+        renderer = Some(drive_renderer(&proxy, app_log, atld, &mut absent)?);
     }
     Ok(Liveness {
         answered,
         web_processes,
+        renderer,
         absent,
         ..Liveness::default()
     })
@@ -1066,8 +1107,8 @@ pub struct WebProcess {
     pub net: Result<Vec<String>, String>,
 }
 
-/// Every [`WEB_COMM`] process under `atld`, probed.
-fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
+/// Every [`WEB_COMM`] process under `atld`.
+fn web_pids(atld: u32) -> Vec<u32> {
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -1078,12 +1119,237 @@ fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
                 .is_ok_and(|c| c.trim_end() == WEB_COMM)
         })
         .filter(|&pid| super::descends_from(pid, atld))
+        .collect()
+}
+
+/// [`web_pids`], each probed for its confinement.
+fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
+    web_pids(atld)
+        .into_iter()
         .map(|pid| WebProcess {
             pid,
             userns: userns_probe(pid),
             net: interfaces(pid),
         })
         .collect()
+}
+
+/// The fixture's renderer-gate lines (Main.java startRendererGate).
+const RENDERER_READY: &str = "AtlWindow: wv renderer ready ";
+const RENDERER_ARMED: &str = "AtlWindow: wv renderer armed";
+const RENDERER_GONE: &str = "AtlWindow: wv renderer gone ";
+const RENDERER_RELOADED: &str = "AtlWindow: wv renderer reloaded";
+const RENDERER_DESTROYED: &str = "AtlWindow: wv renderer destroyed";
+/// Main.java RENDERER_VIEWS.
+const RENDERER_VIEWS: usize = 4;
+/// After the last view is destroyed, how long the web process may take to exit.
+const RENDERER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One web process as counted: pid and its PSS in kB (0: unreadable).
+pub type Counted = (u32, u64);
+
+/// The web processes under atld at each of the renderer gate's phases; None = the phase was not reached.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Renderer {
+    /// Every view of the run alive: the fixture's three and the gate's [`RENDERER_VIEWS`].
+    pub shared: Option<Vec<Counted>>,
+    /// Those the harness killed (the gate's views alone alive).
+    pub killed: Option<Vec<Counted>>,
+    /// After one new view loaded.
+    pub reloaded: Option<Vec<Counted>>,
+    /// After every view was destroyed.
+    pub left: Option<Vec<Counted>>,
+}
+
+fn counted(atld: u32) -> Vec<Counted> {
+    web_pids(atld)
+        .into_iter()
+        .map(|pid| {
+            let pss = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                .ok()
+                .and_then(|t| {
+                    t.lines().find_map(|l| {
+                        l.strip_prefix("Pss:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse()
+                            .ok()
+                    })
+                })
+                .unwrap_or(0);
+            (pid, pss)
+        })
+        .collect()
+}
+
+/// The renderer gate's phases, one click on the fixture's `next` between them; a missed line ends it, its later phases None.
+fn drive_renderer(
+    proxy: &Proxy,
+    app_log: &Path,
+    atld: u32,
+    absent: &mut Vec<Budget>,
+) -> Result<Renderer, String> {
+    let mut r = Renderer::default();
+    if !widgets::wait_until(
+        "renderer-ready",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(RENDERER_READY),
+        absent,
+    ) {
+        return Ok(r);
+    }
+    std::thread::sleep(PAINT_SETTLE);
+    r.shared = Some(counted(atld));
+    let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
+    let next = text
+        .lines()
+        .filter(|l| l.contains(RENDERER_READY))
+        .find_map(|l| word(l, "next").and_then(Rect::parse))
+        .ok_or("no next on the `wv renderer ready` line")?;
+    let (ox, oy) = super::content_origin(&text)?;
+    let next = (
+        f64::from((next.left + next.right) / 2) + f64::from(ox),
+        f64::from((next.top + next.bottom) / 2) + f64::from(oy),
+    );
+    click(proxy, next)?;
+    if !widgets::wait_until(
+        "renderer-armed",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(RENDERER_ARMED),
+        absent,
+    ) {
+        return Ok(r);
+    }
+    // the destroyed views release their pages
+    std::thread::sleep(PAINT_SETTLE);
+    let killed = counted(atld);
+    for (pid, _) in &killed {
+        std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .map_err(|e| format!("kill {pid}: {e}"))?;
+    }
+    r.killed = Some(killed);
+    if !widgets::wait_until(
+        "renderer-gone",
+        app_log,
+        POPUP_WAIT,
+        |t| t.matches(RENDERER_GONE).count() >= RENDERER_VIEWS,
+        absent,
+    ) {
+        return Ok(r);
+    }
+    click(proxy, next)?;
+    if !widgets::wait_until(
+        "renderer-reloaded",
+        app_log,
+        POPUP_WAIT,
+        |t| t.contains(RENDERER_RELOADED),
+        absent,
+    ) {
+        return Ok(r);
+    }
+    r.reloaded = Some(counted(atld));
+    click(proxy, next)?;
+    if !widgets::wait_until(
+        "renderer-destroyed",
+        app_log,
+        INPUT_WAIT,
+        |t| t.contains(RENDERER_DESTROYED),
+        absent,
+    ) {
+        return Ok(r);
+    }
+    let end = std::time::Instant::now() + RENDERER_EXIT_WAIT;
+    let mut left = counted(atld);
+    while !left.is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        left = counted(atld);
+    }
+    r.left = Some(left);
+    Ok(r)
+}
+
+/// `n` processes, their PSS together.
+fn tally(p: &[Counted]) -> String {
+    format!(
+        "{} web process(es), {} MB PSS",
+        p.len(),
+        p.iter().map(|c| c.1).sum::<u64>() / 1024
+    )
+}
+
+/// Sub-gate renderer-shared: one web process for all of the app's views, at most that one once all are destroyed (AOSP: one renderer per app).
+fn renderer_shared(r: &Renderer) -> Result<String, String> {
+    let shared = r
+        .shared
+        .as_deref()
+        .ok_or("the gate's views never came up")?;
+    if shared.len() != 1 {
+        return Err(format!(
+            "{} with {} views alive, want 1",
+            tally(shared),
+            RENDERER_VIEWS + 3
+        ));
+    }
+    let left = r
+        .left
+        .as_deref()
+        .ok_or("the views were never all destroyed")?;
+    // WebKit may keep the last process for the next view: one, however many views there were
+    if left.len() > 1 {
+        return Err(format!("{} after every view was destroyed", tally(left)));
+    }
+    let kept = match (left, r.reloaded.as_deref()) {
+        ([], _) => "none".to_owned(),
+        ([(pid, _)], Some([(last, _)])) if pid == last => {
+            format!("the last one kept: {}", tally(left))
+        }
+        _ => format!("one other kept: {}", tally(left)),
+    };
+    Ok(format!(
+        "{} with {} views alive; after all were destroyed {kept}",
+        tally(shared),
+        RENDERER_VIEWS + 3
+    ))
+}
+
+/// Sub-gate renderer-gone: the killed process is told to each view once (`didCrash`), and a new view's load starts one new process.
+fn renderer_gone(app: &str, r: &Renderer) -> Result<String, String> {
+    for view in 0..RENDERER_VIEWS {
+        let line = format!("{RENDERER_GONE}view={view} crashed=true");
+        let n = app.matches(&line).count();
+        if n != 1 {
+            return Err(format!("{n} `{line}` lines, want 1"));
+        }
+    }
+    let killed = r.killed.as_deref().ok_or("nothing was killed")?;
+    let new = r.reloaded.as_deref().ok_or("the new view never loaded")?;
+    match new {
+        [(pid, _)] if killed.iter().all(|(k, _)| k != pid) => Ok(format!(
+            "{RENDERER_VIEWS} views told once, then a new view's load started pid {pid}"
+        )),
+        _ => Err(format!(
+            "after the reload {new:?}, want one process other than {killed:?}"
+        )),
+    }
+}
+
+/// Sub-gate renderer-isolation: view 0's JavaScript interface is in no other view's page, though they share its process, and a view's JavaScript switch stays its own.
+fn renderer_isolation(app: &str) -> Result<String, String> {
+    const WANT: &str = "secret-object|secret-undefined|secret-undefined|nojs";
+    let titles = app
+        .lines()
+        .filter(|l| l.contains(RENDERER_READY))
+        .find_map(|l| word(l, "titles"))
+        .ok_or("no titles on a `wv renderer ready` line")?;
+    if titles == WANT {
+        Ok(format!("page titles {titles}"))
+    } else {
+        Err(format!("page titles {titles}, want {WANT}"))
+    }
 }
 
 /// util-linux unshare's line for ENOSPC: the user namespace's `max_user_namespaces` (or an ancestor's) is reached; the web plan writes 0.

@@ -215,9 +215,10 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
+    "xaCreateEngine",
     "eglGetProcAddress",
     "android_getaddrinfofornetwork",
     "ANativeActivity_finish",
@@ -228,8 +229,9 @@ const PROXY_SHIMS: &[&str] = &[
     "JNI_GetCreatedJavaVMs",
     "JNI_CreateJavaVM",
 ];
-/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs).
+/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `xaCreateEngine` (a [`PROXY_SHIMS`] row; engine/maxal.rs writes the null engine in the guest's word); `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs).
 const ILP32_PROXY_SHIMS: &[&str] = &[
+    "xaCreateEngine",
     "JNI_GetCreatedJavaVMs",
     "JNI_CreateJavaVM",
     "android_getaddrinfofornetwork",
@@ -647,6 +649,8 @@ const PROXY_LIBS: &[(&str, &str)] = &[
     ("libjnigraphics.so", "libjnigraphics"),
     // opensl-es O1: three functions (slCreateEngine a shim) and the SL_IID_* variables (`Entry::Variable`)
     ("libOpenSLES.so", "libOpenSLES"),
+    // three functions (xaCreateEngine a refusing shim, engine/maxal.rs) and the XA_IID_* variables
+    ("libOpenMAXAL.so", "libOpenMAXAL"),
     // G6b: every Unity libunity.so NEEDs it; the host side is AOSP's libmediandk (gate_goals `NDK_PROXIED`)
     ("libmediandk.so", "libmediandk"),
     // aaudio-guest-route: Unity FMOD's AAudio output; host side AOSP libaaudio (gate_goals `NDK_FRONTS`, `NDK_PROXIED`)
@@ -723,6 +727,8 @@ const PROTOTYPE_HEADERS: &[&str] = &[
     // opensl-es O1: the libOpenSLES functions and the layouts sles.rs reads by pointer ([`SL_RECORDS`])
     "SLES/OpenSLES.h",
     "SLES/OpenSLES_Android.h",
+    // the libOpenMAXAL functions
+    "OMXAL/OpenMAXAL.h",
 ];
 /// The NDK headers of the NDK proxies (libandroid, libnativewindow, libjnigraphics: C3; libmediandk: G6b), by include directory relative to the AOSP tree: each directory is an include path of both views, each header is included by the prototype unit and its declarations count (bindings_table `also`).
 /// Every public header of those libraries' NDK surface, so a stub gets a row whenever its prototype exists, not only the ones an app was seen importing (tr-first blocker 2). Left out: `hardware_buffer_aidl.h` and `native_window_aidl.h` (C++ inline helpers over libbinder's Parcel, no function of the proxies' stub lists).
@@ -845,6 +851,9 @@ const SL_HEADERS: &[&str] = &[
     "OpenSLES_Platform.h",
     "OpenSLES_AndroidMetadata.h",
 ];
+/// The OpenMAX AL headers, relative to the AOSP tree; the declarations of [`XA_HEADERS`] count (bindings_table `also`).
+const OMXAL_DIR: &str = "frameworks/wilhelm/include/OMXAL";
+const XA_HEADERS: &[&str] = &["OpenMAXAL.h", "OpenMAXAL_Platform.h"];
 /// The SL structs the host reads in guest memory (opensl-es plan 2.2 item 7, AGENTS Bridges (2)): each must be identical in the guest and host views.
 const SL_RECORDS: &[&str] = &[
     "SLInterfaceID_",
@@ -1887,6 +1896,16 @@ const ILP32_WORD_ARRAYS: &[(
 /// Word-array parameters (out-handle or array positions) that stay trapped (function, parameter, why): their slots are host-owned arrays the guest keeps reading after the call, or another lane blocks the row first.
 const ILP32_WORD_ARRAYS_TRAPPED: &[(&str, usize, &str)] = &[
     (
+        "xaCreateEngine",
+        0,
+        "OpenMAXAL.h: XAObjectItf; the shim (engine/maxal.rs) writes only a null there",
+    ),
+    (
+        "xaCreateEngine",
+        4,
+        "OpenMAXAL.h: pInterfaceIds; the shim never reads it",
+    ),
+    (
         "slCreateEngine",
         4,
         "OpenSLES.h: pInterfaceIds, a Ptr array of SLInterfaceID; waits with the row's SLObjectItf out slot (P6, L6)",
@@ -2370,6 +2389,9 @@ fn bindings_table(
     let sles = up.aosp(SLES_DIR);
     also.extend(SL_HEADERS.iter().map(|h| sles.join(h)));
     buildscript::rerun_if_changed(&sles);
+    let omxal = up.aosp(OMXAL_DIR);
+    also.extend(XA_HEADERS.iter().map(|h| omxal.join(h)));
+    buildscript::rerun_if_changed(&omxal);
     also.push(up.aosp(JNI_HEADER));
     buildscript::rerun_if_changed(&up.aosp(JNI_HEADER));
     let src = Source {

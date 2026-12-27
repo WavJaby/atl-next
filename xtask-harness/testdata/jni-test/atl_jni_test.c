@@ -14,6 +14,7 @@
 #include <android/performance_hint.h>
 #include <media/NdkMediaFormat.h>
 #include <aaudio/AAudio.h>
+#include <OMXAL/OpenMAXAL.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <arpa/inet.h>
@@ -1254,6 +1255,90 @@ JNI_FN(jstring, aaudioProbe)(JNIEnv *env, jclass cls)
 JNI_FN(jstring, aaudioFloatProbe)(JNIEnv *env, jclass cls)
 {
     return aaudio_probe(env, AAUDIO_FORMAT_PCM_FLOAT, sizeof(float), 24000);
+}
+
+// AtlJniTest.openmaxalProbe: libOpenMAXAL.so by name and every symbol of AOSP's libOpenMAXAL.map.txt. Each XA_IID_* row is the first field (time_low) of its ID in wilhelm's OpenSLES_IID.cpp.
+// "openmaxal functions <resolved> iids <right> bad <first wrong name or -> engine <rc> <interface count> <time_low of the 4th> <rc past the end> create <rc> <1: the engine is null> <rc of a null pEngine>"; "openmaxal dlopen null" when the library is not found.
+static const struct {
+    const char *name;
+    uint32_t time_low;
+} XA_IIDS[] = {
+    {"XA_IID_ANDROIDBUFFERQUEUESOURCE", 0x7fc1a460},
+    {"XA_IID_AUDIODECODERCAPABILITIES", 0xdeac0cc0},
+    {"XA_IID_AUDIOENCODER", 0xebbab900},
+    {"XA_IID_AUDIOENCODERCAPABILITIES", 0x83fbc600},
+    {"XA_IID_AUDIOIODEVICECAPABILITIES", 0x2b276d00},
+    {"XA_IID_CAMERA", 0xc7b84d20},
+    {"XA_IID_CAMERACAPABILITIES", 0x01cab1c0},
+    {"XA_IID_CONFIGEXTENSION", 0x6dc22ea0},
+    {"XA_IID_DEVICEVOLUME", 0x4bb44020},
+    {"XA_IID_DYNAMICINTERFACEMANAGEMENT", 0x6e2340c0},
+    {"XA_IID_DYNAMICSOURCE", 0xc88d5480},
+    {"XA_IID_ENGINE", 0x45c58f40},
+    {"XA_IID_EQUALIZER", 0x7ad86d40},
+    {"XA_IID_IMAGECONTROLS", 0xf46de3e0},
+    {"XA_IID_IMAGEDECODERCAPABILITIES", 0xc333e7a0},
+    {"XA_IID_IMAGEEFFECTS", 0xb865bca0},
+    {"XA_IID_IMAGEENCODER", 0xcd49f140},
+    {"XA_IID_IMAGEENCODERCAPABILITIES", 0xc19f0640},
+    {"XA_IID_LED", 0xa534d920},
+    {"XA_IID_METADATAEXTRACTION", 0x5df4fda0},
+    {"XA_IID_METADATAINSERTION", 0x49a14d60},
+    {"XA_IID_METADATATRAVERSAL", 0x73ffb0e0},
+    {"XA_IID_NULL", 0xec7178ec},
+    {"XA_IID_OBJECT", 0x82f5a5a0},
+    {"XA_IID_OUTPUTMIX", 0xb25b6fa0},
+    {"XA_IID_PLAY", 0xb9c293e0},
+    {"XA_IID_PLAYBACKRATE", 0xc36f1440},
+    {"XA_IID_PREFETCHSTATUS", 0xcceac0a0},
+    {"XA_IID_RADIO", 0xb316ad80},
+    {"XA_IID_RDS", 0xb80f42c0},
+    {"XA_IID_RECORD", 0xd7948cc0},
+    {"XA_IID_SEEK", 0xee6a3120},
+    {"XA_IID_SNAPSHOT", 0xdb1b6dc0},
+    {"XA_IID_STREAMINFORMATION", 0x3a628fe0},
+    {"XA_IID_THREADSYNC", 0xf3599ea0},
+    {"XA_IID_VIBRA", 0xfe374c00},
+    {"XA_IID_VIDEODECODERCAPABILITIES", 0xd18cb200},
+    {"XA_IID_VIDEOENCODER", 0x9444db60},
+    {"XA_IID_VIDEOENCODERCAPABILITIES", 0x5aef2760},
+    {"XA_IID_VIDEOPOSTPROCESSING", 0x898b6820},
+    {"XA_IID_VOLUME", 0x088ba520},
+};
+
+JNI_FN(jstring, openmaxalProbe)(JNIEnv *env, jclass cls)
+{
+    void *lib = dlopen("libOpenMAXAL.so", RTLD_NOW);
+    if (!lib)
+        return (*env)->NewStringUTF(env, "openmaxal dlopen null");
+    int right = 0;
+    const char *bad = "-";
+    for (size_t i = 0; i < sizeof XA_IIDS / sizeof XA_IIDS[0]; i++) {
+        const XAInterfaceID *var = dlsym(lib, XA_IIDS[i].name);
+        if (var && *var && (*var)->time_low == XA_IIDS[i].time_low)
+            right++;
+        else if (bad[0] == '-')
+            bad = XA_IIDS[i].name;
+    }
+    XAresult (*create)(XAObjectItf *, XAuint32, const XAEngineOption *, XAuint32, const XAInterfaceID *, const XAboolean *) = dlsym(lib, "xaCreateEngine");
+    XAresult (*count)(XAuint32 *) = dlsym(lib, "xaQueryNumSupportedEngineInterfaces");
+    XAresult (*query)(XAuint32, XAInterfaceID *) = dlsym(lib, "xaQuerySupportedEngineInterfaces");
+    int functions = !!create + !!count + !!query;
+    char line[256];
+    if (functions != 3) {
+        snprintf(line, sizeof line, "openmaxal functions %d iids %d bad %s", functions, right, bad);
+        return (*env)->NewStringUTF(env, line);
+    }
+    XAuint32 n = 0;
+    XAresult count_rc = count(&n);
+    XAInterfaceID id = NULL, past = NULL;
+    XAresult id_rc = query(3, &id);
+    XAresult past_rc = query(n, &past);
+    XAObjectItf engine = (XAObjectItf)&n; // a stale value: the call must null it
+    XAresult create_rc = create(&engine, 0, NULL, 0, NULL, NULL);
+    snprintf(line, sizeof line, "openmaxal functions %d iids %d bad %s engine %u %u %x %u create %u %d %u", functions, right, bad, count_rc, n,
+             id_rc == XA_RESULT_SUCCESS && id ? id->time_low : 0, past_rc, create_rc, engine == NULL, create(NULL, 0, NULL, 0, NULL, NULL));
+    return (*env)->NewStringUTF(env, line);
 }
 
 // AtlJniTest.cpuProbe (ab2-load): every route app code counts CPUs by, as bionic answers it in this process. sysconf CONF/ONLN = get_nprocs_conf/get_nprocs (bionic sysconf.cpp; those two are API 23, above the fixture's level), which read /sys/devices/system/cpu/{possible,online} (bionic sysinfo.cpp: 1 when the file is missing); affinity = CPU_COUNT of sched_getaffinity; cpuinfo = the `processor` lines of /proc/cpuinfo;

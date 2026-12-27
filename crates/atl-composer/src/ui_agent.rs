@@ -228,10 +228,8 @@ impl IUiAgent for UiAgent {
             parent: parent.map(str::to_owned),
             showing: crate::ui_window::Showing::AtFirstContent,
         };
-        // on the binder thread, before the bring-up (a trampoline's CLOSE_TASK follows within ms): only a process with its UI parts has an opener (a viewer's first window has none)
-        if opener > 0
-            && let Some(process) = UiMode::ready(&self.ui)
-        {
+        // every OPEN_TASK, whatever its opener, on the binder thread before the bring-up (a trampoline's CLOSE_TASK follows within ms). Not ready: no toolkit yet, so no window has closed and CLOSED is empty
+        if let Some(process) = UiMode::ready(&self.ui) {
             crate::ui_window::expect(process.toolkit(), task, opener);
         }
         let painted = Arc::new(crate::ui_window::PaintedFlag::new());

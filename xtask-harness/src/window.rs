@@ -462,7 +462,7 @@ impl Stage {
 /// sub-gates judge, so after it the watch only looks for a fault its last input caused, and the resume path's derivation of WINDOW_MS (a failure shows within ms) holds for that input too.
 /// The composer's counters line lags work by at most 1 s (atl-composer host.rs COUNTERS_PERIOD_NS), inside the grace. Per stage (check rows):
 /// surface-view: its last wait is the offscreen commit line, then the second settled picture; tiled: the tile rewrite and pictures come at the first draw, the probe's last wait the block's pong;
-/// ime: the relaunched window's rebind line; webview-overlay: the last Esc's back or decision line; webview: the popup script-open line; popups: the last scene's done line. Not here: slow-display (warm-up / steady / block / tail phases are the assertion), ui-block (its timed commit-flow check spans the watch), and stages nobody audited for this. `--hold` keeps the fixed watch.
+/// ime: the relaunched window's rebind line; webview-overlay: the last Esc's back or decision line; webview: the renderer gate's destroyed line; popups: the last scene's done line. Not here: slow-display (warm-up / steady / block / tail phases are the assertion), ui-block (its timed commit-flow check spans the watch), and stages nobody audited for this. `--hold` keeps the fixed watch.
 fn probe_bounds_watch(stage: Stage) -> bool {
     matches!(
         stage,
@@ -1678,6 +1678,8 @@ struct Liveness {
     minimized: bool,
     /// WebView stage: the web processes under atld while the page was loaded, probed then (None: not probed -- another stage, or no page).
     web_processes: Option<Vec<webview::WebProcess>>,
+    /// WebView stage: the web processes under atld at each phase of the renderer gate.
+    renderer: Option<webview::Renderer>,
     /// The budgets of the absences that are misses (a pong, an ack, a minimize that never came), in order. A remote run's live.json carries none: its misses are judged (wait.rs `Miss`).
     #[serde(skip)]
     absent: Vec<Budget>,
@@ -1842,6 +1844,7 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         idle: None,
         minimized: false,
         web_processes: None,
+        renderer: None,
         absent,
     })
 }
@@ -2007,6 +2010,7 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         idle: None,
         minimized: false,
         web_processes: None,
+        renderer: None,
         absent,
     })
 }

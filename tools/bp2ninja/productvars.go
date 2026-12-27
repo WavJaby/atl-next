@@ -13,9 +13,13 @@ import (
 // product does not set is skipped, as Soong skips a nil variable; a bool variable applies only when true. Every string in an applied block
 // with a single %d / %s gets the variable's value (printfIntoProperty; %d of a bool = 1).
 //
-// The variables this build sets: platform_sdk_version = RELEASE_PLATFORM_SDK_VERSION, which is what product config writes into
-// Platform_sdk_version (the number even before finalisation, unlike the API level `current` resolves to). Every other variable is unset,
-// i.e. a user, non-eng, non-coverage, non-unbundled product.
+// The variables this build sets:
+//   - platform_sdk_version = RELEASE_PLATFORM_SDK_VERSION, which is what product config writes into Platform_sdk_version (the number even
+//     before finalisation, unlike the API level `current` resolves to).
+//   - enforce_vintf_manifest = true: PRODUCT_ENFORCE_VINTF_MANIFEST := true in build/make/core/config.mk (unconditional, also implied by
+//     PRODUCT_FULL_TREBLE); libhidlbase built without -DENFORCE_VINTF_MANIFEST sleeps 1 s per getService (ServiceManagement.cpp getRawServiceInternal).
+//
+// Every other variable is unset, i.e. a user, non-eng, non-coverage, non-unbundled product.
 func (g *Graph) productVariables() map[string]Val {
 	if g.release == nil {
 		return nil
@@ -26,7 +30,7 @@ func (g *Graph) productVariables() map[string]Val {
 		g.problem("release %s: RELEASE_PLATFORM_SDK_VERSION %q is not a number", g.release.Name, sdk)
 		return nil
 	}
-	return map[string]Val{"platform_sdk_version": n}
+	return map[string]Val{"platform_sdk_version": n, "enforce_vintf_manifest": true}
 }
 
 // applyProductVariables appends the blocks of `pv` (a module's product_variables object, nil = none) whose variable is set onto base.

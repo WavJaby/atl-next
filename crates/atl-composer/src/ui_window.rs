@@ -202,17 +202,32 @@ pub fn set_title(task: i32, title: String) {
     });
 }
 
-/// OPEN_TASK of Task `task`, started by Task `opener`, was received: `opener`'s window is held at its CLOSE_TASK from here until `task`'s presents, closes or fails ([`abandoned`]). Called on the binder thread before the
-/// window's bring-up starts: a trampoline's CLOSE_TASK follows OPEN_TASK within ms, before the window exists, and the display thread runs both in their binder order. A Task that has its window, or left, is not awaited.
+/// The one receipt of every OPEN_TASK of Task `task` (`opener` 0: none), from the binder thread, before the window's bring-up starts: a trampoline's CLOSE_TASK follows OPEN_TASK within ms, and the
+/// display thread runs both in their binder order ([`receive_open`]).
 pub(crate) fn expect(ui: &PlatformUi, task: i32, opener: i32) {
-    ui.invoker().invoke(Box::new(move || {
-        let known = OPENED.with_borrow(|o| o.contains_key(&task))
-            || SESSIONS.with_borrow(|s| s.contains_key(&task))
-            || CLOSED.with_borrow(|c| c.contains(&task));
-        if !known {
-            AWAITED.with_borrow_mut(|a| a.insert(task, opener));
-        }
-    }));
+    ui.invoker()
+        .invoke(Box::new(move || receive_open(task, opener)));
+}
+
+/// [`expect`]'s work, on the display thread. Removes `task` from [`CLOSED`]: a Task shown again after its window closed gets one (a CLOSE_TASK after this still inserts it, so the race
+/// stays guarded). `opener` > 0: its window is held at its CLOSE_TASK from here until `task`'s presents, closes or fails ([`abandoned`]). A Task that has its window, or left, is not awaited.
+fn receive_open(task: i32, opener: i32) {
+    CLOSED.with_borrow_mut(|c| c.remove(&task));
+    let known = OPENED.with_borrow(|o| o.contains_key(&task))
+        || SESSIONS.with_borrow(|s| s.contains_key(&task));
+    if opener > 0 && !known {
+        AWAITED.with_borrow_mut(|a| a.insert(task, opener));
+    }
+}
+
+/// Whether CLOSE_TASK named Task `task` after its last receipt, so its window must not open: refused, logged and counted (never silent). On the display thread.
+fn closed_before_open(task: i32) -> bool {
+    if !CLOSED.with_borrow(|c| c.contains(&task)) {
+        return false;
+    }
+    tracing::info!("atl-composer: ui: task {task} not opened: closed before its window opened");
+    atl_diag::count("ui-window", "open-task", Some("refused closed"));
+    true
 }
 
 /// Task `task`'s window could not be brought up: nothing waits for it.
@@ -291,7 +306,9 @@ fn close_now(task: i32) {
             window.destroy();
         }
         session.mailbox.closed();
-        session.process.composer.presenter_reported();
+        if let Some(stack) = crate::host::task_stack(task) {
+            session.process.composer.window_closed(stack);
+        }
         session.process.task_closed(task);
         tracing::info!("atl-composer: ui: task {task} closed");
     }
@@ -563,7 +580,7 @@ fn open_on_display(
     started: Instant,
     painted: Arc<PaintedFlag>,
 ) -> Result<Option<OpenWindow>, String> {
-    if raise_existing(task) || CLOSED.with_borrow(|c| c.contains(&task)) {
+    if raise_existing(task) || closed_before_open(task) {
         painted.set();
         return Ok(None);
     }
@@ -846,5 +863,47 @@ fn wire(
     });
     if let Some(request) = first_content {
         request();
+    }
+}
+
+// The bookkeeping of the open/close race, without a display: a window needs the toolkit, so the windows themselves are the gate rows' business (app.rs xpkg-again).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open, close while its bring-up still runs (the close is the race CLOSED guards): the open is refused.
+    #[test]
+    fn close_before_open_refuses_it() {
+        receive_open(2, 0);
+        close_on_display(2);
+        assert!(closed_before_open(2));
+    }
+
+    /// Open, close, open again (a sheet shown again after its window closed): the second receipt lets the window open.
+    #[test]
+    fn open_close_open_opens_again() {
+        receive_open(2, 0);
+        close_on_display(2);
+        receive_open(2, 0);
+        assert!(!closed_before_open(2));
+    }
+
+    /// A close after the second receipt still refuses: the receipt only undoes the close that came before it.
+    #[test]
+    fn close_after_reopen_refuses_again() {
+        receive_open(2, 0);
+        close_on_display(2);
+        receive_open(2, 0);
+        close_on_display(2);
+        assert!(closed_before_open(2));
+    }
+
+    /// The opener's window is held for an awaited Task, and released when that Task closes before its window opened.
+    #[test]
+    fn opener_held_until_its_successor_settles() {
+        receive_open(3, 2);
+        assert_eq!(awaited_successor(2), Some(3));
+        close_on_display(3);
+        assert_eq!(awaited_successor(2), None);
     }
 }

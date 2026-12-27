@@ -1292,6 +1292,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "fonts: default=" + advance(Typeface.DEFAULT) + " monospace=" + advance(Typeface.MONOSPACE));
         Log.i("AtlTest", "soundpool: " + soundPool());
         mediaPlayer();
+        mediaPlayerOpenPair();
         Log.i("AtlTest", "connectivity: " + connectivity());
         Log.i("AtlTest", "wifi: " + wifi());
         Log.i("AtlTest", "netactive: " + netActive());
@@ -1339,6 +1340,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "zen: " + zen());
         Log.i("AtlTest", "receiver: " + receiverInfo());
         Log.i("AtlTest", "componentstate: " + componentState());
+        Log.i("AtlTest", "componentstatelist: " + componentStateList());
         Log.i("AtlTest", "installer: " + installerSessions());
         Log.i("AtlTest", "session: " + storeSession());
         Log.i("AtlTest", "audiodevices: " + audioDevices());
@@ -2926,6 +2928,43 @@ public class Main extends Activity {
         return s.toString();
     }
 
+    /**
+     * PackageManager.setComponentEnabledSettings, the list form (app.rs LOG_LINES componentstatelist): an empty list refused (IllegalArgumentException); AtlStateReceiver DISABLED and the
+     * manifest-disabled AtlOffReceiver ENABLED in one call, both read back and resolved; then both DEFAULT, read back. Every state ends DEFAULT.
+     */
+    private String componentStateList() {
+        android.content.pm.PackageManager pm = getPackageManager();
+        android.content.ComponentName state = new android.content.ComponentName(this, AtlStateReceiver.class);
+        android.content.ComponentName off = new android.content.ComponentName(this, AtlOffReceiver.class);
+        int dontKill = android.content.pm.PackageManager.DONT_KILL_APP;
+        StringBuilder s = new StringBuilder();
+        try {
+            s.append("empty=");
+            try {
+                pm.setComponentEnabledSettings(new java.util.ArrayList<android.content.pm.PackageManager.ComponentEnabledSetting>());
+                s.append("none");
+            } catch (IllegalArgumentException e) {
+                s.append("IllegalArgumentException");
+            }
+            pm.setComponentEnabledSettings(java.util.Arrays.asList(
+                new android.content.pm.PackageManager.ComponentEnabledSetting(state, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED, dontKill),
+                new android.content.pm.PackageManager.ComponentEnabledSetting(off, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED, dontKill)));
+            s.append(" disable=").append(pm.getComponentEnabledSetting(state));
+            s.append(" resolve=").append(resolves(AtlStateReceiver.class) ? 1 : 0);
+            s.append(" enable=").append(pm.getComponentEnabledSetting(off));
+            s.append(" offresolve=").append(resolves(AtlOffReceiver.class) ? 1 : 0);
+            pm.setComponentEnabledSettings(java.util.Arrays.asList(
+                new android.content.pm.PackageManager.ComponentEnabledSetting(state, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, dontKill),
+                new android.content.pm.PackageManager.ComponentEnabledSetting(off, android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, dontKill)));
+            s.append(" default=").append(pm.getComponentEnabledSetting(state));
+            s.append(" resolve2=").append(resolves(AtlStateReceiver.class) ? 1 : 0);
+            s.append(" offdefault=").append(resolves(AtlOffReceiver.class) ? 1 : 0);
+        } catch (Throwable t) {
+            s.append(" threw ").append(t);
+        }
+        return s.toString();
+    }
+
     /** PackageManager.getPackageInstaller's session queries with no install session on the device: getMySessions and getAllSessions empty, getSessionInfo(1) null. */
     private String installerSessions() {
         try {
@@ -3999,6 +4038,7 @@ public class Main extends Activity {
         bridge1Call(jni, "mediandkLinked", "mediandkLinked");
         bridge1Call(jni, "aaudioProbe", "aaudioProbe");
         bridge1Call(jni, "aaudioFloatProbe", "aaudioFloatProbe");
+        bridge1Call(jni, "openmaxalProbe", "openmaxalProbe");
         bridge1Call(jni, "resolverProbe", "resolverProbe");
         bridge1Call(jni, "cpuProbe", "cpuProbe", Runtime.getRuntime().availableProcessors());
         bridge1Call(jni, "cpuinfoView", "cpuinfoView", procCpuinfo());
@@ -4153,6 +4193,34 @@ public class Main extends Activity {
         } catch (Throwable t) {
             mediaPlayerLog("release " + thrown(t));
         }
+    }
+
+    /**
+     * Two sounds opened one after the other, each with mediaPlayer()'s steps after `new` (setLooping, setVolume, start, release); one line
+     * `mediaplayer-open: pair <ms> ms`, and `mediaplayer-open: <step> <throwable>` for each step that threw. Without ENFORCE_VINTF_MANIFEST
+     * each player's VINTF lookup logs "Potential race detected" (libhidl ServiceManagement.cpp getRawServiceInternal): the gate's criterion.
+     */
+    private static void mediaPlayerOpenPair() {
+        long t0 = System.nanoTime();
+        for (int i = 0; i < 2; i++) {
+            MediaPlayer mp;
+            try {
+                mp = new MediaPlayer();
+            } catch (Throwable t) {
+                Log.i("AtlTest", "mediaplayer-open: new " + thrown(t));
+                return;
+            }
+            try {
+                mp.setLooping(true);
+                mp.setVolume(0.5f, 0.5f);
+                mp.start();
+            } catch (Throwable t) {
+                Log.i("AtlTest", "mediaplayer-open: step " + thrown(t));
+            } finally {
+                mp.release();
+            }
+        }
+        Log.i("AtlTest", "mediaplayer-open: pair " + (System.nanoTime() - t0) / 1000000L + " ms");
     }
 
     private static void mediaPlayerLog(String text) {

@@ -12,7 +12,9 @@ import android.net.Uri;
 import android.net.http.SslCertificate;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
+import android.os.Process;
 import android.print.PrintDocumentAdapter;
 import android.view.DragEvent;
 import android.view.KeyEvent;
@@ -25,6 +27,7 @@ import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.webkit.DownloadListener;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebBackForwardList;
 import android.webkit.WebChromeClient;
@@ -68,6 +71,36 @@ final class WebViewProviderImpl implements WebViewProvider, WebViewProvider.View
         mWebView = webView;
         mWebViewPrivate = privateAccess;
         mSettings = new WebSettingsImpl(this);
+    }
+
+    // called by the natives: the web process every WebView of the app shares is gone
+    private void renderProcessGone(boolean crashed) {
+        if (mWebViewClient.onRenderProcessGone(mWebView, new RenderProcessGone(crashed))) {
+            return;
+        }
+        // WebViewClient.onRenderProcessGone: unhandled, the app crashes (renderer crashed) or is killed (renderer killed). Posted: every other WebView's report is queued ahead.
+        new Handler(Looper.myLooper()).post(() -> {
+            if (!crashed) {
+                Process.killProcess(Process.myPid());
+            }
+            throw new RuntimeException("Render process crashed and was not handled by every WebView's onRenderProcessGone");
+        });
+    }
+
+    private static final class RenderProcessGone extends RenderProcessGoneDetail {
+        private final boolean mCrashed;
+
+        RenderProcessGone(boolean crashed) {
+            mCrashed = crashed;
+        }
+
+        @Override public boolean didCrash() {
+            return mCrashed;
+        }
+
+        @Override public int rendererPriorityAtExit() {
+            return WebView.RENDERER_PRIORITY_IMPORTANT;
+        }
     }
 
     // ---- implemented (W2) ----

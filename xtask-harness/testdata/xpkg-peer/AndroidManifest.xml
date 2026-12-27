@@ -23,6 +23,8 @@
                 <category android:name="android.intent.category.INFO" />
             </intent-filter>
         </activity>
+        <!-- a visible sheet in PeerTask's process (":task"): started by the caller for a result twice, into the caller's Task (app.rs row xpkg-again) -->
+        <activity android:name="com.example.atlpeer.PeerAgain" android:exported="true" android:process=":task" />
         <!-- the background start's target: a Task of its own (taskAffinity), in the process ":bg" of PeerBg -->
         <activity android:name="com.example.atlpeer.PeerBgTarget" android:exported="false" android:process=":bg" android:taskAffinity="com.example.atlpeer.bg" />
         <!-- bound by the caller before any activity of this uid exists: starts PeerBgTarget in a new Task from a service context (blocked) -->

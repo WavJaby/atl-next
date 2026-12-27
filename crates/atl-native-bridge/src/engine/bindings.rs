@@ -398,6 +398,7 @@ fn shim(name: &str) -> Option<usize> {
         #[cfg(atl_nb_identity)]
         "sigaction" | "sigaction64" => super::signal::sigaction as *const () as usize,
         "slCreateEngine" => super::sles::create_engine as *const () as usize,
+        "xaCreateEngine" => super::maxal::create_engine as *const () as usize,
         // GS2.2 G1: the answer is a row's guest address or a bound host answer (proc.rs); build.rs `PROXY_SHIMS`
         "eglGetProcAddress" => super::proc::get_proc_address as *const () as usize,
         // Q5-8: the QEMU table's counted libc rows (build.rs `COUNTED_SHIMS`); identity never binds them
