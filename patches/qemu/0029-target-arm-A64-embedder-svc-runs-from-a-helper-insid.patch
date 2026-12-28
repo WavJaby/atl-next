@@ -15,14 +15,14 @@ Patch-Reason: the svc exception path is fixed in trans_SVC and cpu_loop; an embe
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
- accel/tcg/tb-maint.c             |  6 +++++
- include/exec/tb-flush.h          |  8 ++++++
- include/user/cpu_loop.h          | 13 +++++++++
- linux-user/aarch64/cpu_loop.c    | 21 ++++++++++++++-
+ accel/tcg/tb-maint.c             |  6 ++++
+ include/exec/tb-flush.h          |  8 +++++
+ include/user/cpu_loop.h          | 13 ++++++++
+ linux-user/aarch64/cpu_loop.c    | 31 +++++++++++-------
  target/arm/tcg/helper-a64-defs.h |  2 ++
- target/arm/tcg/helper-a64.c      | 45 ++++++++++++++++++++++++++++++++
- target/arm/tcg/translate-a64.c   | 14 ++++++++++
- 7 files changed, 108 insertions(+), 1 deletion(-)
+ target/arm/tcg/helper-a64.c      | 55 ++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-a64.c   | 14 ++++++++
+ 7 files changed, 118 insertions(+), 11 deletions(-)
 
 diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
 index ce6c6a26975ed5aa8b4ed074a04ac652103189d8..1fbc09ff39ce519affaa203fad67a7e2a7823f32 100644
@@ -83,10 +83,26 @@ index 9680b88afa25847689f6eef576ef8cdcda0030ce..9b2afa48b8d09329d8fa19fea29b16ca
  #define EXCP_DUMP(env, fmt, code) \
      target_exception_dump(env, fmt, code)
 diff --git a/linux-user/aarch64/cpu_loop.c b/linux-user/aarch64/cpu_loop.c
-index f7465d6799bca330a1f27e803714640f8a516bb7..e3ae64b6c309955fa5603f76be78ec912a8fb93e 100644
+index f7465d6799bca330a1f27e803714640f8a516bb7..a15e86503316ba35d84649416ad3ceda352fd0b1 100644
 --- a/linux-user/aarch64/cpu_loop.c
 +++ b/linux-user/aarch64/cpu_loop.c
-@@ -169,6 +169,17 @@ void cpu_loop(CPUARMState *env)
+@@ -153,22 +153,23 @@ static void signal_for_exception(CPUARMState *env, vaddr addr)
+     force_sig_fault(si_signo, si_code, addr);
+ }
+ 
+-/*
+- * ATL P1 default: no embedder, every svc is a syscall. A strong definition
+- * in the embedder replaces this at link time, so the patched executable
+- * behaves as upstream.
+- */
+-int __attribute__((weak)) atl_svc_hook(CPUARMState *env, uint32_t imm)
+-{
+-    return -1;
+-}
+-
+ /* AArch64 main loop */
+ void cpu_loop(CPUARMState *env)
+ {
      CPUState *cs = env_cpu(env);
      int trapnr;
      abi_long ret;
@@ -104,7 +120,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..e3ae64b6c309955fa5603f76be78ec91
  
      for (;;) {
          cpu_exec_start(cs);
-@@ -184,7 +195,7 @@ void cpu_loop(CPUARMState *env)
+@@ -184,7 +185,7 @@ void cpu_loop(CPUARMState *env)
                  break;
              }
              if (ret == 1) {
@@ -113,7 +129,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..e3ae64b6c309955fa5603f76be78ec91
              }
              /* On syscall, PSTATE.ZA is preserved, PSTATE.SM is cleared. */
              aarch64_set_svcr(env, 0, R_SVCR_SM_MASK);
-@@ -203,6 +214,8 @@ void cpu_loop(CPUARMState *env)
+@@ -203,6 +204,8 @@ void cpu_loop(CPUARMState *env)
                  env->xregs[0] = ret;
              }
              break;
@@ -122,7 +138,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..e3ae64b6c309955fa5603f76be78ec91
          case EXCP_INTERRUPT:
              /* just indicate that signals should be handled asap */
              break;
-@@ -244,6 +257,12 @@ void cpu_loop(CPUARMState *env)
+@@ -244,6 +247,12 @@ void cpu_loop(CPUARMState *env)
           */
          env->exclusive_addr = -1;
      }
@@ -149,7 +165,7 @@ index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..2933480453622309d6c988276abacb45
  DEF_HELPER_2(exception_return, void, env, i64)
  #endif
 diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
-index 436c85d742b522947741f16063802d6e57514e82..8dde7231a66486a11c4ee455070190e736b5aaf7 100644
+index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca0c7a90af 100644
 --- a/target/arm/tcg/helper-a64.c
 +++ b/target/arm/tcg/helper-a64.c
 @@ -50,6 +50,11 @@
@@ -164,13 +180,23 @@ index 436c85d742b522947741f16063802d6e57514e82..8dde7231a66486a11c4ee455070190e7
  
  /* C2.4.7 Multiply and divide */
  /* special cases for 0 and LLONG_MIN are mandated by the standard */
-@@ -1810,3 +1815,43 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+@@ -1810,3 +1815,53 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
      return helper_lookup_tb_ptr(env);
  }
  #endif
 +
 +#ifdef CONFIG_USER_ONLY
 +__thread bool atl_in_svc;
++
++/*
++ * ATL P1 default: no embedder, every svc is a syscall. Here, not in cpu_loop.c: the helper calls it. A strong definition
++ * in the embedder replaces this at link time, so the patched executable
++ * behaves as upstream.
++ */
++int __attribute__((weak)) atl_svc_hook(CPUARMState *env, uint32_t imm)
++{
++    return -1;
++}
 +
 +bool __attribute__((weak)) atl_svc_direct(uint32_t imm)
 +{
