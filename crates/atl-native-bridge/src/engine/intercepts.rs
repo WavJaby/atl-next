@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 use super::record::HostThread;
-use super::thread::layout::{identity, qemu, qemu_arm};
+#[cfg(atl_nb_identity)]
+use super::thread::layout::identity;
+use super::thread::layout::{qemu, qemu_arm};
 use super::{StackReq, call_guest, thread};
 
 // the pass-through set's types

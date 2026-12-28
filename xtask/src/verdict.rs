@@ -203,14 +203,29 @@ pub fn first_failure_line(output: &str) -> Option<String> {
     output
         .lines()
         .map(strip_ansi)
-        .find(|l| {
-            let t = l.trim_start();
-            t.starts_with("error")
-                || t.starts_with("Diff in")
-                || t.contains("panicked at")
-                || t.contains(" ... FAILED")
-        })
+        .find(|l| is_failure(l))
         .map(|l| l.trim().to_owned())
+}
+
+/// The `file:line:col` of the first failure line's rustc `-->` pointer (the next such line after it), when it has one.
+pub fn failure_location(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(strip_ansi)
+        .skip_while(|l| !is_failure(l))
+        .find_map(|l| {
+            l.trim_start()
+                .strip_prefix("--> ")
+                .map(|at| at.trim().to_owned())
+        })
+}
+
+fn is_failure(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("error")
+        || t.starts_with("Diff in")
+        || t.contains("panicked at")
+        || t.contains(" ... FAILED")
 }
 
 /// `text` with CSI escape sequences (`ESC [ ... <letter>`) removed.
@@ -482,6 +497,13 @@ mod tests {
             Some("Diff in /x/src/a.rs at line 3:".to_owned())
         );
         assert_eq!(first_failure_line("   Compiling a\n    Finished\n"), None);
+        // the pointer of the failure, not of an earlier warning
+        let out = "warning: unused\n --> w.rs:1:1\nerror[E0061]: takes 5\n  --> crates/x/src/riscv64.rs:43:5\n";
+        assert_eq!(
+            failure_location(out),
+            Some("crates/x/src/riscv64.rs:43:5".to_owned())
+        );
+        assert_eq!(failure_location("error: could not compile `x`\n"), None);
     }
 
     #[test]
