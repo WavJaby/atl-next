@@ -457,6 +457,49 @@ __attribute__((noinline)) u64 fx_abort(void) {
     abort();
 }
 
+// (H) a CALL made from inside its block. fx_hc(what) is a plain CALL; the host does what `what` says while the guest is in it.
+__attribute__((noinline)) u64 fx_hc(u64 what) {
+    return call_host(what);
+}
+
+// (H) the block goes on behind the svc with a store to address 0: after a nested guest call in the host, the fault must still be the guest's (segv_handler reports D_MARK and skips it).
+__attribute__((noinline)) u64 fx_hc_nest(u64 what) {
+    register u64 x0 __asm__("x0") = what;
+    register u64 x1 __asm__("x1") = 0;
+    __asm__ volatile("svc #0x7a10\n"
+                     "str xzr, [x1]\n"
+                     : "+r"(x0)
+                     : "r"(x1)
+                     : "memory");
+    return x0;
+}
+
+// (H) a signal raised during the call: its handler has run by the insn behind the svc.
+static volatile uint32_t hc_seen;
+
+static void hc_sig_handler(int sig) {
+    (void)sig;
+    hc_seen = 1;
+}
+
+__attribute__((noinline)) u64 fx_hc_sig(u64 what) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = hc_sig_handler;
+    hc_seen = 0;
+    if (sigaction(SIGUSR1, &sa, 0) != 0) {
+        return 0;
+    }
+    register u64 x0 __asm__("x0") = what;
+    uint64_t seen;
+    __asm__ volatile("svc #0x7a10\n"
+                     "ldr %w1, [%2]\n"
+                     : "+r"(x0), "=&r"(seen)
+                     : "r"(&hc_seen)
+                     : "memory");
+    return seen;
+}
+
 // The gate table, read by the host (crates/atl-qemu-engine/tests/spike.rs `t`): u64 words, in this order.
 static const u64 table[] = {
     // 0..3: entry points
@@ -501,49 +544,6 @@ static const u64 table[] = {
     // 57..59: (H) fx_hc, fx_hc_nest, fx_hc_sig
     (u64)fx_hc, (u64)fx_hc_nest, (u64)fx_hc_sig,
 };
-
-// (H) a CALL made from inside its block. fx_hc(what) is a plain CALL; the host does what `what` says while the guest is in it.
-__attribute__((noinline)) u64 fx_hc(u64 what) {
-    return call_host(what);
-}
-
-// (H) the block goes on behind the svc with a store to address 0: after a nested guest call in the host, the fault must still be the guest's (segv_handler reports D_MARK and skips it).
-__attribute__((noinline)) u64 fx_hc_nest(u64 what) {
-    register u64 x0 __asm__("x0") = what;
-    register u64 x1 __asm__("x1") = 0;
-    __asm__ volatile("svc #0x7a10\n"
-                     "str xzr, [x1]\n"
-                     : "+r"(x0)
-                     : "r"(x1)
-                     : "memory");
-    return x0;
-}
-
-// (H) a signal raised during the call: its handler has run by the insn behind the svc.
-static volatile uint32_t hc_seen;
-
-static void hc_sig_handler(int sig) {
-    (void)sig;
-    hc_seen = 1;
-}
-
-__attribute__((noinline)) u64 fx_hc_sig(u64 what) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = hc_sig_handler;
-    hc_seen = 0;
-    if (sigaction(SIGUSR1, &sa, 0) != 0) {
-        return 0;
-    }
-    register u64 x0 __asm__("x0") = what;
-    uint64_t seen;
-    __asm__ volatile("svc #0x7a10\n"
-                     "ldr %w1, [%2]\n"
-                     : "+r"(x0), "=&r"(seen)
-                     : "r"(&hc_seen)
-                     : "memory");
-    return seen;
-}
 
 int main(void) {
     // the guest's SIGSEGV handler from startup, as an app installs it; gates (i) and (j) remove it and take QEMU's fatal path

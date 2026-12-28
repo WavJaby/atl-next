@@ -15,18 +15,14 @@ Patch-Reason: the svc exception path is fixed in trans_SVC and cpu_loop; an embe
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
- accel/tcg/tb-maint.c             |  6 ++++
- include/exec/tb-flush.h          |  8 +++++
- include/user/cpu_loop.h          |  7 +++++
- linux-user/aarch64/atl_svc.c     | 52 ++++++++++++++++++++++++++++++++
- linux-user/aarch64/atl_svc.h     | 14 +++++++++
- linux-user/aarch64/cpu_loop.c    | 22 +++++++++++++-
- linux-user/aarch64/meson.build   |  2 +-
+ accel/tcg/tb-maint.c             |  6 +++++
+ include/exec/tb-flush.h          |  8 ++++++
+ include/user/cpu_loop.h          | 13 +++++++++
+ linux-user/aarch64/cpu_loop.c    | 21 ++++++++++++++-
  target/arm/tcg/helper-a64-defs.h |  2 ++
- target/arm/tcg/translate-a64.c   | 14 +++++++++
- 9 files changed, 125 insertions(+), 2 deletions(-)
- create mode 100644 linux-user/aarch64/atl_svc.c
- create mode 100644 linux-user/aarch64/atl_svc.h
+ target/arm/tcg/helper-a64.c      | 45 ++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-a64.c   | 14 ++++++++++
+ 7 files changed, 108 insertions(+), 1 deletion(-)
 
 diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
 index ce6c6a26975ed5aa8b4ed074a04ac652103189d8..1fbc09ff39ce519affaa203fad67a7e2a7823f32 100644
@@ -63,10 +59,10 @@ index 479d5f18b103930ed7b7c7beb90e3c53917abd94..af342879ef709dc31ba3dafbbf2cf76f
 +
  #endif /* _TB_FLUSH_H_ */
 diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
-index 9680b88afa25847689f6eef576ef8cdcda0030ce..b5f801ca7356dcb30c1b18a158ba8ad058089fcd 100644
+index 9680b88afa25847689f6eef576ef8cdcda0030ce..9b2afa48b8d09329d8fa19fea29b16caf59a7cc9 100644
 --- a/include/user/cpu_loop.h
 +++ b/include/user/cpu_loop.h
-@@ -118,6 +118,13 @@ void cpu_loop(CPUArchState *env);
+@@ -118,6 +118,19 @@ void cpu_loop(CPUArchState *env);
   */
  int atl_svc_hook(CPUArchState *env, uint32_t imm);
  
@@ -77,100 +73,20 @@ index 9680b88afa25847689f6eef576ef8cdcda0030ce..b5f801ca7356dcb30c1b18a158ba8ad0
 + */
 +bool atl_svc_direct(uint32_t imm);
 +
++/* cpu_loop's own exit request: helper atl_svc's hook answered "leave" */
++#define EXCP_ATL_LEAVE (EXCP_INTERRUPT + 0x100)
++
++/* This thread is inside helper atl_svc's hook call */
++extern __thread bool atl_in_svc;
++
  void target_exception_dump(CPUArchState *env, const char *fmt, int code);
  #define EXCP_DUMP(env, fmt, code) \
      target_exception_dump(env, fmt, code)
-diff --git a/linux-user/aarch64/atl_svc.c b/linux-user/aarch64/atl_svc.c
-new file mode 100644
-index 0000000000000000000000000000000000000000..a23db720d110740a0e74655113ca5fe82bd3d8d7
---- /dev/null
-+++ b/linux-user/aarch64/atl_svc.c
-@@ -0,0 +1,52 @@
-+/* SPDX-License-Identifier: GPL-2.0-or-later */
-+/*
-+ * ATL: an embedder svc without leaving translated code.
-+ */
-+#include "qemu/osdep.h"
-+#include "qemu.h"
-+#include "qemu/rcu.h"
-+#include "user/cpu_loop.h"
-+#include "accel/tcg/cpu-loop.h"
-+#include "exec/tb-flush.h"
-+#include "target/arm/helper-a64.h"
-+#include "atl_svc.h"
-+
-+__thread bool atl_in_svc;
-+
-+bool __attribute__((weak)) atl_svc_direct(uint32_t imm)
-+{
-+    return false;
-+}
-+
-+/*
-+ * The hook may block for long, run guest code (a nested cpu_loop) and let
-+ * other threads flush, so it runs as cpu_loop's SWI case does: CPU not
-+ * running, no RCU read lock. The block is returned to only if nothing asks
-+ * for the loop: pc already points behind the svc, so leaving from here
-+ * loses nothing.
-+ */
-+void HELPER(atl_svc)(CPUARMState *env, uint32_t imm)
-+{
-+    CPUState *cs = env_cpu(env);
-+    TaskState *ts = get_task_state(cs);
-+    uint64_t next = env->pc;
-+    unsigned gen = tb_generation();
-+    int ret;
-+
-+    rcu_read_unlock();
-+    cpu_exec_end(cs);
-+    atl_in_svc = true;
-+    ret = atl_svc_hook(env, imm);
-+    atl_in_svc = false;
-+    cpu_exec_start(cs);
-+    rcu_read_lock();
-+    env->exclusive_addr = -1;
-+
-+    if (likely(ret == 0 && env->pc == next && tb_generation() == gen &&
-+               !qatomic_read(&cs->exit_request) &&
-+               !qatomic_read(&ts->signal_pending))) {
-+        return;
-+    }
-+    cs->exception_index = ret == 1 ? EXCP_ATL_LEAVE : EXCP_INTERRUPT;
-+    cpu_loop_exit(cs);
-+}
-diff --git a/linux-user/aarch64/atl_svc.h b/linux-user/aarch64/atl_svc.h
-new file mode 100644
-index 0000000000000000000000000000000000000000..335a4ffd00ae56ac66cd2756335bd53796a235cc
---- /dev/null
-+++ b/linux-user/aarch64/atl_svc.h
-@@ -0,0 +1,14 @@
-+/* SPDX-License-Identifier: GPL-2.0-or-later */
-+/*
-+ * ATL: state atl_svc.c shares with cpu_loop.
-+ */
-+#ifndef AARCH64_ATL_SVC_H
-+#define AARCH64_ATL_SVC_H
-+
-+/* cpu_loop's own exit request: helper_atl_svc's hook answered "leave" */
-+#define EXCP_ATL_LEAVE (EXCP_INTERRUPT + 0x100)
-+
-+/* This thread is inside helper_atl_svc's hook call */
-+extern __thread bool atl_in_svc;
-+
-+#endif
 diff --git a/linux-user/aarch64/cpu_loop.c b/linux-user/aarch64/cpu_loop.c
-index f7465d6799bca330a1f27e803714640f8a516bb7..164885e9151c7cf375640b7799253a06fce7f039 100644
+index f7465d6799bca330a1f27e803714640f8a516bb7..e3ae64b6c309955fa5603f76be78ec912a8fb93e 100644
 --- a/linux-user/aarch64/cpu_loop.c
 +++ b/linux-user/aarch64/cpu_loop.c
-@@ -26,6 +26,7 @@
- #include "semihosting/common-semi.h"
- #include "target/arm/syndrome.h"
- #include "target/arm/cpu-features.h"
-+#include "atl_svc.h"
- 
- /* Use the exception syndrome to map a cpu exception to a signal. */
- static void signal_for_exception(CPUARMState *env, vaddr addr)
-@@ -169,6 +170,17 @@ void cpu_loop(CPUARMState *env)
+@@ -169,6 +169,17 @@ void cpu_loop(CPUARMState *env)
      CPUState *cs = env_cpu(env);
      int trapnr;
      abi_long ret;
@@ -188,7 +104,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..164885e9151c7cf375640b7799253a06
  
      for (;;) {
          cpu_exec_start(cs);
-@@ -184,7 +196,7 @@ void cpu_loop(CPUARMState *env)
+@@ -184,7 +195,7 @@ void cpu_loop(CPUARMState *env)
                  break;
              }
              if (ret == 1) {
@@ -197,7 +113,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..164885e9151c7cf375640b7799253a06
              }
              /* On syscall, PSTATE.ZA is preserved, PSTATE.SM is cleared. */
              aarch64_set_svcr(env, 0, R_SVCR_SM_MASK);
-@@ -203,6 +215,8 @@ void cpu_loop(CPUARMState *env)
+@@ -203,6 +214,8 @@ void cpu_loop(CPUARMState *env)
                  env->xregs[0] = ret;
              }
              break;
@@ -206,7 +122,7 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..164885e9151c7cf375640b7799253a06
          case EXCP_INTERRUPT:
              /* just indicate that signals should be handled asap */
              break;
-@@ -244,6 +258,12 @@ void cpu_loop(CPUARMState *env)
+@@ -244,6 +257,12 @@ void cpu_loop(CPUARMState *env)
           */
          env->exclusive_addr = -1;
      }
@@ -219,32 +135,79 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..164885e9151c7cf375640b7799253a06
  }
  
  void init_main_thread(CPUState *cs, struct image_info *info)
-diff --git a/linux-user/aarch64/meson.build b/linux-user/aarch64/meson.build
-index f25a67a21ef6334bbc9305a44b62a9a8bfde65dd..7ed32f017b3fede37a946e4d9dfb07159ba9753f 100644
---- a/linux-user/aarch64/meson.build
-+++ b/linux-user/aarch64/meson.build
-@@ -10,7 +10,7 @@ vdso_le_inc = gen_vdso.process('vdso-le.so',
- 
- linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [vdso_be_inc, vdso_le_inc])
- 
--linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [files('mte_user_helper.c')])
-+linux_user_ss.add(when: 'TARGET_AARCH64', if_true: [files('atl_svc.c', 'mte_user_helper.c')])
- 
- syscall_nr_generators += {
-   'aarch64': generator(sh,
 diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
-index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..0a8f0aae4b8e1cad723c96cc9e57306587c22dc1 100644
+index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..2933480453622309d6c988276abacb45b9df471a 100644
 --- a/target/arm/tcg/helper-a64-defs.h
 +++ b/target/arm/tcg/helper-a64-defs.h
 @@ -158,6 +158,8 @@ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
  
  #ifdef CONFIG_USER_ONLY
  DEF_HELPER_FLAGS_1(a64_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
-+/* linux-user/aarch64/cpu_loop.c */
++/* user mode only */
 +DEF_HELPER_2(atl_svc, void, env, i32)
  #else
  DEF_HELPER_2(exception_return, void, env, i64)
  #endif
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index 436c85d742b522947741f16063802d6e57514e82..8dde7231a66486a11c4ee455070190e736b5aaf7 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -50,6 +50,11 @@
+ 
+ #define HELPER_H "tcg/helper-a64-defs.h"
+ #include "exec/helper-info.c.inc"
++#ifdef CONFIG_USER_ONLY
++#include "qemu/rcu.h"
++#include "exec/tb-flush.h"
++#include "user/cpu_loop.h"
++#endif
+ 
+ /* C2.4.7 Multiply and divide */
+ /* special cases for 0 and LLONG_MIN are mandated by the standard */
+@@ -1810,3 +1815,43 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+     return helper_lookup_tb_ptr(env);
+ }
+ #endif
++
++#ifdef CONFIG_USER_ONLY
++__thread bool atl_in_svc;
++
++bool __attribute__((weak)) atl_svc_direct(uint32_t imm)
++{
++    return false;
++}
++
++/*
++ * ATL: an embedder svc without leaving translated code. The hook may block for long, run guest code (a nested cpu_loop) and let
++ * other threads flush, so it runs as cpu_loop's SWI case does: CPU not
++ * running, no RCU read lock. The block is returned to only if nothing asks
++ * for the loop: pc already points behind the svc, so leaving from here
++ * loses nothing. A host signal kicks the CPU (exit_request).
++ */
++void HELPER(atl_svc)(CPUARMState *env, uint32_t imm)
++{
++    CPUState *cs = env_cpu(env);
++    uint64_t next = env->pc;
++    unsigned gen = tb_generation();
++    int ret;
++
++    rcu_read_unlock();
++    cpu_exec_end(cs);
++    atl_in_svc = true;
++    ret = atl_svc_hook(env, imm);
++    atl_in_svc = false;
++    cpu_exec_start(cs);
++    rcu_read_lock();
++    env->exclusive_addr = -1;
++
++    if (likely(ret == 0 && env->pc == next && tb_generation() == gen &&
++               !qatomic_read(&cs->exit_request))) {
++        return;
++    }
++    cs->exception_index = ret == 1 ? EXCP_ATL_LEAVE : EXCP_INTERRUPT;
++    cpu_loop_exit(cs);
++}
++#endif
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
 index a02465444170ecd7713977bb2a875f50f0407a85..d862af51a78b777dcbcf3ae63a308b437f140b4d 100644
 --- a/target/arm/tcg/translate-a64.c
