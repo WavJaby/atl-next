@@ -14,6 +14,7 @@
 //! 6. misaligned (testdata/rv-qemu/tcg_misaligned.c under the same `qemu-aarch64`, once as it is and once with slow_unaligned.c preloaded, which makes hwprobe rate misaligned access slow): loads, stores and page-boundary faults match a byte-wise reference in both, and the generated code tests addresses for alignment only when rated slow.
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
+//! 9. fp2: scalar f32 operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patch `guarded f32 ... on the host FPU`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -80,6 +81,9 @@ struct Toolchain {
     /// The sysroot's multiarch dir (libc++, libunwind): on every run's library path.
     multiarch: PathBuf,
 }
+
+/// Helpers behind the scalar f32 operations the engine has inline.
+const FP2_HELPERS: [&str; 3] = ["helper_vfp_adds", "helper_vfp_subs", "helper_vfp_muls"];
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let arches_table = arches::load(root)?;
@@ -167,6 +171,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     )?;
     let vreg = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_vreg.c")], &work.join("tcg_vreg"))?;
+    let fp2 = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_fp2.c")], &work.join("tcg_fp2"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -231,6 +237,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 run.misaligned(model, &engine, &misaligned, &slow_unaligned, &work)?,
             );
             check("vreg-reach", run.vreg_reach(model, &engine, &vreg, &work)?);
+            check("fp2", run.fp2(model, &engine, &fp2, &work)?);
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -584,6 +591,27 @@ impl Runner {
         Ok(vreg_result(&output, &asm))
     }
 
+    fn fp2(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+        work: &Path,
+    ) -> Result<Result<String, String>> {
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine).args(["-cpu", "cortex-a76"]).arg(guest);
+        let cases = self.output(cmd, "the fp2 check")?;
+        let log = work.join(format!("fp2-{}.asm", model.cpu.replace([',', '='], "-")));
+        let mut cmd = self.command(model, Some(&log));
+        cmd.arg(engine)
+            .args(["-cpu", "cortex-a76"])
+            .arg(guest)
+            .arg("plain");
+        let plain = self.output(cmd, "the fp2 plain run")?;
+        let asm = std::fs::read_to_string(&log).unwrap_or_default();
+        Ok(fp2_result(&cases, &plain, &asm))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -795,6 +823,30 @@ fn vreg_result(output: &Output, asm: &str) -> Result<String, String> {
     ))
 }
 
+/// Check 9: every case agrees with the helper; `asm` (host blocks of the plain run) names no helper of an inline operation, and names the division helper the program calls, else the log would prove nothing.
+fn fp2_result(cases: &Output, plain: &Output, asm: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&cases.stdout);
+    let last = text.lines().last().unwrap_or("no output").to_owned();
+    if !cases.status.success() || !last.starts_with("fp2 ok") {
+        let first = text.lines().next().unwrap_or_default();
+        return Err(format!("{}: {last}; first: {first}", cases.status));
+    }
+    if !plain.status.success() {
+        return Err(format!("plain run: {}", plain.status));
+    }
+    let blocks = |helper: &str| asm.lines().filter(|l| l.contains(helper)).count();
+    if blocks("helper_vfp_divs") == 0 {
+        return Err("plain run: the log names no helper_vfp_divs, which it calls".to_owned());
+    }
+    for helper in FP2_HELPERS {
+        let n = blocks(helper);
+        if n > 0 {
+            return Err(format!("plain run: {n} block(s) of {helper} ran"));
+        }
+    }
+    Ok(last)
+}
+
 /// Check 5: every fixture line `ok`, and the engine's generated code holds V instructions exactly when V=1 (`in_asm` logs the blocks the outer QEMU translates, the inner one's generated code among them).
 fn engine_result(output: &Output, asm: &str, v: bool) -> Result<String, String> {
     let text = String::from_utf8_lossy(&output.stdout);
@@ -975,6 +1027,20 @@ mod tests {
         assert!(far.unwrap_err().contains("built in a register"));
         let short = vreg_result(&ran, "  -- guest addr 0x0000000000000400\n");
         assert!(short.unwrap_err().contains("1 of the loop's 2"));
+    }
+
+    #[test]
+    fn fp2_needs_agreement_and_no_helper() {
+        let ok = || ExitStatus::default();
+        let cases = out("fp2 ok, 9 cases, 0 wrong\n", ok());
+        let plain = out("fp2 plain 0\n", ok());
+        let div = "IN: target_arm_helper_vfp_divs\n";
+        assert!(fp2_result(&cases, &plain, div).is_ok());
+        assert!(fp2_result(&cases, &plain, "").is_err());
+        let ran = format!("{div}IN: target_arm_helper_vfp_muls\n");
+        assert!(fp2_result(&cases, &plain, &ran).is_err());
+        let wrong = out("fp2 wrong, 9 cases, 1 wrong\n", ok());
+        assert!(fp2_result(&wrong, &plain, div).is_err());
     }
 
     #[test]

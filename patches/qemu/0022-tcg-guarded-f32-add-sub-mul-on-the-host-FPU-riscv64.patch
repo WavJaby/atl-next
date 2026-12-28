@@ -1,0 +1,638 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 11:40:21 +0800
+Subject: [PATCH] tcg: guarded f32 add, sub, mul on the host FPU, riscv64
+
+INDEX_op_fp2_f32 works on i32 temps that hold f32 bits: riscv64 emits the
+host instruction, checks the result and calls the softfloat helper out of
+line when the result may need Arm's NaN rules or raise a flag other than
+inexact, or when the float status rules the host FPU out. No label in the
+fast path, so cached registers survive.
+
+The A64 translator uses it for scalar FADD, FSUB, FMUL and FADDP and tests the status once per
+run of code without labels. Other hosts keep the helper call.
+
+Upstream-Status: Pending
+Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later AND MIT
+ include/fpu/softfloat.h          |  29 ++++++++
+ include/tcg/tcg-op-common.h      |  15 ++++
+ include/tcg/tcg-opc.h            |   7 ++
+ include/tcg/tcg.h                |   9 +++
+ target/arm/tcg/translate-a64.c   |  53 +++++++++++++-
+ target/arm/tcg/translate.h       |   7 ++
+ tcg/riscv64/tcg-target-con-set.h |   1 +
+ tcg/riscv64/tcg-target-has.h     |   1 +
+ tcg/riscv64/tcg-target.c.inc     | 117 +++++++++++++++++++++++++++++++
+ tcg/tcg-has.h                    |   3 +
+ tcg/tcg-op.c                     |  15 ++++
+ tcg/tcg.c                        |  73 ++++++++++++++++++-
+ 12 files changed, 324 insertions(+), 6 deletions(-)
+
+diff --git a/include/fpu/softfloat.h b/include/fpu/softfloat.h
+index c260219aee6ba1cf017006cd0d731340d9c9a943..9abd61ef4c9dcba6bf3da3e9c313029494cc5127 100644
+--- a/include/fpu/softfloat.h
++++ b/include/fpu/softfloat.h
+@@ -95,6 +95,35 @@ typedef enum {
+ 
+ #include "fpu/softfloat-types.h"
+ #include "fpu/softfloat-helpers.h"
++
++/*
++ * For code that does arithmetic on the host FPU without calling softfloat:
++ * the first 32 bits w of a float_status allow it if (w & *mask) == *value,
++ * i.e. inexact is already set, rounding is to nearest even and neither
++ * inputs nor results are flushed.  Results that raise another flag are up
++ * to the caller.
++ */
++static inline void float_status_host_fpu(uint32_t *mask, uint32_t *value)
++{
++    float_status m = {
++        .float_exception_flags = float_flag_inexact,
++        .float_rounding_mode = 7,
++        .flush_to_zero = true,
++        .flush_inputs_to_zero = true,
++    };
++    float_status v = {
++        .float_exception_flags = float_flag_inexact,
++        .float_rounding_mode = float_round_nearest_even,
++    };
++    uint32_t w[sizeof(m) / sizeof(uint32_t)];
++
++    memcpy(w, &m, sizeof(m));
++    for (int i = 1; i < ARRAY_SIZE(w); i++) {
++        assert(w[i] == 0);
++    }
++    *mask = w[0];
++    memcpy(value, &v, sizeof(*value));
++}
+ #include "qemu/int128.h"
+ 
+ /*----------------------------------------------------------------------------
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index 1bc89936660b2483a6380335a78576870ec2f96c..714cc3ce8e6fb517fee8bacd04d302d57427b5db 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -225,6 +225,21 @@ void tcg_gen_extr_i128_i64(TCGv_i64 lo, TCGv_i64 hi, TCGv_i128 arg);
+ QEMU_ARG_NONNULL
+ void tcg_gen_concat_i64_i128(TCGv_i128 ret, TCGv_i64 lo, TCGv_i64 hi);
+ 
++/*
++ * tcg_gen_fp2_f32: @ret = @a <@op> @b on f32 bit patterns
++ * @slow: nonzero: do not use the host FPU
++ * @helper: f32 helper(f32 a, f32 b, float_status *), TCG_CALL_NO_RWG
++ * @status_ofs: offset of the float_status in env
++ *
++ * With @slow zero, the host FPU rounds to nearest even with subnormals on,
++ * and the result is kept unless it is a NaN, an infinity or (mul) tiny:
++ * then, as with @slow set, @helper computes it.  So the caller sets @slow
++ * unless the status rounds that way, flushes nothing and has inexact set.
++ * Only if tcg_op_supported(INDEX_op_fp2_f32, TCG_TYPE_I32, 0).
++ */
++void tcg_gen_fp2_f32(TCGFp2 op, TCGv_i32 ret, TCGv_i32 a, TCGv_i32 b,
++                     TCGv_i32 slow, const void *helper, intptr_t status_ofs);
++
+ /* 128 bit ops */
+ 
+ QEMU_ARG_NONNULL
+diff --git a/include/tcg/tcg-opc.h b/include/tcg/tcg-opc.h
+index 884345afe56ed9bf026a2e772bc003f46213dee7..89703c5c16cfc90d467f202554bd7fb124154dfb 100644
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -131,6 +131,13 @@ DEF(qemu_st, 0, 2, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ DEF(qemu_ld2, 2, 1, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ DEF(qemu_st2, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ 
++/*
++ * f32 op on the host FPU, helper call out of line: see tcg_gen_fp2_f32.
++ * No SIDE_EFFECTS: that syncs the globals, which the helper does not read.
++ * liveness_pass_1 keeps it with a dead output, for the exception flags.
++ */
++DEF(fp2_f32, 1, 3, 3, TCG_OPF_CALL_CLOBBER | TCG_OPF_INT)
++
+ /* Host vector support.  */
+ 
+ DEF(mov_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_NOT_PRESENT)
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 689d11788eb8bead97e8d519b34767f9737bd47e..cbd479c4459fe51f81a4f3b16d6420653b76d910 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -401,6 +401,7 @@ struct TCGContext {
+ 
+     /* These structures are private to tcg-target.c.inc.  */
+     QSIMPLEQ_HEAD(, TCGLabelQemuLdst) ldst_labels;
++    QSIMPLEQ_HEAD(, TCGLabelFp2) fp2_labels;
+     struct TCGLabelPoolData *pool_labels;
+ 
+     TCGLabel *exitreq_label;
+@@ -764,6 +765,14 @@ typedef struct TCGArgConstraint {
+ 
+ #define TCG_MAX_OP_ARGS 16
+ 
++/* Operations of INDEX_op_fp2_f32. */
++typedef enum TCGFp2 {
++    TCG_FP2_NONE,       /* no inline form */
++    TCG_FP2_ADD,
++    TCG_FP2_SUB,
++    TCG_FP2_MUL,
++} TCGFp2;
++
+ /* Bits for TCGOpDef->flags, 8 bits available, all used.  */
+ enum {
+     /* Instruction exits the translation block.  */
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 86ed553b2eb36faf70e2d0aed15116413ae14b97..37d9b5f672be2e5ef8be2c00042aedd7cb197264 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -26,6 +26,7 @@
+ #include "translate.h"
+ #include "translate-a64.h"
+ #include "tcg/tcg-op.h"
++#include "fpu/softfloat.h"
+ #include "qemu/log.h"
+ #include "semihosting/semihost.h"
+ #include "cpregs.h"
+@@ -2909,6 +2910,11 @@ static void handle_sys(DisasContext *s, bool isread,
+     TCGv_i64 tcg_rt;
+     uint32_t syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
+ 
++    if (!isread) {
++        /* An FPSR write clears inexact and does not end the TB. */
++        s->fp_slow = NULL;
++    }
++
+     if (crn == 11 || crn == 15) {
+         /*
+          * Check for TIDCP trap, which must take precedence over
+@@ -5903,8 +5909,46 @@ typedef struct FPScalar {
+     void (*gen_h)(TCGv_i32, TCGv_i32, TCGv_i32, TCGv_ptr);
+     void (*gen_s)(TCGv_i32, TCGv_i32, TCGv_i32, TCGv_ptr);
+     void (*gen_d)(TCGv_i64, TCGv_i64, TCGv_i64, TCGv_ptr);
++    /* gen_s inline: the operation and the helper that gen_s calls */
++    TCGFp2 fp2_s;
++    dh_ctype_f32 (*helper_s)(dh_ctype_f32, dh_ctype_f32, dh_ctype_fpst);
+ } FPScalar;
+ 
++/*
++ * Nonzero if FPST_A64 rules out the host FPU, computed once per run of code
++ * without labels.  Any label ends the run: code after it may be reached
++ * without the computation.  Writes of FPSR and FPCR end it in handle_sys;
++ * gen_set_rmode encloses single helper calls and restores the mode.
++ */
++static TCGv_i32 fp_host_slow(DisasContext *s)
++{
++    if (!s->fp_slow || s->fp_slow_labels != tcg_ctx->nb_labels) {
++        uint32_t mask, value;
++
++        float_status_host_fpu(&mask, &value);
++        s->fp_slow = tcg_temp_new_i32();
++        s->fp_slow_labels = tcg_ctx->nb_labels;
++        tcg_gen_ld_i32(s->fp_slow, tcg_env,
++                       offsetof(CPUARMState, vfp.fp_status[FPST_A64]));
++        tcg_gen_andi_i32(s->fp_slow, s->fp_slow, mask);
++        tcg_gen_xori_i32(s->fp_slow, s->fp_slow, value);
++    }
++    return s->fp_slow;
++}
++
++static void gen_fp3_s(DisasContext *s, const FPScalar *f, TCGv_i32 d,
++                      TCGv_i32 n, TCGv_i32 m, ARMFPStatusFlavour fpsttype)
++{
++    if (f->fp2_s != TCG_FP2_NONE && fpsttype == FPST_A64 &&
++        !s->fpcr_ah && !s->fpcr_nep &&
++        tcg_op_supported(INDEX_op_fp2_f32, TCG_TYPE_I32, 0)) {
++        tcg_gen_fp2_f32(f->fp2_s, d, n, m, fp_host_slow(s), f->helper_s,
++                        offsetof(CPUARMState, vfp.fp_status[FPST_A64]));
++    } else {
++        f->gen_s(d, n, m, fpstatus_ptr(fpsttype));
++    }
++}
++
+ static bool do_fp3_scalar_with_fpsttype(DisasContext *s, arg_rrr_e *a,
+                                         const FPScalar *f, int mergereg,
+                                         ARMFPStatusFlavour fpsttype)
+@@ -5922,7 +5966,7 @@ static bool do_fp3_scalar_with_fpsttype(DisasContext *s, arg_rrr_e *a,
+         if (fp_access_check(s)) {
+             TCGv_i32 t0 = read_fp_sreg(s, a->rn);
+             TCGv_i32 t1 = read_fp_sreg(s, a->rm);
+-            f->gen_s(t0, t0, t1, fpstatus_ptr(fpsttype));
++            gen_fp3_s(s, f, t0, t0, t1, fpsttype);
+             write_fp_sreg_merging(s, a->rd, mergereg, t0);
+         }
+         break;
+@@ -5972,6 +6016,7 @@ static const FPScalar f_scalar_fadd = {
+     gen_helper_vfp_addh,
+     gen_helper_vfp_adds,
+     gen_helper_vfp_addd,
++    TCG_FP2_ADD, HELPER(vfp_adds),
+ };
+ TRANS(FADD_s, do_fp3_scalar, a, &f_scalar_fadd, a->rn)
+ 
+@@ -5979,6 +6024,7 @@ static const FPScalar f_scalar_fsub = {
+     gen_helper_vfp_subh,
+     gen_helper_vfp_subs,
+     gen_helper_vfp_subd,
++    TCG_FP2_SUB, HELPER(vfp_subs),
+ };
+ TRANS(FSUB_s, do_fp3_scalar, a, &f_scalar_fsub, a->rn)
+ 
+@@ -5993,6 +6039,7 @@ static const FPScalar f_scalar_fmul = {
+     gen_helper_vfp_mulh,
+     gen_helper_vfp_muls,
+     gen_helper_vfp_muld,
++    TCG_FP2_MUL, HELPER(vfp_muls),
+ };
+ TRANS(FMUL_s, do_fp3_scalar, a, &f_scalar_fmul, a->rn)
+ 
+@@ -7306,7 +7353,7 @@ static bool do_fp3_scalar_idx(DisasContext *s, arg_rrx_e *a, const FPScalar *f)
+             TCGv_i32 t1 = tcg_temp_new_i32();
+ 
+             read_vec_element_i32(s, t1, a->rm, a->idx, MO_32);
+-            f->gen_s(t0, t0, t1, fpstatus_ptr(FPST_A64));
++            gen_fp3_s(s, f, t0, t0, t1, FPST_A64);
+             write_fp_sreg_merging(s, a->rd, a->rn, t0);
+         }
+         break;
+@@ -7763,7 +7810,7 @@ static bool do_fp3_scalar_pair(DisasContext *s, arg_rr_e *a, const FPScalar *f)
+ 
+             read_vec_element_i32(s, t0, a->rn, 0, MO_32);
+             read_vec_element_i32(s, t1, a->rn, 1, MO_32);
+-            f->gen_s(t0, t0, t1, fpstatus_ptr(FPST_A64));
++            gen_fp3_s(s, f, t0, t0, t1, FPST_A64);
+             write_fp_sreg(s, a->rd, t0);
+         }
+         break;
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index 57e45ea872418947ae2e363a127adc32f5f5ba0d..2a5a4c6cfedc360944d3feb6d8fd7fc9b19e153e 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -43,6 +43,13 @@ typedef struct DisasContext {
+ 
+     /* The address of the current instruction being translated. */
+     vaddr pc_curr;
++    /*
++     * fp_host_slow(): nonzero if FPST_A64 rules out the host FPU.  Computed
++     * when fp_slow_labels was the label count; NULL if not yet, or if the
++     * status changed since.
++     */
++    TCGv_i32 fp_slow;
++    int fp_slow_labels;
+     /*
+      * For CF_PCREL, the full value of cpu_pc is not known
+      * (although the page offset is known).  For convenience, the
+diff --git a/tcg/riscv64/tcg-target-con-set.h b/tcg/riscv64/tcg-target-con-set.h
+index 9b4e219fac16223ec361bf3bb0b0ff2b2ec93df8..d0ad057b4be1e79160d3f15a1d3588193a196da2 100644
+--- a/tcg/riscv64/tcg-target-con-set.h
++++ b/tcg/riscv64/tcg-target-con-set.h
+@@ -17,6 +17,7 @@ C_O1_I2(r, r, r)
+ C_O1_I2(r, r, ri)
+ C_O1_I2(r, r, rI)
+ C_N1_I2(r, r, rM)
++C_O1_I3(r, rz, rz, r)
+ C_O1_I4(r, r, rI, rM, rM)
+ C_O0_I2(v, r)
+ C_O1_I1(v, r)
+diff --git a/tcg/riscv64/tcg-target-has.h b/tcg/riscv64/tcg-target-has.h
+index 3cdeb5c3900b58e033d00c0b1030cb55582eaba7..2387073da0d475fc72de1912b6f5014639f86bbe 100644
+--- a/tcg/riscv64/tcg-target-has.h
++++ b/tcg/riscv64/tcg-target-has.h
+@@ -13,6 +13,7 @@
+ #define TCG_TARGET_HAS_extr_i64_i32     1
+ #define TCG_TARGET_HAS_qemu_ldst_i128   0
+ #define TCG_TARGET_HAS_tst              0
++#define TCG_TARGET_HAS_fp2_f32          1  /* lp64d */
+ 
+ /* vector instructions */
+ #define TCG_TARGET_HAS_v64              (cpuinfo & CPUINFO_ZVE64X)
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 6f8143fe6396faa3ac2b156cbf88036f97414e93..4ebc85f83b1b5eb14dad124444e3a65a4a3b7962 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -221,6 +221,13 @@ typedef enum {
+     OPC_SUBW = 0x4000003b,
+ 
+     OPC_FENCE = 0x0000000f,
++
++    /* F: only the arithmetic of INDEX_op_fp2_f32, on ft0-ft2; rm = RNE */
++    OPC_FADD_S = 0x00000053,
++    OPC_FSUB_S = 0x08000053,
++    OPC_FMUL_S = 0x10000053,
++    OPC_FMV_X_W = 0xe0000053,
++    OPC_FMV_W_X = 0xf0000053,
+     OPC_NOP   = OPC_ADDI,   /* nop = addi r0,r0,0 */
+ 
+     /* Zba: Bit manipulation extension, address generation */
+@@ -1742,6 +1749,116 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+     return true;
+ }
+ 
++/*
++ * INDEX_op_fp2_f32.  Values move to ft0 = a, ft1 = b, ft2 = result, which
++ * TCG does not allocate; a and b stay there for the slow path, so the
++ * output may share a register with an input.
++ */
++enum { FP2_A, FP2_B, FP2_RET };
++
++static void tgen_fp2_f32(TCGContext *s, TCGFp2 op, TCGReg ret,
++                         TCGReg a, TCGReg b, TCGReg slow,
++                         const void *helper, intptr_t status_ofs)
++{
++    TCGLabelFp2 *l = tcg_malloc(sizeof(*l));
++
++    /* The slow path calls C, which leaves any vtype. */
++    init_setting_vtype(s);
++
++    /* Before the branch: the slow path takes the operands from there. */
++    tcg_out_opc_reg(s, OPC_FMV_W_X, FP2_A, a, 0);
++    tcg_out_opc_reg(s, OPC_FMV_W_X, FP2_B, b, 0);
++    l->slow_ptr = s->code_ptr;
++    tcg_out_opc_branch(s, OPC_BNE, slow, TCG_REG_ZERO, 0);
++
++    switch (op) {
++    case TCG_FP2_ADD:
++    case TCG_FP2_SUB:
++        tcg_out_opc_reg(s, op == TCG_FP2_ADD ? OPC_FADD_S : OPC_FSUB_S,
++                        FP2_RET, FP2_A, FP2_B);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, ret, FP2_RET, 0);
++        /*
++         * Keep finite results: a subnormal or zero sum is exact and raises
++         * nothing.  Both sides are sign-extended 32-bit values.
++         */
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP0, ret, 1);
++        tcg_out_opc_upper(s, OPC_LUI, TCG_REG_TMP1, (int32_t)0xff000000);
++        l->guard_ptr = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BGEU, TCG_REG_TMP0, TCG_REG_TMP1, 0);
++        break;
++    case TCG_FP2_MUL:
++        tcg_out_opc_reg(s, OPC_FMUL_S, FP2_RET, FP2_A, FP2_B);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, ret, FP2_RET, 0);
++        /*
++         * Keep biased exponents 2 to 254.  0: zero or subnormal; 255: inf or
++         * NaN; 1: may have been rounded up from a subnormal, for which a
++         * target that detects tininess before rounding raises underflow.
++         */
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP0, ret, 1);
++        tcg_out_opc_imm(s, OPC_SRLIW, TCG_REG_TMP0, TCG_REG_TMP0, 24);
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP0, TCG_REG_TMP0, -2);
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP1, TCG_REG_ZERO, 253);
++        l->guard_ptr = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BGEU, TCG_REG_TMP0, TCG_REG_TMP1, 0);
++        break;
++    default:
++        g_assert_not_reached();
++    }
++
++    l->op = op;
++    l->ret = ret;
++    l->helper = helper;
++    l->status_ofs = status_ofs;
++    l->raddr = tcg_splitwx_to_rx(s->code_ptr);
++    QSIMPLEQ_INSERT_TAIL(&s->fp2_labels, l, next);
++}
++
++static const TCGOutOpFp2 outop_fp2_f32 = {
++    .base.static_constraint = C_O1_I3(r, rz, rz, r),
++    .out = tgen_fp2_f32,
++};
++
++static bool tcg_out_fp2_slow_path(TCGContext *s, TCGLabelFp2 *l)
++{
++    if (!reloc_bimm12(l->guard_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
++        return false;
++    }
++    if (l->op == TCG_FP2_MUL) {
++        /*
++         * A zero product of a zero operand is exact: keep it.  Shifted left
++         * by one to drop the sign, both operands are sign-extended 32-bit
++         * values: their 64-bit product is zero only if one of them is.
++         */
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP0, l->ret, 1);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_TMP1, FP2_A, 0);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_TMP2, FP2_B, 0);
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP1, TCG_REG_TMP1, 1);
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP2, TCG_REG_TMP2, 1);
++        tcg_out_opc_reg(s, OPC_MUL, TCG_REG_TMP1, TCG_REG_TMP1, TCG_REG_TMP2);
++        tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, TCG_REG_TMP1);
++        tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++        if (!reloc_bimm12(s->code_ptr - 1, l->raddr)) {
++            return false;
++        }
++    }
++
++    if (!reloc_bimm12(l->slow_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
++        return false;
++    }
++    tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_A0, FP2_A, 0);
++    tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_A1, FP2_B, 0);
++    if (l->status_ofs == sextreg(l->status_ofs, 0, 12)) {
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_A2, TCG_AREG0, l->status_ofs);
++    } else {
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_A2, l->status_ofs);
++        tcg_out_opc_reg(s, OPC_ADD, TCG_REG_A2, TCG_REG_A2, TCG_AREG0);
++    }
++    tcg_out_call_int(s, l->helper, false);
++    tcg_out_mov(s, TCG_TYPE_I32, l->ret, TCG_REG_A0);
++    tcg_out_goto(s, l->raddr);
++    return true;
++}
++
+ /* We expect to use a 12-bit negative offset from ENV.  */
+ #define MIN_TLB_MASK_TABLE_OFS  -(1 << 11)
+ 
+diff --git a/tcg/tcg-has.h b/tcg/tcg-has.h
+index 27771dc7f07a33b7cdf10c7213c9fd2cee79b632..842ae13493531a1aeb27afb83e8c6e4c0b19cf88 100644
+--- a/tcg/tcg-has.h
++++ b/tcg/tcg-has.h
+@@ -36,6 +36,9 @@
+ #else
+ #define TCG_TARGET_MAYBE_vec            1
+ #endif
++#ifndef TCG_TARGET_HAS_fp2_f32
++#define TCG_TARGET_HAS_fp2_f32          0
++#endif
+ #ifndef TCG_TARGET_HAS_v64
+ #define TCG_TARGET_HAS_v64              0
+ #endif
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 8758cd3b9906440d19a5ebc1580655039b1d2d7d..ec9f2986ccd6097db309f538fa425605242630ff 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -150,6 +150,21 @@ static void DNI tcg_gen_ldst_op_i64(TCGOpcode opc, TCGv_i64 val,
+                 tcgv_ptr_arg(base), offset);
+ }
+ 
++void tcg_gen_fp2_f32(TCGFp2 op, TCGv_i32 ret, TCGv_i32 a, TCGv_i32 b,
++                     TCGv_i32 slow, const void *helper, intptr_t status_ofs)
++{
++    TCGOp *o = tcg_emit_op(INDEX_op_fp2_f32, 7);
++
++    TCGOP_TYPE(o) = TCG_TYPE_I32;
++    o->args[0] = tcgv_i32_arg(ret);
++    o->args[1] = tcgv_i32_arg(a);
++    o->args[2] = tcgv_i32_arg(b);
++    o->args[3] = tcgv_i32_arg(slow);
++    o->args[4] = op;
++    o->args[5] = (uintptr_t)helper;
++    o->args[6] = status_ofs;
++}
++
+ /* Generic ops.  */
+ 
+ void gen_set_label(TCGLabel *l)
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 1ebd3ce7e6baff156d815832491f404208eb2a9a..030b261bcdfda07ce0fc01a808835f6ea293b004 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -74,6 +74,11 @@ typedef struct TCGLabelQemuLdst TCGLabelQemuLdst;
+ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
+ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
+ 
++typedef struct TCGLabelFp2 TCGLabelFp2;
++#if TCG_TARGET_HAS_fp2_f32
++static bool tcg_out_fp2_slow_path(TCGContext *s, TCGLabelFp2 *l);
++#endif
++
+ /* The CIE and FDE header definitions will be common to all hosts.  */
+ typedef struct {
+     uint32_t len __attribute__((aligned((sizeof(void *)))));
+@@ -109,6 +114,18 @@ struct TCGLabelQemuLdst {
+     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
+ };
+ 
++/* Slow path of an INDEX_op_fp2_f32. */
++struct TCGLabelFp2 {
++    TCGFp2 op;
++    TCGReg ret;
++    const void *helper;
++    intptr_t status_ofs;
++    const tcg_insn_unit *raddr;   /* where the fast path goes on */
++    tcg_insn_unit *slow_ptr;      /* branch taken before the operation */
++    tcg_insn_unit *guard_ptr;     /* branch taken on its result */
++    QSIMPLEQ_ENTRY(TCGLabelFp2) next;
++};
++
+ static void tcg_register_jit_int(const void *buf, size_t size,
+                                  const void *debug_frame,
+                                  size_t debug_frame_size)
+@@ -784,6 +801,24 @@ static int tcg_out_ldst_finalize(TCGContext *s)
+     return 0;
+ }
+ 
++static int tcg_out_fp2_finalize(TCGContext *s)
++{
++#if TCG_TARGET_HAS_fp2_f32
++    TCGLabelFp2 *l;
++
++    QSIMPLEQ_FOREACH(l, &s->fp2_labels, next) {
++        if (!tcg_out_fp2_slow_path(s, l)) {
++            return -2;
++        }
++        /* As in tcg_out_ldst_finalize. */
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return -1;
++        }
++    }
++#endif
++    return 0;
++}
++
+ static int tcg_out_pool_finalize(TCGContext *s)
+ {
+     TCGLabelPoolData *p = s->pool_labels;
+@@ -1066,6 +1101,12 @@ typedef struct TCGOutOpQemuLdSt2 {
+                 TCGReg addr, MemOpIdx oi);
+ } TCGOutOpQemuLdSt2;
+ 
++typedef struct TCGOutOpFp2 {
++    TCGOutOp base;
++    void (*out)(TCGContext *s, TCGFp2 op, TCGReg ret, TCGReg a, TCGReg b,
++                TCGReg slow, const void *helper, intptr_t status_ofs);
++} TCGOutOpFp2;
++
+ typedef struct TCGOutOpUnary {
+     TCGOutOp base;
+     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
+@@ -1190,6 +1231,9 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
+     OUTOP(INDEX_op_extrh_i64_i32, TCGOutOpUnary, outop_extrh_i64_i32),
+     OUTOP(INDEX_op_extrl_i64_i32, TCGOutOpUnary, outop_extrl_i64_i32),
+     OUTOP(INDEX_op_extu_i32_i64, TCGOutOpUnary, outop_extu_i32_i64),
++#if TCG_TARGET_HAS_fp2_f32
++    OUTOP(INDEX_op_fp2_f32, TCGOutOpFp2, outop_fp2_f32),
++#endif
+     OUTOP(INDEX_op_ld, TCGOutOpLoad, outop_ld),
+     OUTOP(INDEX_op_ld8s, TCGOutOpLoad, outop_ld8s),
+     OUTOP(INDEX_op_ld8u, TCGOutOpLoad, outop_ld8u),
+@@ -2384,6 +2428,9 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+         tcg_debug_assert(type <= TCG_TYPE_REG);
+         return true;
+ 
++    case INDEX_op_fp2_f32:
++        return type == TCG_TYPE_I32 && TCG_TARGET_HAS_fp2_f32;
++
+     case INDEX_op_qemu_ld2:
+     case INDEX_op_qemu_st2:
+         tcg_debug_assert(type == TCG_TYPE_I128);
+@@ -4168,6 +4215,10 @@ liveness_pass_1(TCGContext *s)
+             op->args[2] = temp_arg(ts);
+             goto do_default;
+ 
++        case INDEX_op_fp2_f32:
++            /* With a dead output it still raises exception flags. */
++            goto do_not_remove;
++
+         default:
+         do_default:
+             /*
+@@ -4224,10 +4275,13 @@ liveness_pass_1(TCGContext *s)
+             } else if (def->flags & TCG_OPF_BB_END) {
+                 assert_carry_dead(s);
+                 la_bb_end(s, nb_globals, nb_temps);
+-            } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
+-                assert_carry_dead(s);
+-                la_global_sync(s, nb_globals);
++            } else {
++                if (def->flags & TCG_OPF_SIDE_EFFECTS) {
++                    assert_carry_dead(s);
++                    la_global_sync(s, nb_globals);
++                }
+                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
++                    assert_carry_dead(s);
+                     la_cross_call(s, nb_temps);
+                 }
+             }
+@@ -5751,6 +5805,14 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+         }
+         break;
+ 
++#if TCG_TARGET_HAS_fp2_f32
++    case INDEX_op_fp2_f32:
++        outop_fp2_f32.out(s, new_args[4], new_args[0], new_args[1],
++                          new_args[2], new_args[3],
++                          (const void *)(uintptr_t)new_args[5], new_args[6]);
++        break;
++#endif
++
+     case INDEX_op_qemu_ld2:
+     case INDEX_op_qemu_st2:
+         {
+@@ -6698,6 +6760,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     s->data_gen_ptr = NULL;
+ 
+     QSIMPLEQ_INIT(&s->ldst_labels);
++    QSIMPLEQ_INIT(&s->fp2_labels);
+     s->pool_labels = NULL;
+ 
+     s->gen_insn_data =
+@@ -6803,6 +6866,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     if (i < 0) {
+         return i;
+     }
++    i = tcg_out_fp2_finalize(s);
++    if (i < 0) {
++        return i;
++    }
+     i = tcg_out_pool_finalize(s);
+     if (i < 0) {
+         return i;
