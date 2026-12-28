@@ -73,6 +73,8 @@ void track_start(Track& track);
 void track_flush_if_needed(Track& track);
 uint64_t track_frames_ready(Track& track);
 int64_t track_frames_flushed(Track& track);
+/// framesReadySafe: framesReady without applying a pending flush (a full buffer while one is pending).
+uint64_t track_frames_ready_unflushed(const Track& track);
 int64_t track_frames_released(Track& track);
 /// The client's volume, unpacked from the control block (getVolumeLR; float_from_gain of each side).
 void track_client_gain(Track& track, float& left, float& right);
