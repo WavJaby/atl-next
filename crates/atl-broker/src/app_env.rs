@@ -2,7 +2,8 @@
 //! The environment a sandboxed process starts with: [`APP_ENV`] names copied verbatim from the launcher's (atld's) own environment, then the spawn's explicit entries; nothing else of the host's.
 //! Forwarding, not a switch: no code here reads a value. A variable the runtime itself decides (LD_LIBRARY_PATH, ANDROID_*, a harness's debug or break variable) is an explicit `Spawn::env` entry, never a name here.
 //! Left out on purpose: HOME, USER, PATH (the sandbox shows no host home, and a device's apps have no HOME either: a library that needs one asks getpwuid, which the sandbox's /etc/passwd answers; glibc's exec falls back to its default path), DBUS_SESSION_BUS_ADDRESS (no bus socket is shown; desktop access is portals), PIPEWIRE_REMOTE / PIPEWIRE_RUNTIME_DIR (the launcher gets the socket as `--pipewire-socket`),
-//! GTK_IM_MODULE (a desktop IM module such as ibus would bypass the app's text-input v3 path to the IME), GDK_BACKEND (GTK picks Wayland from the shown socket).
+//! GTK_IM_MODULE (a desktop IM module such as ibus would bypass the app's text-input v3 path to the IME), GDK_BACKEND (GTK picks Wayland from the shown socket),
+//! XDG_CACHE_HOME (the desktop's cache home is not shown; atld sets the app's own, an explicit entry, so its caches stay in the package's mount).
 
 use std::ffi::OsString;
 
@@ -83,5 +84,13 @@ mod tests {
     fn names_are_unique() {
         let set: std::collections::BTreeSet<_> = APP_ENV.iter().collect();
         assert_eq!(set.len(), APP_ENV.len());
+    }
+
+    /// The desktop's XDG_CACHE_HOME is never forwarded: the app's cache home is an explicit entry atld sets (atld app_cache_home_env).
+    #[test]
+    fn cache_home_is_not_forwarded() {
+        assert!(!APP_ENV.contains(&"XDG_CACHE_HOME"));
+        let host = |k: &str| (k == "XDG_CACHE_HOME").then(|| OsString::from("/home/u/.cache"));
+        assert!(forwarded(host).is_empty());
     }
 }

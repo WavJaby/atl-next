@@ -25,6 +25,8 @@ cxx-build = "1.0.205"
 errno = "0.3"
 # the desktop's font configuration (atl-platform-host-linux fonts.rs), linked: fontconfig is a required system library; deny.toml keeps it in the platform layer
 fontconfig = "0.11.0"
+# the sys crate fontconfig links: FcConfigGetCacheDirs (atl-platform-host-linux fontconfig_cache.rs), which the safe crate has no accessor for; the same lock entry
+yeslogic-fontconfig-sys = "6.0.1"
 # CLDR likely subtags (atl-fonts): AOSP's `und-<Script>` fallback langs -> the language a desktop font lists (`und-Hebr` -> `he`), from ICU4X's compiled data instead of a hand table
 icu_locale = "2"
 # SYS_* syscall numbers per target arch (atl-broker seccomp filter); the only use of libc is those constants

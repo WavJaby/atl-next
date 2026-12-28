@@ -2,17 +2,17 @@
 //! What an app process reads from the desktop, so the broker can show exactly that in the app sandbox.
 //! - the compositor's socket, for the UI side (atl-platform-ui-linux: GTK 4 on Wayland): `WAYLAND_DISPLAY` absolute, else under `XDG_RUNTIME_DIR`, `wayland-0` when unset (libwayland wl_display_connect); the broker forwards both variables (atl-broker app_env::APP_ENV), so the same path resolves inside.
 //! - the PipeWire server's socket, for audio (every app, UI or not): atld names it to the launcher (`--pipewire-socket`), which connects to that path and reads no environment for it.
-//! - fontconfig's config: `FONTCONFIG_FILE` when set (absolute; else the distro's under /etc, which the app root already shows) and the dirs of every face it lists. No cache dir: read-only it saves nothing, and fontconfig rescans the dirs without it.
+//! - fontconfig's config: `FONTCONFIG_FILE` when set (absolute; else the distro's under /etc, which the app root already shows), the dirs of every face it lists, and its existing cache dirs read-only at their own paths (fontconfig_cache.rs): a read-only system cache is valid for the app, so the app skips the font scan. The desktop user's own cache home is left out ([`paths_of`]); the app's writable cache is its own `XDG_CACHE_HOME` (atld).
 //!
 //! The `_of` forms take the variables as values: `xtask test sandbox` proves the grants on paths it makes.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use atl_platform_host_api::{FontError, FontQuery, FontSource};
 
-use crate::FcFonts;
+use crate::{FcFonts, fontconfig_cache};
 
 /// The compositor socket the app's GTK connects to, from this process's environment; `None` when it names none or it does not exist.
 pub fn wayland_socket() -> Option<PathBuf> {
@@ -92,17 +92,37 @@ pub fn config_file_of(file: Option<OsString>) -> Option<PathBuf> {
     (f.is_absolute() && f.exists()).then_some(f)
 }
 
-/// [`config_file_of`] this process's FONTCONFIG_FILE, and the dir of every face fontconfig lists, sorted, each once.
+/// [`config_file_of`] this process's FONTCONFIG_FILE, the dir of every face fontconfig lists, and its cache dirs, through [`paths_of`]; sorted, each once.
 pub fn fontconfig_paths() -> Result<Vec<PathBuf>, FontError> {
-    let mut v: BTreeSet<PathBuf> = config_file_of(std::env::var_os("FONTCONFIG_FILE"))
-        .into_iter()
-        .collect();
-    for face in FcFonts::new()?.list(&FontQuery::default())? {
-        if let Some(d) = face.path.parent() {
-            v.insert(d.to_path_buf());
-        }
-    }
-    Ok(v.into_iter().collect())
+    let fc = FcFonts::new()?;
+    let faces = fc.list(&FontQuery::default())?;
+    Ok(paths_of(
+        config_file_of(std::env::var_os("FONTCONFIG_FILE")),
+        faces
+            .iter()
+            .filter_map(|f| f.path.parent().map(Path::to_path_buf)),
+        &fontconfig_cache::cache_dirs(),
+        crate::data_dir::user_cache_home().as_deref(),
+    ))
+}
+
+/// The pure part of [`fontconfig_paths`]. A cache dir is shown when it exists and is not under `user_cache` (the desktop user's cache home): its parents are the host's home, which no app sees;
+/// the app's writable cache is under its own XDG_CACHE_HOME (atld sets it to the package's mount).
+fn paths_of(
+    config: Option<PathBuf>,
+    face_dirs: impl IntoIterator<Item = PathBuf>,
+    cache_dirs: &[PathBuf],
+    user_cache: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut v: BTreeSet<PathBuf> = config.into_iter().collect();
+    v.extend(face_dirs);
+    v.extend(
+        cache_dirs
+            .iter()
+            .filter(|d| d.is_dir() && !user_cache.is_some_and(|c| d.starts_with(c)))
+            .cloned(),
+    );
+    v.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -125,6 +145,27 @@ mod tests {
         assert_eq!(of(Some(format!("tcp:host:4713 {o}"))), Some(other.clone()));
         assert_eq!(of(Some("tcp:host:4713".into())), None);
         assert_eq!(of(Some(format!("unix:{}/missing", dir.display()))), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An existing system cache dir is shown at its own path, a missing one is not, and one under the user's cache home is left out though it exists; the faces' dirs and the config stay.
+    #[test]
+    fn paths_of_shows_existing_system_cache_dirs() {
+        let dir = std::env::temp_dir().join(format!("atl-fc-paths-{}", std::process::id()));
+        let system = dir.join("var-cache/fontconfig");
+        let user_cache = dir.join("home/.cache");
+        let user = user_cache.join("fontconfig");
+        for d in [&system, &user] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let config = dir.join("fonts.conf");
+        let got = paths_of(
+            Some(config.clone()),
+            [dir.join("fonts")],
+            &[system.clone(), dir.join("missing"), user.clone()],
+            Some(&user_cache),
+        );
+        assert_eq!(got, vec![dir.join("fonts"), config, system]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
