@@ -2,7 +2,8 @@
 //! The inherit step of a MODE_INHERIT_EXISTING install session (PackageInstallerSession.validateApkInstallLocked): which files of the installed package carry over into the session's staging dir.
 //! The installed base and splits stay unless the session names them: a staged split of the same name replaces it, a staged base replaces the base, a `<split>.removed` marker (Session.removeSplit) drops one.
 //! A staged APK's split name is its manifest's `split` attribute (atl-apk-sig), the one fact read here; package name, versionCode and signers across the whole dir are the installer's parse
-//! and the services' update check. The carried files are linked in under `inherited.<installed name>`; the commit's rename gives them their parsed names like every staged file. A carried APK's `.digests` (+ `.signature`) come along under their final names.
+//! and the services' update check. The carried files are linked in under `inherited.<installed name>`; the commit's rename gives them their parsed names like every staged file. A carried APK's `<stem>.dm` comes along as `inherited.<stem>.dm`, beside its APK: the commit pairs them (`rename_staged`).
+//! A carried APK's `.digests` (+ `.signature`) come along under their final names.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -101,6 +102,11 @@ pub fn inherit(stage: &Path, installed: &Path, package: &str) -> Result<Inherit>
         let to = stage.join(format!("{INHERITED}{name}"));
         anyhow::ensure!(!to.exists(), "{} is staged already", to.display());
         crate::stage_file(&installed.join(name), &to)?;
+        // inheritFileLocked: the APK's dex metadata (`<stem>.dm`) beside it, so the commit's pairing names both
+        let dm = format!("{}.dm", name.trim_end_matches(".apk"));
+        if installed.join(&dm).is_file() {
+            crate::stage_file(&installed.join(&dm), &stage.join(format!("{INHERITED}{dm}")))?;
+        }
         // inheritFileLocked: the digests of a carried APK and their signature, under the names the commit keeps (`<apk name>.digests`)
         let digests = format!("{}.digests", name.trim_end_matches(".apk"));
         for kept in [format!("{digests}.signature"), digests] {
@@ -198,6 +204,37 @@ mod tests {
         }
         inherit(&stage, &installed, "p").expect("inherit");
         assert_eq!(names(&stage), ["inherited.base.apk", "x.apk"]);
+    }
+
+    /// A carried APK brings its `<stem>.dm` (inheritFileLocked) under `inherited.`, beside it for the commit's pairing; an installed `<package>.dm` (Play's name, not AOSP's) is not
+    /// carried, nor the dm of a replaced APK.
+    #[test]
+    fn a_carried_apk_brings_its_dex_metadata() {
+        let (stage, installed) = fixture("dm-carry", &["a"]);
+        apk(&stage.join("new.apk"), "p", Some("b"));
+        for name in ["base.dm", "split_a.dm", "p.dm"] {
+            std::fs::write(installed.join(name), "d").expect("dm");
+        }
+        assert_eq!(
+            inherit(&stage, &installed, "p").expect("inherit"),
+            Inherit::Linked(vec!["base.apk".into(), "split_a.apk".into()])
+        );
+        assert_eq!(
+            names(&stage),
+            [
+                "inherited.base.apk",
+                "inherited.base.dm",
+                "inherited.split_a.apk",
+                "inherited.split_a.dm",
+                "new.apk"
+            ]
+        );
+        let (stage, installed) = fixture("dm-replaced", &["a"]);
+        apk(&stage.join("x.apk"), "p", Some("a"));
+        std::fs::write(stage.join("x.dm"), "d").expect("dm");
+        std::fs::write(installed.join("split_a.dm"), "d").expect("dm");
+        inherit(&stage, &installed, "p").expect("inherit");
+        assert_eq!(names(&stage), ["inherited.base.apk", "x.apk", "x.dm"]);
     }
 
     /// A staged split of an installed name replaces it, a staged base replaces the base; a removal marker drops a split and is consumed.

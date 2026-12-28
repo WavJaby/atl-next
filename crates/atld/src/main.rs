@@ -1372,7 +1372,7 @@ struct Committed {
 }
 
 /// PackageInstallerSession's uniform naming in `dir`: each staged `.apk` file renamed to its `names` entry. Every staged APK is named exactly once and every target is `base.apk` or
-/// `split_<name>.apk` with a valid name; otherwise nothing is renamed. Session names end in `.apk` and target names are distinct, but a session file may already carry a target's name: the renames go
+/// `split_<name>.apk` with a valid name; otherwise nothing is renamed. A staged `<stem>.dm` moves with its APK ([`dex_metadata`]). Session names end in `.apk` and target names are distinct, but a session file may already carry a target's name: the renames go
 /// through a temporary name each, so no rename lands on a file still to be moved.
 fn rename_staged(dir: &Path, names: &[StagedName]) -> Result<()> {
     let mut staged = BTreeSet::new();
@@ -1405,14 +1405,41 @@ fn rename_staged(dir: &Path, names: &[StagedName]) -> Result<()> {
             n.name
         );
     }
-    let tmp = |i: usize| dir.join(format!(".rename-{i}"));
-    for (i, n) in names.iter().enumerate() {
-        std::fs::rename(dir.join(&n.staged), tmp(i))?;
+    let moves: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (n.staged.clone(), n.name.clone()))
+        .chain(dex_metadata(dir, names))
+        .collect();
+    let sources: BTreeSet<&str> = moves.iter().map(|(from, _)| from.as_str()).collect();
+    for (_, to) in &moves {
+        ensure!(
+            !dir.join(to).exists() || sources.contains(to.as_str()),
+            "{to}: staged already"
+        );
     }
-    for (i, n) in names.iter().enumerate() {
-        std::fs::rename(tmp(i), dir.join(&n.name))?;
+    let tmp = |i: usize| dir.join(format!(".rename-{i}"));
+    for (i, (from, _)) in moves.iter().enumerate() {
+        std::fs::rename(dir.join(from), tmp(i))?;
+    }
+    for (i, (_, to)) in moves.iter().enumerate() {
+        std::fs::rename(tmp(i), dir.join(to))?;
     }
     Ok(())
+}
+
+/// AOSP maybeStageDexMetadataLocked: a staged `<stem>.dm` beside `<stem>.apk` takes the APK's commit name (`base.dm` beside `base.apk`). Returns (staged, commit) pairs; a dm beside no APK
+/// keeps its name. Staged names end in `.apk` (checked by the caller).
+fn dex_metadata(dir: &Path, names: &[StagedName]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .filter_map(|n| {
+            let staged = format!("{}.dm", n.staged.strip_suffix(".apk")?);
+            dir.join(&staged).is_file().then(|| {
+                let commit = format!("{}.dm", n.name.trim_end_matches(".apk"));
+                (staged, commit)
+            })
+        })
+        .collect()
 }
 
 /// Removes the staging dirs a killed run left in `app` (device/data/app): `vmdl<sessionId>.tmp`, as PackageInstallerService.reconcileStagesLocked (:419). Returns how many went.
@@ -5299,6 +5326,18 @@ mod tests {
         }
     }
 
+    /// The sorted names of the files in `dir` (the lib dir of [`staged`] is no file).
+    fn names_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|e| e.expect("entry"))
+            .filter(|e| e.file_type().expect("type").is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// A killed run's staging dir is swept at start; a package dir in the same place is not.
     #[test]
     fn a_killed_runs_stage_is_removed_and_nothing_else() {
@@ -5343,6 +5382,33 @@ mod tests {
             "split_x.apk"
         );
         assert!(!dir.join("a.apk").exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A staged `<stem>.dm` moves with `<stem>.apk` under the APK's commit name (AOSP maybeStageDexMetadataLocked): a two-file session ends `base.apk` + `base.dm`.
+    /// A dm beside no APK keeps its name.
+    #[test]
+    fn dex_metadata_takes_its_apks_name() {
+        let dir = staged("dm", &["x.apk", "x.dm", "lone.dm"]);
+        rename_staged(&dir, &[name("x.apk", "base.apk")]).expect("renamed");
+        assert_eq!(
+            names_of(&dir),
+            ["base.apk", "base.dm", "lone.dm"],
+            "the pair moves, the lone dm stays"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("base.dm")).expect("dm"),
+            "x.dm"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A dm of a name already taken by another staged file is refused before any rename.
+    #[test]
+    fn dex_metadata_does_not_overwrite_a_staged_file() {
+        let dir = staged("dm-clash", &["x.apk", "x.dm", "base.dm"]);
+        assert!(rename_staged(&dir, &[name("x.apk", "base.apk")]).is_err());
+        assert!(dir.join("x.apk").exists() && dir.join("x.dm").exists());
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
