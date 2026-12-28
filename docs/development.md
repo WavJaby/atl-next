@@ -38,7 +38,7 @@ flowchart LR
     gates --> pkgs["workspace crates linking<br/>converter modules"]
   end
   native --> out[("build dir<br/>seen at out/build")]
-  out --> check["xtask check<br/>fmt ... gates, cross-bionic<br/>= definition of done"]
+  out --> check["xtask check<br/>fmt ... gates, cross-check<br/>= definition of done"]
   check --> land["xtask land --execute<br/>check branch, push, fetch + check main,<br/>publish base build"]
   out --> run["xtask run-apk / test"]
 ```
@@ -65,7 +65,7 @@ flowchart LR
 | `cargo xtask check --only fmt --only clippy --only test --only engine-packages` | the quick steps; run before every commit (`engine-packages` lints the QEMU engine's `qemu` / `engine-so` builds, which plain `clippy` never compiles, and runs QEMU's softfloat unit test) |
 | `cargo xtask check` | every step: the definition of done |
 
-`cargo fmt` reformats; `check` never changes files. `check` keeps going after a failure, so one run reports every problem, each step on its own verdict line. Its steps, in order (`cargo xtask check --help` describes each): `fmt`, `source-scan`, `tables`, `deps`, `keepset`, `launcher-closure`, `modules`, `bootstrap`, `drift`, `clippy`, `deny`, `test`, `converter`, `libcxx`, `runtimes`, `converter-packages`, `engine-packages`, `gates`, `cross-bionic`. Steps that read a build (`keepset`, `launcher-closure`, `converter-packages`, `engine-packages`, `gates`) say `skipped` without one.
+`cargo fmt` reformats; `check` never changes files. `check` keeps going after a failure, so one run reports every problem, each step on its own verdict line. Its steps, in order (`cargo xtask check --help` describes each): `fmt`, `source-scan`, `tables`, `deps`, `keepset`, `launcher-closure`, `modules`, `bootstrap`, `drift`, `clippy`, `deny`, `test`, `converter`, `libcxx`, `runtimes`, `converter-packages`, `engine-packages`, `gates`, `cross-check`. Steps that read a build (`keepset`, `launcher-closure`, `converter-packages`, `engine-packages`, `gates`) say `skipped` without one.
 
 ## Tests
 

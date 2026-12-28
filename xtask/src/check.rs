@@ -71,8 +71,8 @@ enum Step {
     EnginePackages,
     /// the runtime gates listed in xtask-harness check_gates.rs `ROWS` (deterministic on a build machine, each well under a minute), each as `cargo xtask test` runs it, on the native out dir: among them gl-proxies, drive-tap, host-fonts and gtk-imports; a row with nothing to check here is named on the step's skip line; skipped without a native out dir
     Gates,
-    /// atl-bionic's generation (its build script, `cargo check --target`) for every cross host whose sysroot and rust std are present, so a cross-only refusal shows before a cross build; a host without them is skipped and named
-    CrossBionic,
+    /// Each cross host's product type check, for every host whose sysroot and rust std are present: atl-bionic's generation (its build script, `cargo check --target`), then clippy, warnings denied, on the `crates/` packages holding that arch's `target_arch` code (cross::arch_crates; lib + bins). A cross-only refusal or compile error shows before a cross build; a host without them is skipped and named
+    CrossCheck,
 }
 
 const ALL: [Step; 19] = [
@@ -94,7 +94,7 @@ const ALL: [Step; 19] = [
     Step::ConverterPackages,
     Step::EnginePackages,
     Step::Gates,
-    Step::CrossBionic,
+    Step::CrossCheck,
 ];
 
 impl Step {
@@ -118,7 +118,7 @@ impl Step {
             Step::ConverterPackages => "converter-packages",
             Step::EnginePackages => "engine-packages",
             Step::Gates => "gates",
-            Step::CrossBionic => "cross-bionic",
+            Step::CrossCheck => "cross-check",
         }
     }
 
@@ -133,7 +133,7 @@ impl Step {
             | Step::Bootstrap
             | Step::Converter
             | Step::ConverterPackages
-            | Step::CrossBionic => Class::Cargo,
+            | Step::CrossCheck => Class::Cargo,
             _ => Class::Light,
         })
     }
@@ -189,8 +189,8 @@ impl Step {
         if self == Step::EnginePackages {
             return engine_packages(root, out).map(Into::into);
         }
-        if self == Step::CrossBionic {
-            return cross_bionic(root).map(Into::into);
+        if self == Step::CrossCheck {
+            return cross_check(root).map(Into::into);
         }
         self.run_whole(root).map(|()| StepDone::default())
     }
@@ -272,7 +272,7 @@ impl Step {
             Step::ConverterPackages => unreachable!("run handles converter-packages"),
             Step::Gates => unreachable!("run handles gates"),
             Step::EnginePackages => unreachable!("run handles engine-packages"),
-            Step::CrossBionic => unreachable!("run handles cross-bionic"),
+            Step::CrossCheck => unreachable!("run handles cross-check"),
         }
     }
 }
@@ -580,9 +580,11 @@ fn tables(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The cross-bionic step:`cargo check -p atl-bionic --target <rust>` with the cross environment (cross::cargo_target) of every arches.toml host other than the build machine that names a sysroot. Its build script is the generation; `check` runs it without compiling the crate for the target.
+/// The cross-check step, per arches.toml host other than the build machine that names a sysroot, with the cross environment (cross::cargo_target):
+/// `cargo check -p atl-bionic --target <rust>` (its build script is the generation), then `cargo clippy -p <crate>.. --target <rust> -- -D warnings` over cross::arch_crates, the packages whose `src/` names that host's `target_arch`.
+/// The crate set is found by scan: a riscv64-only module breaks here, not at the board's pack. Lib + bins only: test targets of these crates are x86 gates (harness = false, identity-only) and would fail on other arches by design.
 /// A host whose rows are unmet (sysroot not fetched, rust std not added) is skipped and named, as `deps --check` skips cross-only rows.
-fn cross_bionic(root: &Path) -> Result<Option<String>> {
+fn cross_check(root: &Path) -> Result<Option<String>> {
     let arches = arches::load(root)?;
     let (build, _) = arches::build_machine(root, &arches)?;
     let mut skipped = Vec::new();
@@ -610,7 +612,24 @@ fn cross_bionic(root: &Path) -> Result<Option<String>> {
             &target.env,
         )
         .with_context(|| format!("atl-bionic generation for host {arch}"))?;
-        eprintln!("cross-bionic: {arch} ok");
+        let crates = crate::cross::arch_crates(root, arch)?;
+        if !crates.is_empty() {
+            let mut args = vec!["clippy", "--locked", "--target", target.triple.as_str()];
+            for c in &crates {
+                args.extend(["-p", c.as_str()]);
+            }
+            args.extend(["--", "-D", "warnings"]);
+            cargo_with(root, &args, Units::Recorded, &target.env).with_context(|| {
+                format!(
+                    "{arch} product crates ({}) do not type-check",
+                    crates.join(", ")
+                )
+            })?;
+        }
+        eprintln!(
+            "cross-check: {arch} ok; clippy over [{}]",
+            crates.join(", ")
+        );
     }
     Ok((!skipped.is_empty()).then(|| format!("not checked: {}", skipped.join(", "))))
 }
@@ -718,8 +737,12 @@ fn cargo_with(root: &Path, args: &[&str], units: Units, env: &[(String, String)]
         return Ok(());
     }
     let exit = format!("cargo {} exited with {}", args.join(" "), run.status);
-    match verdict::first_failure_line(&format!("{}{}", run.stdout, run.stderr)) {
-        Some(line) => bail!("{line}\n{exit}"),
+    let output = format!("{}{}", run.stdout, run.stderr);
+    match verdict::first_failure_line(&output) {
+        Some(line) => match verdict::failure_location(&output) {
+            Some(at) => bail!("{line} ({at})\n{exit}"),
+            None => bail!("{line}\n{exit}"),
+        },
         None => bail!("{exit}"),
     }
 }
