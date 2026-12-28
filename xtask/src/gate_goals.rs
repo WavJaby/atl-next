@@ -439,7 +439,7 @@ pub const OUTSIDE_CHECK_ROWS: &[(&str, &str)] = &[
     ("audio-app", "No reason recorded: candidate for check."),
     (
         "priority",
-        "A half-minute run whose --load part loads every CPU and counts timing.",
+        "Opens a nested compositor and a sound sink for half a minute: candidate for check.",
     ),
     ("binder", "No reason recorded: candidate for check."),
     (
