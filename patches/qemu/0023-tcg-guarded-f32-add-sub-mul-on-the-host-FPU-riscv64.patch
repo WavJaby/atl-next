@@ -17,7 +17,7 @@ Patch-Reason: translated code is generated inside QEMU, no launcher, loader or e
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later AND MIT
- include/fpu/softfloat.h          |  29 ++++++++
+ include/fpu/softfloat.h          |  30 ++++++++
  include/tcg/tcg-op-common.h      |  15 ++++
  include/tcg/tcg-opc.h            |   7 ++
  include/tcg/tcg.h                |   9 +++
@@ -29,13 +29,13 @@ SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND LicenseRef-S
  tcg/tcg-has.h                    |   3 +
  tcg/tcg-op.c                     |  15 ++++
  tcg/tcg.c                        |  73 ++++++++++++++++++-
- 12 files changed, 324 insertions(+), 6 deletions(-)
+ 12 files changed, 325 insertions(+), 6 deletions(-)
 
 diff --git a/include/fpu/softfloat.h b/include/fpu/softfloat.h
-index c260219aee6ba1cf017006cd0d731340d9c9a943..9abd61ef4c9dcba6bf3da3e9c313029494cc5127 100644
+index c260219aee6ba1cf017006cd0d731340d9c9a943..e4ebc761a0d4d7a5ad0952ac86360ef3de2bed33 100644
 --- a/include/fpu/softfloat.h
 +++ b/include/fpu/softfloat.h
-@@ -95,6 +95,35 @@ typedef enum {
+@@ -95,6 +95,36 @@ typedef enum {
  
  #include "fpu/softfloat-types.h"
  #include "fpu/softfloat-helpers.h"
@@ -43,7 +43,8 @@ index c260219aee6ba1cf017006cd0d731340d9c9a943..9abd61ef4c9dcba6bf3da3e9c3130294
 +/*
 + * For code that does arithmetic on the host FPU without calling softfloat:
 + * the first 32 bits w of a float_status allow it if (w & *mask) == *value,
-+ * i.e. inexact is already set, rounding is to nearest even and neither
++ * i.e. inexact is already set (such code, unlike softfloat.c, has no
++ * exactness test to raise it), rounding is to nearest even and neither
 + * inputs nor results are flushed.  Results that raise another flag are up
 + * to the caller.
 + */
