@@ -37,7 +37,7 @@ public class Main extends Activity {
         Log.i(TAG, "before " + names(CACHE.list()));
         TreeSet<String> vars = new TreeSet<>();
         for (String k : System.getenv().keySet()) {
-            if (k.contains("CACHE") || k.equals("HOME")) vars.add(k);
+            if (k.contains("CACHE") || k.equals("HOME")) vars.add(k + "=" + System.getenv(k));
         }
         Log.i(TAG, "env " + names(vars.toArray(new String[0])));
         Log.i(TAG, "pixel " + draw());

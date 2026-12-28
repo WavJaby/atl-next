@@ -4,7 +4,7 @@
 //! - start 1: both find their cache dir empty and load nothing from it: `two` comes after `one` stored the same program, so a shared cache would answer it;
 //! - start 2: each loads the program from the cache (Mesa's own `cache_info` line), and finds only its own marker file beside it;
 //! - host side: each package's dir ([`atl_data_root::xdg_cache_dir`]) holds its own marker and no other;
-//! - the app's environment names no cache and no home, as on a device.
+//! - the app's environment names one cache, the app's own ([`DATA_XDG_CACHE`], which fontconfig finds no other way), never the desktop's, and no home, as on a device.
 //!
 //! [`RENDER_ENV`]: the software driver, on every host: WSL's d3d12 driver stores next to nothing. It is the test environment's choice, the product sets none of it.
 //! `--break-empty-cache` empties both dirs between the starts (a cache that does not last): start 2's checks must fail.
@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
+use atl_android_paths::DATA_XDG_CACHE;
 use atl_layout::Layout;
 
 use crate::atld_run::{Package, Run, Runtime};
@@ -51,7 +52,8 @@ const RENDER_ENV: [&str; 2] = ["GALLIUM_DRIVER=llvmpipe", "MESA_GLSL=cache_info"
 const TAG: &str = "AtlShaderCache: ";
 /// Main.java `draw`: the uniform swizzled to bgra.
 const PIXEL: &str = "AtlShaderCache: pixel 192,128,64,255";
-const NO_VARS: &str = "AtlShaderCache: env -";
+/// Main.java prints every cache or home variable with its value; atld sets this one, with [`DATA_XDG_CACHE`].
+const CACHE_VAR: &str = "AtlShaderCache: env XDG_CACHE_HOME=";
 const EMPTY: &str = "AtlShaderCache: before -";
 const DONE: &str = "AtlShaderCache: done";
 /// Mesa src/compiler/glsl/shader_cache.cpp, `MESA_GLSL=cache_info`: a program found in the disk cache. Its `putting ... in cache` lines prove nothing: they come with the cache disabled too.
@@ -116,8 +118,9 @@ fn judge(first: bool, name: &'static str, log: &str) -> Vec<(String, bool)> {
     let mut rows = vec![
         ("draws the program", log.contains(PIXEL)),
         (
-            "has no cache or home variable",
-            log.lines().any(|l| l.ends_with(NO_VARS)),
+            "names its own cache home and no other cache or home",
+            log.lines()
+                .any(|l| l.ends_with(&format!("{CACHE_VAR}{DATA_XDG_CACHE}"))),
         ),
     ];
     if first {
@@ -277,7 +280,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 mod tests {
     use super::*;
 
-    const COLD: &str = "I AtlShaderCache: before -\nI AtlShaderCache: env -\nI AtlShaderCache: pixel 192,128,64,255\n";
+    const COLD: &str = "I AtlShaderCache: before -\nI AtlShaderCache: env XDG_CACHE_HOME=/data/.cache\nI AtlShaderCache: pixel 192,128,64,255\n";
 
     fn failed(first: bool, name: &'static str, log: &str) -> usize {
         judge(first, name, log).iter().filter(|(_, ok)| !ok).count()
@@ -296,15 +299,21 @@ mod tests {
         assert_eq!(failed(true, "one", &warm), 2);
     }
 
-    /// `one`'s marker or a hit in `two`'s first start is a shared cache; a variable is a changed environment.
+    /// `one`'s marker or a hit in `two`'s first start is a shared cache; another cache home, a second variable or none is a changed environment.
     #[test]
     fn another_packages_entries_and_a_variable_are_seen() {
         let shared = COLD.replace("before -", "before com.example.atlshadercache.one");
         assert_eq!(failed(true, "two", &format!("{shared}{HIT}: ab\n")), 2);
         assert_eq!(seen_markers(&shared), ["one"]);
-        assert_eq!(
-            failed(true, "one", &COLD.replace("env -", "env XDG_CACHE_HOME")),
-            1
-        );
+        for env in [
+            "XDG_CACHE_HOME=/home/u/.cache",
+            "HOME=/data XDG_CACHE_HOME=/data/.cache",
+            "MESA_SHADER_CACHE_DIR=/data/.cache XDG_CACHE_HOME=/data/.cache",
+            "XDG_CACHE_HOME=/data/.cache XDG_CACHE_HOME_2=/x",
+            "-",
+        ] {
+            let log = COLD.replace("XDG_CACHE_HOME=/data/.cache", env);
+            assert_eq!(failed(true, "one", &log), 1, "{env}");
+        }
     }
 }
