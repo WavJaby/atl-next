@@ -581,6 +581,7 @@ public class ParcelTruth {
         // the absolute-volume seam (IAudioService.registerDeviceVolumeDispatcherForAbsoluteVolume, IAudioDeviceVolumeDispatcher): the device with and without a name, the stream volume set and unset
         check("AudioDeviceAttributes", new AudioDeviceAttributes(AudioDeviceAttributes.ROLE_OUTPUT, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, "atl:app", "atl app", new ArrayList<>(), new ArrayList<>()), AudioDeviceAttributes.CREATOR);
         check("AudioDeviceAttributes:short", new AudioDeviceAttributes(AudioDeviceAttributes.ROLE_OUTPUT, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, ""), AudioDeviceAttributes.CREATOR);
+        mediaSessionCases();
         check("VolumeInfo", new VolumeInfo.Builder(AudioManager.STREAM_MUSIC).setMuted(true).setVolumeIndex(9).setMinVolumeIndex(0).setMaxVolumeIndex(15).build(), VolumeInfo.CREATOR);
         check("VolumeInfo:unset", new VolumeInfo.Builder(AudioManager.STREAM_MUSIC).build(), VolumeInfo.CREATOR);
         // IBatteryPropertiesRegistrar.getProperty's out value (atl-services battery.rs): both fields set, and the string left null as every numeric property leaves it
@@ -2336,6 +2337,50 @@ public class ParcelTruth {
                 .build();
         check("WifiInfo", info, android.net.wifi.WifiInfo.CREATOR);
         check("WifiInfo:redacted", info.makeCopy(1L | 2L | 4L), android.net.wifi.WifiInfo.CREATOR);
+    }
+
+    /** The media_session parcelables (media_session.rs): queue item and playback state keep their ranges as they came, so the cases carry spans, a custom action, an error text and extras. */
+    static void mediaSessionCases() {
+        android.os.Bundle extras = new android.os.Bundle();
+        extras.putString("k", "v");
+        android.text.SpannableString spanned = new android.text.SpannableString("title");
+        spanned.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, 2, 0);
+        android.os.Parcel token = android.os.Parcel.obtain();
+        token.writeInt(10042);
+        token.writeStrongBinder(new android.os.Binder());
+        token.setDataPosition(0);
+        checkToken("MediaSession.Token", android.media.session.MediaSession.Token.CREATOR.createFromParcel(token));
+        token.recycle();
+        android.media.MediaDescription description = new android.media.MediaDescription.Builder().setMediaId("m").setTitle(spanned).setSubtitle("s")
+                .setIconUri(android.net.Uri.parse("content://a/icon")).setExtras(extras).setMediaUri(android.net.Uri.parse("https://a/b")).build();
+        check("MediaSession.QueueItem", new android.media.session.MediaSession.QueueItem(description, 5), android.media.session.MediaSession.QueueItem.CREATOR);
+        android.media.session.PlaybackState state = new android.media.session.PlaybackState.Builder()
+                .setState(android.media.session.PlaybackState.STATE_PLAYING, 1234, 1.5f, 99).setBufferedPosition(2000).setActions(7).setActiveQueueItemId(5)
+                .addCustomAction(new android.media.session.PlaybackState.CustomAction.Builder("a", spanned, 1).setExtras(extras).build())
+                .setErrorMessage(spanned).setExtras(extras).build();
+        check("PlaybackState", state, android.media.session.PlaybackState.CREATOR);
+        check("MediaController.PlaybackInfo", new android.media.session.MediaController.PlaybackInfo(2, 2, 10, 4,
+                new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build(), "vol"), android.media.session.MediaController.PlaybackInfo.CREATOR);
+        check("MediaMetadata", new android.media.MediaMetadata.Builder().putString(android.media.MediaMetadata.METADATA_KEY_TITLE, "t").putLong(android.media.MediaMetadata.METADATA_KEY_DURATION, 9).build(), android.media.MediaMetadata.CREATOR);
+        check("Rating", android.media.Rating.newStarRating(android.media.Rating.RATING_5_STARS, 3f), android.media.Rating.CREATOR);
+        check("KeyEvent", new android.view.KeyEvent(10, 20, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 1), android.view.KeyEvent.CREATOR);
+    }
+
+    /// A token holds its controller binder, so Parcel.marshall refuses it: both Parcels keep their objects.
+    static void checkToken(String name, android.media.session.MediaSession.Token sent) {
+        Parcel in = written(sent);
+        Parcel out = Parcel.obtain();
+        if (roundTripParcel("android.media.session.MediaSession$Token", in, out) != 0) {
+            result(false, name, "rust: " + lastError());
+            return;
+        }
+        boolean consumed = out.dataSize() == in.dataSize();
+        out.setDataPosition(0);
+        android.media.session.MediaSession.Token back = android.media.session.MediaSession.Token.CREATOR.createFromParcel(out);
+        boolean ok = consumed && back.equals(sent);
+        result(ok, name, ok ? "uid and controller binder survived java -> rust -> java" : "uid " + back.getUid() + ", sizes " + in.dataSize() + "/" + out.dataSize());
+        in.recycle();
+        out.recycle();
     }
 
     static void check(String name, Parcelable p, Parcelable.Creator<?> creator) {

@@ -110,6 +110,14 @@ impl<P> Players<P> {
         self.live.iter().map(|(&piid, p)| (piid, p))
     }
 
+    /// (piid, uid) of every started player.
+    pub fn started(&self) -> Vec<(i32, u32)> {
+        self.iter()
+            .filter(|(_, p)| p.state == STATE_STARTED)
+            .map(|(piid, p)| (piid, p.uid))
+            .collect()
+    }
+
     /// playerAttributes -> AudioPlaybackConfiguration.handleAudioAttributesEvent: the content type the duck policy reads. Returns what the call found.
     pub fn set_content_type(&mut self, piid: i32, uid: u32, content_type: i32) -> Access {
         let access = self.access(piid, uid);

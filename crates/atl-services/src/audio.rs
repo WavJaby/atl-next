@@ -253,49 +253,56 @@ impl Enforcer for PlayerEnforcer {
     }
 }
 
-struct AudioService {
-    permissions: Arc<Permissions>,
-    players: SharedPlayers,
-    volumes: Mutex<VolumeState>,
+/// The apps' stream volumes with what a write owes (broadcasts, device, volume listeners): shared with the media_session service, whose sessions move their owner's volume.
+pub struct VolumeControl {
+    state: Mutex<VolumeState>,
     broadcast: Broadcast,
-    /// AppOps' policy: the hardening check reads TAKE_AUDIO_FOCUS through it (noteOperation's path)
-    appops: AppOps,
-    focus: Arc<Mutex<FocusStack>>,
     /// The app processes' volume listeners, told of each write (volume_listeners).
     listeners: Shared,
 }
 
-/// The players and a focus stack whose enforcer ducks them.
-fn players_and_focus() -> (SharedPlayers, Arc<Mutex<FocusStack>>) {
-    let players = SharedPlayers::default();
-    let enforcer = PlayerEnforcer(Arc::clone(&players));
-    let focus = Arc::new(Mutex::new(FocusStack::new(Box::new(enforcer))));
-    (players, focus)
-}
-
-impl AudioService {
-    fn players(&self) -> MutexGuard<'_, PlayerState> {
-        lock_players(&self.players)
+impl VolumeControl {
+    /// `broadcast` delivers the volume broadcasts to one uid.
+    pub fn new(broadcast: Broadcast, listeners: Shared) -> Self {
+        VolumeControl {
+            state: Mutex::new(VolumeState::default()),
+            broadcast,
+            listeners,
+        }
     }
 
-    fn volumes(&self) -> MutexGuard<'_, VolumeState> {
+    fn lock(&self) -> MutexGuard<'_, VolumeState> {
         // a poisoned table still holds plain indices
-        self.volumes.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn focus(&self) -> MutexGuard<'_, FocusStack> {
-        // a poisoned stack still holds plain owners
-        self.focus.lock().unwrap_or_else(|e| e.into_inner())
+    /// (max, index) of `uid`'s `stream`; zeros for a stream that does not exist.
+    pub(crate) fn max_and_index(&self, uid: u32, stream: i32) -> (i32, i32) {
+        let mut st = self.lock();
+        let v = st.volumes.of(uid);
+        (v.max(stream).unwrap_or(0), v.volume(stream).unwrap_or(0))
     }
 
-    /// The calling uid's volume of `stream`, read by `f`.
-    fn read<T>(
-        &self,
-        stream: i32,
-        f: impl FnOnce(&crate::volume::Volumes, i32) -> Result<T, BadStream>,
-    ) -> binder::Result<T> {
-        let uid = ThreadState::get_calling_uid();
-        f(self.volumes().volumes.of(uid), stream).map_err(bad_stream)
+    /// setStreamVolume on `uid`'s volumes; a bad stream is counted.
+    pub(crate) fn set_for(&self, uid: u32, stream: i32, index: i32, flags: i32) {
+        let written = self.lock().volumes.set(uid, stream, index, flags);
+        let Ok((changes, dispatch)) = written else {
+            atl_diag::refused(INTERFACE, "session volume (bad stream)");
+            return;
+        };
+        self.changed(uid, &changes, dispatch);
+        volume_listeners::commit(&self.listeners, uid, stream, flags, &changes);
+    }
+
+    /// adjustStreamVolume on `uid`'s volumes; a bad stream or direction is counted (AOSP logs it).
+    pub(crate) fn adjust_for(&self, uid: u32, stream: i32, direction: i32, flags: i32) {
+        let written = self.lock().volumes.adjust(uid, stream, direction, flags);
+        let Ok(Some((changes, dispatch))) = written else {
+            atl_diag::refused(INTERFACE, "session volume (bad stream or direction)");
+            return;
+        };
+        self.changed(uid, &changes, dispatch);
+        volume_listeners::commit(&self.listeners, uid, stream, flags, &changes);
     }
 
     /// After a change of `uid`'s volumes (taken under the lock, sent outside it): its broadcasts to `uid`, then what it owes the device.
@@ -315,7 +322,7 @@ impl AudioService {
             return;
         };
         let target = self
-            .volumes()
+            .lock()
             .dispatchers
             .get(&uid)
             .map(|r| (r.dispatcher.clone(), r.device.clone()));
@@ -347,6 +354,62 @@ impl AudioService {
                 )
             }
         };
+    }
+}
+
+/// The started players, (piid, uid) each, after a change (AudioPlaybackCallback).
+pub type PlaybackObserver = Arc<dyn Fn(&[(i32, u32)]) + Send + Sync>;
+
+struct AudioService {
+    permissions: Arc<Permissions>,
+    players: SharedPlayers,
+    app: Arc<VolumeControl>,
+    playback: PlaybackObserver,
+    /// AppOps' policy: the hardening check reads TAKE_AUDIO_FOCUS through it (noteOperation's path)
+    appops: AppOps,
+    focus: Arc<Mutex<FocusStack>>,
+}
+
+/// The players and a focus stack whose enforcer ducks them.
+fn players_and_focus() -> (SharedPlayers, Arc<Mutex<FocusStack>>) {
+    let players = SharedPlayers::default();
+    let enforcer = PlayerEnforcer(Arc::clone(&players));
+    let focus = Arc::new(Mutex::new(FocusStack::new(Box::new(enforcer))));
+    (players, focus)
+}
+
+impl AudioService {
+    fn players(&self) -> MutexGuard<'_, PlayerState> {
+        lock_players(&self.players)
+    }
+
+    fn volumes(&self) -> MutexGuard<'_, VolumeState> {
+        self.app.lock()
+    }
+
+    /// Tells the observer which players are started, outside the players lock.
+    fn report_playback(&self) {
+        let started = self.players().players.started();
+        (self.playback)(&started);
+    }
+
+    fn focus(&self) -> MutexGuard<'_, FocusStack> {
+        // a poisoned stack still holds plain owners
+        self.focus.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The calling uid's volume of `stream`, read by `f`.
+    fn read<T>(
+        &self,
+        stream: i32,
+        f: impl FnOnce(&crate::volume::Volumes, i32) -> Result<T, BadStream>,
+    ) -> binder::Result<T> {
+        let uid = ThreadState::get_calling_uid();
+        f(self.volumes().volumes.of(uid), stream).map_err(bad_stream)
+    }
+
+    fn changed(&self, uid: u32, changes: &Changes, dispatch: Dispatch) {
+        self.app.changed(uid, changes, dispatch);
     }
 }
 
@@ -588,7 +651,7 @@ impl IAudioService for AudioService {
             .set(uid, stream, index, flags)
             .map_err(bad_stream)?;
         self.changed(uid, &changes, dispatch);
-        volume_listeners::commit(&self.listeners, uid, stream, flags, &changes);
+        volume_listeners::commit(&self.app.listeners, uid, stream, flags, &changes);
         Ok(())
     }
 
@@ -614,7 +677,7 @@ impl IAudioService for AudioService {
             ));
         };
         self.changed(uid, &changes, dispatch);
-        volume_listeners::commit(&self.listeners, uid, stream, flags, &changes);
+        volume_listeners::commit(&self.app.listeners, uid, stream, flags, &changes);
         Ok(())
     }
 
@@ -882,6 +945,8 @@ impl IAudioService for AudioService {
             ducking.check_duck(piid, players, &mut apply_shaper);
         }
         count_player_call("playerEvent", access);
+        drop(st);
+        self.report_playback();
         Ok(())
     }
 
@@ -909,28 +974,29 @@ impl IAudioService for AudioService {
             st.ducking.remove_released(piid, gone.uid);
         }
         count_player_call("releasePlayer", access);
+        drop(st);
+        self.report_playback();
         Ok(())
     }
 }
 
-/// The service's binder, for `addService`. `broadcast` delivers the volume broadcasts to one uid. `packages` and `uids` are the AppOps policy's, the same ones the appops service reads.
+/// The service's binder, for `addService`. `packages` and `uids` are the AppOps policy's, the same ones the appops service reads.
 pub fn new_binder(
     permissions: Arc<Permissions>,
-    broadcast: Broadcast,
+    app: Arc<VolumeControl>,
     packages: Arc<PackageTable>,
     uids: UidViews,
-    listeners: Shared,
+    playback: PlaybackObserver,
 ) -> SpIBinder {
     let appops = AppOps::new(Arc::clone(&permissions), packages, uids);
     let (players, focus) = players_and_focus();
     let service = AudioService {
         permissions,
         players,
-        volumes: Mutex::new(VolumeState::default()),
-        broadcast,
+        app,
+        playback,
         appops,
         focus,
-        listeners,
     };
     BnAudioService::new_binder(service, BinderFeatures::default()).as_binder()
 }
@@ -960,10 +1026,12 @@ mod tests {
             appops: AppOps::new(Arc::clone(&permissions), table, uids),
             permissions,
             players,
-            volumes: Mutex::new(VolumeState::default()),
-            broadcast: Arc::new(|_, _| {}),
+            app: Arc::new(VolumeControl::new(
+                Arc::new(|_, _| {}),
+                volume_listeners::shared(),
+            )),
+            playback: Arc::new(|_| {}),
             focus,
-            listeners: volume_listeners::shared(),
         }
     }
 

@@ -186,6 +186,8 @@ const INPUT: &str = "input";
 const INPUT_METHOD: &str = "input_method";
 /// ContentResolver.CONTENT_SERVICE_NAME (ContentResolver.java:3925).
 const CONTENT: &str = "content";
+/// Context.MEDIA_SESSION_SERVICE.
+const MEDIA_SESSION: &str = "media_session";
 /// Context.AUDIO_SERVICE.
 const AUDIO: &str = "audio";
 /// Context.USER_SERVICE.
@@ -728,16 +730,30 @@ fn main() -> Result<()> {
     let volume_broadcasts = activity.clone();
     // the app processes' volume listeners: AudioService tells each of a write (volume_listeners), the registry takes them in
     let volume_listeners = atl_services::volume_listeners::shared();
+    // the apps volumes are shared by the audio service and the media_session service, which hears which players are started
+    let app_volumes = Arc::new(atl_services::audio::VolumeControl::new(
+        Arc::new(move |uid, intent| {
+            volume_broadcasts.broadcast_registered(intent, Some(uid));
+        }),
+        Arc::clone(&volume_listeners),
+    ));
+    let media_sessions = atl_services::media_session::MediaSessions::new(
+        Arc::clone(&permissions),
+        Arc::clone(&table),
+        Arc::clone(&app_volumes),
+    );
+    if !a.omit_service.iter().any(|s| s == MEDIA_SESSION) {
+        binder::add_service(MEDIA_SESSION, media_sessions.binder())
+            .context("addService media_session")?;
+    }
     binder::add_service(
         AUDIO,
         atl_services::audio::new_binder(
             Arc::clone(&permissions),
-            Arc::new(move |uid, intent| {
-                volume_broadcasts.broadcast_registered(intent, Some(uid));
-            }),
+            app_volumes,
             Arc::clone(&table),
             Arc::clone(&uid_views),
-            Arc::clone(&volume_listeners),
+            Arc::new(move |started| media_sessions.playback_changed(started)),
         ),
     )
     .context("addService audio")?;

@@ -1403,6 +1403,7 @@ public class Main extends Activity {
         Log.i("AtlTest", "sysanswers: " + sysAnswers());
         Log.i("AtlTest", "settings: " + settings());
         Log.i("AtlTest", "features: " + features());
+        Log.i("AtlTest", "media_session: " + mediaSession());
         Log.i("AtlTest", "aconfig: " + aconfig());
         Log.i("AtlTest", "sdkext: r="+ android.os.ext.SdkExtensions.getExtensionVersion(android.os.Build.VERSION_CODES.R)
                 + " ad_services=" + android.os.ext.SdkExtensions.getExtensionVersion(android.os.ext.SdkExtensions.AD_SERVICES));
@@ -3723,6 +3724,67 @@ public class Main extends Activity {
         }
         return "dumpImprovements=" + android.provider.flags.Flags.dumpImprovements() + " storage=" + stored
                 + " accessor=" + (android.provider.flags.Flags.class.getClassLoader() == Main.class.getClassLoader() ? "app" : "boot");
+    }
+
+    /** A player's use of MediaSession: state and metadata through a controller made from the token, transport controls and a media button back to the session, release. Callbacks arrive on their own thread, awaited 5 s each. */
+    private String mediaSession() {
+        android.os.HandlerThread thread = new android.os.HandlerThread("atl-media-session");
+        thread.start();
+        try {
+            android.os.Handler handler = new android.os.Handler(thread.getLooper());
+            final java.util.concurrent.LinkedBlockingQueue<String> app = new java.util.concurrent.LinkedBlockingQueue<>();
+            final java.util.concurrent.LinkedBlockingQueue<String> seen = new java.util.concurrent.LinkedBlockingQueue<>();
+            android.media.session.MediaSession session = new android.media.session.MediaSession(this, "atl");
+            session.setCallback(new android.media.session.MediaSession.Callback() {
+                @Override public void onPlay() { app.add("play"); }
+                @Override public void onPause() { app.add("pause"); }
+            }, handler);
+            android.media.session.MediaController controller = new android.media.session.MediaController(this, session.getSessionToken());
+            controller.registerCallback(new android.media.session.MediaController.Callback() {
+                @Override public void onMetadataChanged(android.media.MediaMetadata m) { seen.add("title=" + m.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)); }
+                @Override public void onPlaybackStateChanged(android.media.session.PlaybackState s) { seen.add("state=" + s.getState()); }
+                @Override public void onQueueChanged(java.util.List<android.media.session.MediaSession.QueueItem> q) { seen.add("queue=" + q.size()); }
+                @Override public void onSessionDestroyed() { seen.add("destroyed"); }
+            }, handler);
+            session.setMetadata(new android.media.MediaMetadata.Builder().putString(android.media.MediaMetadata.METADATA_KEY_TITLE, "atl").build());
+            session.setPlaybackState(new android.media.session.PlaybackState.Builder()
+                    .setActions(android.media.session.PlaybackState.ACTION_PLAY | android.media.session.PlaybackState.ACTION_PAUSE)
+                    .setState(android.media.session.PlaybackState.STATE_PAUSED, 1000, 1f).build());
+            java.util.List<android.media.session.MediaSession.QueueItem> queue = new java.util.ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                queue.add(new android.media.session.MediaSession.QueueItem(new android.media.MediaDescription.Builder().setMediaId("m" + i).setTitle("t" + i).build(), i));
+            }
+            session.setQueue(queue);
+            session.setActive(true);
+            String callbacks = next(seen) + "," + next(seen) + "," + next(seen);
+            controller.getTransportControls().play();
+            String play = next(app);
+            controller.getTransportControls().pause();
+            String pause = next(app);
+            controller.dispatchMediaButtonEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY));
+            String button = next(app);
+            String read = controller.getPlaybackState().getState() + "@" + controller.getPlaybackState().getPosition()
+                    + " items=" + controller.getQueue().size() + " type=" + controller.getPlaybackInfo().getPlaybackType()
+                    + " volume=" + (controller.getPlaybackInfo().getMaxVolume() > 0) + " tag=" + controller.getTag();
+            android.media.session.MediaSessionManager manager = getSystemService(android.media.session.MediaSessionManager.class);
+            String others;
+            try {
+                others = "size " + manager.getActiveSessions(null).size();
+            } catch (SecurityException e) {
+                others = "SecurityException";
+            }
+            session.release();
+            return callbacks + " " + play + "," + pause + "," + button + " " + read + " others=" + others + " end=" + next(seen);
+        } catch (Throwable e) {
+            return "threw " + e.getClass().getSimpleName();
+        } finally {
+            thread.quitSafely();
+        }
+    }
+
+    private static String next(java.util.concurrent.LinkedBlockingQueue<String> events) throws InterruptedException {
+        String event = events.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+        return event == null ? "none" : event;
     }
 
     /**

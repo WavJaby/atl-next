@@ -116,8 +116,16 @@ pub mod android {
     pub mod media {
         pub mod AudioAttributes;
         pub mod AudioDeviceAttributes;
+        pub mod MediaMetadata;
         pub mod PlayerBase_PlayerIdCard;
+        pub mod Rating;
         pub mod VolumeInfo;
+        pub mod session {
+            pub mod MediaController_PlaybackInfo;
+            pub mod MediaSession_QueueItem;
+            pub mod MediaSession_Token;
+            pub mod PlaybackState;
+        }
     }
     pub mod net {
         pub mod LinkProperties;
@@ -165,6 +173,7 @@ pub mod android {
         pub mod InputDevice;
         pub mod InsetsSourceControl_Array;
         pub mod InsetsState;
+        pub mod KeyEvent;
         pub mod PointerIcon;
         pub mod inputmethod {
             pub mod EditorInfo;

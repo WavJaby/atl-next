@@ -333,7 +333,14 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
 /// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
 /// wifi: Main.wifi, WifiManager as an app without location access reads it ([`wifi_want`]; `absent` in the switch-off run).
-const SERVICE_LINES: [(&str, &str, Option<&str>); 53] = [
+const SERVICE_LINES: [(&str, &str, Option<&str>); 54] = [
+    (
+        "media_session",
+        "AtlTest: media_session: ",
+        Some(
+            "title=atl,state=2,queue=2 play,pause,play 2@1000 items=2 type=1 volume=true tag=atl others=SecurityException end=destroyed",
+        ),
+    ),
     (
         "appwidget",
         "AtlTest: appwidget: ",
