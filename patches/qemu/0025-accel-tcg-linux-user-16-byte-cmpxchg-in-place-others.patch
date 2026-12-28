@@ -62,10 +62,10 @@ index 7d779dd51db0f83e7c183b5c30bc2ad5a643badd..7631dcfd65b401169027dc88463c0382
  
  #undef CMPXCHG_HELPER
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
-index 280538898a316109f87efa5b6eba76cc03e6c0cf..53188efd52ae65b611206d63edbe649cb8aa6a8a 100644
+index 4e6c8269d8fd1b6eee3e7b26d552b5a604cb99df..958c20071f539a91d68fea335a791a1c4463507f 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
-@@ -1026,6 +1026,10 @@ static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
+@@ -1037,6 +1037,10 @@ static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
      /* Prepare setjmp context for exception handling. */
      if (unlikely(sigsetjmp(cpu->jmp_env, 0) != 0)) {
          cpu_exec_longjmp_cleanup(cpu);
