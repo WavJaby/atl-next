@@ -1370,6 +1370,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
+        // first: MediaRouter keeps its singleton even when its construction threw, so a later caller sees success
+        Log.i("AtlTest", "media_router: " + mediaRouter());
         Log.i("AtlTest", "nullservices: " + nullServices());
         Log.i("AtlTest", "user: " + userProfile());
         Log.i("AtlTest", "zen: " + zen());
@@ -3724,6 +3726,34 @@ public class Main extends Activity {
         }
         return "dumpImprovements=" + android.provider.flags.Flags.dumpImprovements() + " storage=" + stored
                 + " accessor=" + (android.provider.flags.Flags.class.getClassLoader() == Main.class.getClassLoader() ? "app" : "boot");
+    }
+
+    /** A video player's use of the legacy router: the service constructs, a callback registers and the selected route is the built-in one. */
+    private String mediaRouter() {
+        try {
+            android.media.MediaRouter router = (android.media.MediaRouter) getSystemService(MEDIA_ROUTER_SERVICE);
+            android.media.MediaRouter.SimpleCallback callback = new android.media.MediaRouter.SimpleCallback() {};
+            router.addCallback(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO, callback, android.media.MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN);
+            android.media.MediaRouter.RouteInfo selected = router.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+            String line = "routes=" + router.getRouteCount() + " default=" + (selected == router.getDefaultRoute()) + " types=" + selected.getSupportedTypes();
+            router.removeCallback(callback);
+            return line + " " + mediaRouter2();
+        } catch (Throwable t) {
+            return t.getClass().getName();
+        }
+    }
+
+    /** The same through MediaRouter2: the system route and session, and a route callback registering and unregistering. */
+    private String mediaRouter2() {
+        android.media.MediaRouter2 router = android.media.MediaRouter2.getInstance(this);
+        android.media.MediaRouter2.RouteCallback callback = new android.media.MediaRouter2.RouteCallback() {};
+        router.registerRouteCallback(getMainExecutor(), callback,
+                new android.media.RouteDiscoveryPreference.Builder(java.util.Collections.singletonList(android.media.MediaRoute2Info.FEATURE_LIVE_AUDIO), false).build());
+        android.media.MediaRouter2.RoutingController controller = router.getSystemController();
+        android.media.MediaRoute2Info route = controller.getSelectedRoutes().get(0);
+        String line = "r2 routes=" + router.getRoutes().size() + " selected=" + controller.getSelectedRoutes().size() + " system=" + route.isSystemRoute() + " type=" + route.getType() + " volume=" + (route.getVolumeMax() > 0);
+        router.unregisterRouteCallback(callback);
+        return line;
     }
 
     /** A player's use of MediaSession: state and metadata through a controller made from the token, transport controls and a media button back to the session, release. Callbacks arrive on their own thread, awaited 5 s each. */

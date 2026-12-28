@@ -136,6 +136,7 @@ types = [
     "android.media.IAudioService",
     # the player handle the audio service ducks through (audio.rs, PlaybackActivityMonitor DuckedApp.addDuck)
     "android.media.IPlayer",
+    "android.media.IMediaRouterService", # the media_router service (media_router.rs)
     "android.media.session.ISessionManager", # the media_session service (media_session.rs)
     "android.app.IActivityClientController",
     "android.app.IRequestFinishCallback",

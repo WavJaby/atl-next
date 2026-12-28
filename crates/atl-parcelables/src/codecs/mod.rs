@@ -117,8 +117,11 @@ pub mod android {
         pub mod AudioAttributes;
         pub mod AudioDeviceAttributes;
         pub mod MediaMetadata;
+        pub mod MediaRoute2Info;
         pub mod PlayerBase_PlayerIdCard;
         pub mod Rating;
+        pub mod RouteDiscoveryPreference;
+        pub mod RoutingSessionInfo;
         pub mod VolumeInfo;
         pub mod session {
             pub mod MediaController_PlaybackInfo;

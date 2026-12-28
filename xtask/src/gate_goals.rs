@@ -412,6 +412,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
                 "atl-aidl-stubs-rust",
                 // Conscrypt's JNI library (a boot-jar loadLibrary, bootjni-loads.txt): the java cases reach it; a build dir built `--for parcel` without it failed the gate
                 "libjavacrypto",
+                // the Java driver's LinkProperties reaches it (UnsatisfiedLinkError in a fresh build dir otherwise); `native --for parcel` does not build it
+                "libframework-connectivity-jni",
             ]))
     }),
     // the install tree is composed by the runtime run-apk runs (dist.rs)
