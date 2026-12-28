@@ -464,6 +464,10 @@ __attribute__((noinline)) u64 fx_hc(u64 what) {
 
 // (H) the block goes on behind the svc with a store to address 0: after a nested guest call in the host, the fault must still be the guest's (segv_handler reports D_MARK and skips it).
 __attribute__((noinline)) u64 fx_hc_nest(u64 what) {
+    // an earlier gate leaves a handler of its own installed
+    if (install_segv_handler() != 0) {
+        return 0;
+    }
     register u64 x0 __asm__("x0") = what;
     register u64 x1 __asm__("x1") = 0;
     __asm__ volatile("svc #0x7a10\n"
