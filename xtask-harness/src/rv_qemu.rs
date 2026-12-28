@@ -14,6 +14,7 @@
 //! 6. misaligned (testdata/rv-qemu/tcg_misaligned.c under the same `qemu-aarch64`, once as it is and once with slow_unaligned.c preloaded, which makes hwprobe rate misaligned access slow): loads, stores and page-boundary faults match a byte-wise reference in both, and the generated code tests addresses for alignment only when rated slow.
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
+//! 9. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp of 16 bytes, for which this host stops all other threads, loses no plain 8- or 4-byte store into the same 16 bytes, waits for no thread asleep in a syscall, and ends when its store faults; on all cores, then with more threads than cores (QEMU patch `16-byte cmpxchg in place, others stopped`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -39,6 +40,8 @@ const V_MODELS: [&str; 2] = ["rva23u64,vlen=128", "rva23u64,vlen=256"];
 const UNIT_CRATES: [&str; 2] = ["atl-property-service", "atl-native-bridge"];
 /// The guest of check 5: the translated ISA whose engine the riscv64 gates run.
 const GUEST: &str = "arm64";
+/// Limit of one run of check 9, `timeout` seconds; its two phases take 3 s each.
+const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
 /// SIGILL: how a core without V answers the probe's vsetvli.
 const SIGILL: i32 = 4;
 
@@ -167,6 +170,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     )?;
     let vreg = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_vreg.c")], &work.join("tcg_vreg"))?;
+    let exclusive = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_exclusive.c")], &work.join("tcg_exclusive"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -231,6 +236,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 run.misaligned(model, &engine, &misaligned, &slow_unaligned, &work)?,
             );
             check("vreg-reach", run.vreg_reach(model, &engine, &vreg, &work)?);
+            check("exclusive", run.exclusive(model, &engine, &exclusive)?);
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -584,6 +590,22 @@ impl Runner {
         Ok(vreg_result(&output, &asm))
     }
 
+    fn exclusive(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+    ) -> Result<Result<String, String>> {
+        // a missed wake-up shows as a hang
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
+        let inner = self.command(model, None);
+        cmd.arg(inner.get_program()).args(inner.get_args());
+        cmd.arg(engine).args(["-cpu", "cortex-a76"]).arg(guest);
+        let output = self.output(cmd, "the exclusive check")?;
+        Ok(exclusive_result(&output))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -793,6 +815,16 @@ fn vreg_result(output: &Output, asm: &str) -> Result<String, String> {
     Ok(format!(
         "{insns} guest instructions, {direct} accesses by immediate offset off env, none built in a register"
     ))
+}
+
+/// Check 9: the fixture judges itself; its phase lines hold the counts.
+fn exclusive_result(output: &Output) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    match lines.split_last() {
+        Some((&"exclusive: ok", phases)) if output.status.success() => Ok(phases.join("; ")),
+        _ => Err(format!("{}: {}", output.status, lines.join("; "))),
+    }
 }
 
 /// Check 5: every fixture line `ok`, and the engine's generated code holds V instructions exactly when V=1 (`in_asm` logs the blocks the outer QEMU translates, the inner one's generated code among them).
