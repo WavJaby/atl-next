@@ -22,7 +22,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut server = Server::new(admin);
+    let mut server = match Server::new(admin) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "binderd: epoll: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let result = server.run();
     let mut err = std::io::stderr().lock();
     // not counters: who registered, one line per control connection (a gate counts a uid's lines against its processes)
@@ -48,7 +54,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(err, "binderd: poll: {e}");
+            let _ = writeln!(err, "binderd: wait: {e}");
             ExitCode::FAILURE
         }
     }

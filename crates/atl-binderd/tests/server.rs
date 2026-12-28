@@ -5,6 +5,7 @@
     reason = "test helpers outside #[test] functions; a failure is the test failing"
 )]
 
+use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use atl_binder_wire::proto::{self, Reply, Request, VERSION, WriteReadReply};
 use atl_binder_wire::uapi::*;
 use atl_binder_wire::{Command, CommandWriter, Return, TransactionData, decode_returns};
 use atl_binderd::Reject;
-use atl_binderd::server::{Fault, MAX_QUEUED, Registration, Server, encode_register};
+use atl_binderd::server::{Fault, MAX_QUEUED, Registration, Server, WAIT_EVENTS, encode_register};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
@@ -50,7 +51,7 @@ impl Harness {
     fn start() -> Self {
         let (admin, theirs) = pair();
         let server = std::thread::spawn(move || {
-            let mut s = Server::new(theirs);
+            let mut s = Server::new(theirs).expect("epoll");
             s.run().expect("run");
             s
         });
@@ -513,4 +514,90 @@ fn door_registrations_are_one_row_each_and_answer_a_queued_hello() {
     }
     let s = h.stop();
     assert_eq!(s.registered(), [(4242, 2000, true), (4243, 2000, true)]);
+}
+
+/// Ready connections beyond one epoll wait's buffer (`WAIT_EVENTS` + 16, all with a request queued before the server gets to them) and one flooding connection (100 requests): every one is answered within the deadline, the flood's replies in order.
+#[test]
+fn ready_connections_beyond_the_event_buffer_all_get_a_turn() {
+    const FLOOD: usize = 100;
+    let h = Harness::start();
+    let p = h.process(10001, false);
+    hello(&p);
+    assert_eq!(call(&p, Request::SetMaxThreads(1024)).0, Reply::Status(0));
+    let conns: Vec<OwnedFd> = (0..WAIT_EVENTS + 17).map(|_| thread(&p)).collect();
+    for c in &conns {
+        deadline(c);
+        // write-only EnterLooper clears need_return: no Wake in front of a reply
+        assert_eq!(write_read(c, &[Command::EnterLooper], vec![], 0).status, 0);
+    }
+    let (flood, others) = conns.split_first().expect("the flooder");
+    for c in others {
+        proto::send(c.as_fd(), &Request::Poll.encode(), &[]).unwrap();
+    }
+    for _ in 0..FLOOD {
+        proto::send(flood.as_fd(), &Request::Poll.encode(), &[]).unwrap();
+    }
+    for c in others {
+        assert_eq!(recv(c), Reply::Status(0));
+    }
+    for _ in 0..FLOOD {
+        assert_eq!(recv(flood), Reply::Status(0));
+    }
+    let s = h.stop();
+    assert!(!s.faults().contains_key(&Fault::Overflow));
+}
+
+/// The thread's on-CPU time in ns (`/proc/self/task/<tid>/schedstat`, first field).
+fn schedstat_ns(tid: i32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).unwrap();
+    s.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// Measurement, not a gate: `cargo test --release -p atl-binderd --test server -- --ignored --nocapture round_trip_cost`. One client's `Poll` round trips with N idle thread connections registered: prints the client's µs per round trip and binderd's thread CPU per round trip.
+#[test]
+#[ignore = "measurement: prints, asserts only that binderd stays fault-free"]
+fn round_trip_cost() {
+    const ROUNDS: usize = 20_000;
+    for idle in [10usize, 100, 400] {
+        let (admin, theirs) = pair();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            tid_tx
+                .send(rustix::thread::gettid().as_raw_nonzero().get())
+                .expect("tid");
+            let mut s = Server::new(theirs).expect("epoll");
+            s.run().expect("run");
+            s
+        });
+        let tid = tid_rx.recv().expect("tid");
+        let h = Harness { admin, server };
+        let p = h.process(10001, false);
+        hello(&p);
+        assert_eq!(call(&p, Request::SetMaxThreads(1024)).0, Reply::Status(0));
+        let client = thread(&p);
+        // setupPolling: write-only EnterLooper clears the new thread's need_return, so no Wake interrupts a Poll
+        assert_eq!(
+            write_read(&client, &[Command::EnterLooper], vec![], 0).status,
+            0
+        );
+        let _idle: Vec<OwnedFd> = (0..idle).map(|_| thread(&p)).collect();
+        for _ in 0..100 {
+            assert_eq!(call(&client, Request::Poll).0, Reply::Status(0));
+        }
+        let cpu0 = schedstat_ns(tid);
+        let t0 = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            assert_eq!(call(&client, Request::Poll).0, Reply::Status(0));
+        }
+        let wall = t0.elapsed();
+        let cpu = schedstat_ns(tid) - cpu0;
+        let _ = writeln!(
+            std::io::stdout(),
+            "idle {idle:>3}: {:.2} us per round trip (client wall), binderd {:.2} us CPU per round trip ({ROUNDS} rounds)",
+            wall.as_secs_f64() * 1e6 / ROUNDS as f64,
+            cpu as f64 / 1e3 / ROUNDS as f64,
+        );
+        let s = h.stop();
+        assert!(s.faults().is_empty(), "{:?}", s.faults());
+    }
 }

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! binderd's socket server: the core state machine behind `atl_binder_wire::proto` connections, one thread, `poll(2)` over every connection.
+//! binderd's socket server: the core state machine behind `atl_binder_wire::proto` connections, one thread, one epoll set (level-triggered) over every connection.
 //!
 //! Processes are registered over the admin connection (the broker's; in tests the harness): `register` message = tag + whether it may be the context manager, with the process's control connection as its one fd. binderd exits when the admin connection closes.
 //! Connection EOF: a thread connection = `BINDER_THREAD_EXIT`; the control connection = process death (`Binderd::process_exit`), its thread connections dropped.
 //! Every request binderd refuses at the protocol level is counted (`Fault`), as the core counts its rejections.
 //!
 //! Every peer is untrusted, so no socket call blocks: fragments are received and sent with `MSG_DONTWAIT`, each connection has its own reassembly buffer (`proto::Assembler`, at most `MAX_MESSAGE`) and output queue (at most `MAX_QUEUED` messages).
-//! Per poll round each ready connection first flushes what its socket takes, then reads up to one whole message, which runs through the core synchronously; a connection stopped mid-message or not reading only holds its own buffers.
-//! A connection past its output bound is counted (`Fault::Overflow`) and its process dropped, as if it had crashed (`Server::kill`).
+//! Each connection is registered once (IN); OUT is armed only while its output queue holds a message (`Server::sync_out`), so an idle connection costs nothing per wait.
+//! Per wait round each ready connection first flushes what its socket takes, then reads up to one whole message, which runs through the core synchronously; a connection stopped mid-message or not reading only holds its own buffers.
+//! A wait returns at most `WAIT_EVENTS` events and no connection is starved by a flooding one: epoll's ready list is FIFO and requeues each level-triggered connection it returned behind the ones still waiting,
+//! so a flood gets one message per turn and a connection beyond the buffer is returned by the next wait.
+//! A connection past its output bound is counted (`Fault::Overflow`) and its process dropped, as if it had crashed (`Server::kill`); so is one whose epoll registration the kernel refuses (`Fault::Watch`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -15,7 +18,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 pub use atl_binder_wire::proto::DOOR;
 use atl_binder_wire::proto::{self, Assembler, Reply, Request, VERSION, WriteReadReply};
 use atl_binder_wire::uapi::BINDER_CURRENT_PROTOCOL_VERSION;
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
 use rustix::io::Errno as SysErrno;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
@@ -25,6 +28,13 @@ use crate::{
 
 /// Messages a connection may have queued beyond its socket buffer. A peer has at most one request outstanding (a driver call waits for its reply; the control connection is held under a lock per call; the broker's `register` waits too), so a legitimate backlog is: a stale `Wake` not yet flushed + the reply to its current request + the one `Wake` that request re-arms = 3. More means the peer sends requests without reading replies.
 pub const MAX_QUEUED: usize = 3;
+
+/// Events one epoll wait returns; the ready list keeps the rest for the next wait (module doc).
+pub const WAIT_EVENTS: usize = 64;
+const NO_EVENT: Event = Event {
+    flags: EventFlags::empty(),
+    data: EventData::new_u64(0),
+};
 
 /// Protocol-level refusals, counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,6 +53,8 @@ pub enum Fault {
     BadRegistration,
     /// More than `MAX_QUEUED` replies waiting for a peer that does not read: its process is dropped.
     Overflow,
+    /// The kernel refuses a connection's epoll registration (ENOSPC: max_user_watches; ENOMEM) on add or change: its process is dropped.
+    Watch,
 }
 
 /// One process as the admin side registers it.
@@ -129,9 +141,12 @@ struct Conn {
     kind: Kind,
     rx: Assembler,
     tx: VecDeque<Outgoing>,
+    /// OUT is in the epoll interest (`tx` non-empty, as of the last `sync_out`).
+    out_armed: bool,
 }
 
 pub struct Server {
+    epoll: OwnedFd,
     core: Binderd<OwnedFd>,
     admin: Option<ConnId>,
     conns: BTreeMap<ConnId, Conn>,
@@ -153,8 +168,10 @@ fn errno_of(e: Errno) -> i32 {
 }
 
 impl Server {
-    pub fn new(admin: OwnedFd) -> Self {
+    /// Fails when the kernel refuses the epoll set or the admin connection's registration: the start ends with that error.
+    pub fn new(admin: OwnedFd) -> Result<Self, SysErrno> {
         let mut s = Self {
+            epoll: epoll::create(CreateFlags::CLOEXEC)?,
             core: Binderd::new(),
             admin: None,
             conns: BTreeMap::new(),
@@ -163,8 +180,8 @@ impl Server {
             faults: BTreeMap::new(),
             registered: Vec::new(),
         };
-        s.admin = Some(s.add_conn(admin, Kind::Admin));
-        s
+        s.admin = Some(s.add_conn(admin, Kind::Admin)?);
+        Ok(s)
     }
 
     pub fn core(&self) -> &Binderd<OwnedFd> {
@@ -184,9 +201,11 @@ impl Server {
         *self.faults.entry(f).or_default() += 1;
     }
 
-    fn add_conn(&mut self, fd: OwnedFd, kind: Kind) -> ConnId {
+    /// Registers `fd` with epoll (IN, data = its ConnId) and inserts it. ConnIds are never reused, a refused registration too. Nothing is inserted on error.
+    fn add_conn(&mut self, fd: OwnedFd, kind: Kind) -> Result<ConnId, SysErrno> {
         self.next += 1;
         let id = ConnId(self.next);
+        epoll::add(&self.epoll, &fd, EventData::new_u64(id.0), EventFlags::IN)?;
         if let Kind::Thread { thread, .. } = kind {
             self.by_thread.insert(thread, id);
         }
@@ -197,45 +216,38 @@ impl Server {
                 kind,
                 rx: Assembler::default(),
                 tx: VecDeque::new(),
+                out_armed: false,
             },
         );
-        id
+        Ok(id)
+    }
+
+    /// Removes `id` from the table and from epoll before its fd closes (a dup of the fd would keep the registration). The DEL result is ignored: the fd is closed next, and the kernel drops its registration with it.
+    fn remove_conn(&mut self, id: ConnId) -> Option<Conn> {
+        let c = self.conns.remove(&id)?;
+        let _ = epoll::delete(&self.epoll, &c.fd);
+        Some(c)
     }
 
     /// Runs until the admin connection closes.
     pub fn run(&mut self) -> Result<(), SysErrno> {
+        let mut events = [NO_EVENT; WAIT_EVENTS];
         while self.admin.is_some() {
-            let ids: Vec<ConnId> = self.conns.keys().copied().collect();
-            let ready: Vec<(ConnId, PollFlags)> = {
-                let mut fds: Vec<PollFd<'_>> = ids
-                    .iter()
-                    .map(|id| {
-                        let c = &self.conns[id];
-                        let mut want = PollFlags::IN;
-                        if !c.tx.is_empty() {
-                            want |= PollFlags::OUT;
-                        }
-                        PollFd::new(&c.fd, want)
-                    })
-                    .collect();
-                loop {
-                    match poll(&mut fds, None) {
-                        Ok(_) => break,
-                        Err(SysErrno::INTR) => continue,
-                        Err(e) => return Err(e),
-                    }
+            let n = loop {
+                match epoll::wait(&self.epoll, &mut events[..], None) {
+                    Ok(n) => break n,
+                    Err(SysErrno::INTR) => continue,
+                    Err(e) => return Err(e),
                 }
-                fds.iter()
-                    .zip(&ids)
-                    .filter(|(f, _)| !f.revents().is_empty())
-                    .map(|(f, id)| (*id, f.revents()))
-                    .collect()
             };
-            for (id, ev) in ready {
-                if ev.intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP) {
+            for ev in &events[..n] {
+                // copies: Event is packed on x86_64, its fields are not referenceable
+                let flags = ev.flags;
+                let id = ConnId(ev.data.u64());
+                if flags.intersects(EventFlags::OUT | EventFlags::ERR | EventFlags::HUP) {
                     self.flush(id);
                 }
-                if ev.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) {
+                if flags.intersects(EventFlags::IN | EventFlags::ERR | EventFlags::HUP) {
                     self.receive(id);
                 }
             }
@@ -285,10 +297,10 @@ impl Server {
 
     fn admin_message(&mut self, id: ConnId, msg: &[u8], mut fds: Vec<OwnedFd>) {
         let status = match (decode_register(msg), fds.len()) {
-            (Some(r), 1) => {
-                self.register(fds.remove(0), r);
-                0
-            }
+            (Some(r), 1) => match self.register(fds.remove(0), r) {
+                Ok(()) => 0,
+                Err(e) => -e.raw_os_error(),
+            },
             _ => {
                 self.fault(Fault::BadRegistration);
                 -SysErrno::INVAL.raw_os_error()
@@ -301,7 +313,8 @@ impl Server {
     /// peers outside it read its calling pid as 0 and it reads theirs as 0, as the kernel's task_tgid_nr_ns gives between sibling namespaces; else it is tagged with the host's namespace, seeing and
     /// seen by every host pid (atld's system processes: system_server shares the apps' namespace on a device). The pid inside the sandbox is 0: one process per sandbox, and libbinder never
     /// transacts to a node of its own process, so no peer shares its namespace.
-    pub fn register(&mut self, control: OwnedFd, r: Registration) {
+    /// A refused epoll registration of the control connection is `Fault::Watch` and the error for the admin's answer: the process never existed.
+    pub fn register(&mut self, control: OwnedFd, r: Registration) -> Result<(), SysErrno> {
         let pid_ns = if r.sandboxed {
             PidNs::Sandbox {
                 id: r.host_pid as u64,
@@ -319,8 +332,13 @@ impl Server {
             },
             may_be_context_manager: r.context_manager,
         });
+        if let Err(e) = self.add_conn(control, Kind::Control { proc, hello: false }) {
+            self.core.process_exit(proc);
+            self.fault(Fault::Watch);
+            return Err(e);
+        }
         self.registered.push((r.host_pid, r.uid, r.sandboxed));
-        self.add_conn(control, Kind::Control { proc, hello: false });
+        Ok(())
     }
 
     /// Queues `reply` and sends what the socket takes now; past `MAX_QUEUED` the connection is dropped.
@@ -353,8 +371,35 @@ impl Server {
         self.drop_conn(id);
     }
 
-    /// Sends queued fragments until the socket buffer is full; a send error drops the connection.
+    /// Sends queued fragments until the socket buffer is full, then syncs the OUT interest; a send error drops the connection.
     fn flush(&mut self, id: ConnId) {
+        self.drain(id);
+        self.sync_out(id);
+    }
+
+    /// The one place where the output queue meets epoll's OUT interest: armed while `tx` holds a message, disarmed when it drains. A syscall only on a change; a refused change is `Fault::Watch` and drops the process.
+    fn sync_out(&mut self, id: ConnId) {
+        let Some(c) = self.conns.get_mut(&id) else {
+            return;
+        };
+        let armed = !c.tx.is_empty();
+        if armed == c.out_armed {
+            return;
+        }
+        let flags = if armed {
+            EventFlags::IN | EventFlags::OUT
+        } else {
+            EventFlags::IN
+        };
+        if epoll::modify(&self.epoll, &c.fd, EventData::new_u64(id.0), flags).is_err() {
+            self.fault(Fault::Watch);
+            return self.kill(id);
+        }
+        c.out_armed = armed;
+    }
+
+    /// The send loop behind `flush`.
+    fn drain(&mut self, id: ConnId) {
         loop {
             let Some(Conn { fd, tx, .. }) = self.conns.get_mut(&id) else {
                 return;
@@ -420,16 +465,19 @@ impl Server {
                 );
                 match (pair, self.core.add_thread(proc)) {
                     (Ok((ours, theirs)), Some(thread)) => {
-                        self.add_conn(
-                            ours,
-                            Kind::Thread {
-                                proc,
-                                thread,
-                                poll: false,
-                                wake_outstanding: false,
-                                pending: None,
-                            },
-                        );
+                        let kind = Kind::Thread {
+                            proc,
+                            thread,
+                            poll: false,
+                            wake_outstanding: false,
+                            pending: None,
+                        };
+                        if self.add_conn(ours, kind).is_err() {
+                            // the thread never reaches its process: its control connection's process is dropped
+                            self.core.thread_exit(thread);
+                            self.fault(Fault::Watch);
+                            return self.kill(id);
+                        }
                         return self.send(id, &Reply::Status(0), vec![theirs]);
                     }
                     (Err(e), _) => Reply::Status(-e.raw_os_error()),
@@ -577,7 +625,7 @@ impl Server {
     }
 
     fn drop_conn(&mut self, id: ConnId) {
-        let Some(c) = self.conns.remove(&id) else {
+        let Some(c) = self.remove_conn(id) else {
             return;
         };
         match c.kind {
@@ -597,7 +645,7 @@ impl Server {
                     if let Some(Conn {
                         kind: Kind::Thread { thread, .. },
                         ..
-                    }) = self.conns.remove(&t)
+                    }) = self.remove_conn(t)
                     {
                         self.by_thread.remove(&thread);
                     }
