@@ -25,8 +25,9 @@ mod zygote;
 pub use zygote::{AppProcess, AppSpawn, Zygote, ZygoteSpawn};
 
 pub use seccomp::{
-    NiceTiers, death as seccomp_death, deaths as seccomp_deaths, filter as seccomp_filter,
-    granted_nice, inet_filter as seccomp_inet_filter, newer as seccomp_newer,
+    NiceTiers, THREAD_PRIORITY_BACKGROUND, death as seccomp_death, deaths as seccomp_deaths,
+    filter as seccomp_filter, granted_nice, inet_filter as seccomp_inet_filter,
+    newer as seccomp_newer,
 };
 
 use std::ffi::{OsStr, OsString};
@@ -459,7 +460,8 @@ fn plan_of(
         keep_caps: 0,
         proc: true,
         nice,
-        birth_nice: None,
+        // a web process is never the foreground app's own process
+        birth_nice: web.then_some(THREAD_PRIORITY_BACKGROUND),
         landlock,
         seccomp: Some(seccomp),
         cwd: spawn.cwd.clone(),

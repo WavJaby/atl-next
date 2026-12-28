@@ -418,7 +418,8 @@ fn specialize_common(
             instruction_set
         );
     }
-    set_priority(PROCESS_PRIORITY_DEFAULT);
+    // back to the launch plan's value, which the sandbox set and AOSP's DEFAULT would erase
+    set_priority(request.plan.birth_nice.unwrap_or(PROCESS_PRIORITY_DEFAULT));
     // SAFETY: this thread's env
     if unsafe { jni_call!(env, ExceptionCheck) } != 0 {
         failure(env, "Error calling post fork hooks.");

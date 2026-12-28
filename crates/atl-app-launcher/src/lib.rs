@@ -153,6 +153,8 @@ extern "C" fn on_zygote_init() {
         "{ZYGOTE_INIT_LINE} pid={}",
         std::process::id()
     );
+    // the sandbox set it at the specialization, and nothing has raised a thread of this child yet
+    atl_thread_tier::record_birth_nice();
     // before any app code, so the guest's liblog finds the socket on its first write
     if let Err(e) = logdw::start() {
         let _ = writeln!(

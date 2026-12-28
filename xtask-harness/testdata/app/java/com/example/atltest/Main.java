@@ -87,8 +87,8 @@ public class Main extends Activity {
     }
 
     /**
-     * The priority line (app.rs PRIORITY): on a fresh thread, as Firebase's executor and ART's HandlerThread do, Process.setThreadPriority to BACKGROUND, back to the start value, then FOREGROUND;
-     * `start=<n> background=<ok|throwable>/<nice after> restore=... foreground=...`, each nice read back with Process.getThreadPriority.
+     * The priority line (app.rs PRIORITY): on a fresh thread, as Firebase's executor and ART's HandlerThread do, Process.setThreadPriority to LOWEST, to BACKGROUND, back to the start value, then FOREGROUND;
+     * `start=<n> lowest=<ok|throwable>/<nice after> background=<ok|throwable>/<nice after> restore=... foreground=...`, each nice read back with Process.getThreadPriority.
      */
     private static String priority() {
         final StringBuilder out = new StringBuilder();
@@ -96,8 +96,8 @@ public class Main extends Activity {
             int tid = android.os.Process.myTid();
             int start = android.os.Process.getThreadPriority(tid);
             out.append("start=").append(start);
-            int[] asks = {android.os.Process.THREAD_PRIORITY_BACKGROUND, start, android.os.Process.THREAD_PRIORITY_FOREGROUND};
-            String[] names = {"background", "restore", "foreground"};
+            int[] asks = {android.os.Process.THREAD_PRIORITY_LOWEST, android.os.Process.THREAD_PRIORITY_BACKGROUND, start, android.os.Process.THREAD_PRIORITY_FOREGROUND};
+            String[] names = {"lowest", "background", "restore", "foreground"};
             for (int i = 0; i < asks.length; i++) {
                 String r;
                 try {

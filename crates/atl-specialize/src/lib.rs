@@ -295,7 +295,7 @@ pub struct Plan {
     pub proc: bool,
     /// Raise the soft RLIMIT_NICE to the hard limit (atl-broker `NiceTiers`).
     pub nice: bool,
-    /// The nice the process starts at, set before the seccomp filter (needs `nice`); None: the launcher's. Best effort: a refusal never fails the start.
+    /// The nice the process starts at, set before the seccomp filter; None: the launcher's. Best effort: a refusal never fails the start.
     pub birth_nice: Option<i32>,
     /// Landlock over exactly the plan's paths; off only for a process that confines its own children (the zygote).
     pub landlock: Landlock,

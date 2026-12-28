@@ -2747,6 +2747,7 @@ impl Host {
         let app = AppSpawn {
             uid: req.uid,
             nice_name: name.clone(),
+            background: req.background,
             context: self.app_context(req.uid, name, req.target_sdk, req.privileged)?,
             code_view: Some(code_view::shown(&self.root.data_root)),
             mounts,

@@ -5,11 +5,12 @@
 //! Installer: a measured allow-list like BinderDaemon's ([`arch::INSTALLER_SYSCALLS`]), socket only for AF_UNIX; anything else kills the process.
 //! Both allow-lists add newer.rs's rows (calls newer glibc / Rust std / kernels substitute), each answered Allow or ENOSYS per profile: a hand-written prefix returns ENOSYS before seccompiler's
 //! program runs (seccompiler 0.5 has one match action per filter). A kill is reported by [`death`]: the parent's error names SIGSYS and the audit record, and counts it per profile.
-//! App rule (thread priority, two capability tiers chosen by the host's RLIMIT_NICE hard limit H, [`granted_nice`]): the sandbox raises the soft limit to H (atl_specialize `Plan::nice`) ([`NiceTiers`]), so a nice the kernel then accepts from any
-//! current value (n >= 20 - H, kernel `can_nice`) reaches it and takes effect ("host-nice"); a lower one is answered 0 and changes nothing ("baseline"). getpriority keeps reporting the kernel's real value.
+//! App rule (thread priority, two cases by the host's RLIMIT_NICE hard limit H, [`granted_nice`]; [`NiceTiers`]): the sandbox raises the soft limit to H (atl_specialize `Plan::nice`). H >= 20 ("host-nice"): a nice the kernel accepts from any
+//! current value (n >= 20 - H, kernel `can_nice`) reaches it, a lower one is answered 0 and changes nothing. H < 20 ("background-only"): only [`THREAD_PRIORITY_BACKGROUND`] reaches it, one way. getpriority keeps reporting the kernel's real value.
 //! Condition defended: Android grants every app RLIMIT_NICE 40/40 (init.rc `setrlimit nice 40 40`), so its apps never see setpriority fail on their own threads; Process.setThreadPriority turns EACCES into
 //! SecurityException (android_util_Process.cpp), which kills e.g. Firebase's executor threads and ART's queued-work looper. Hosts grant less (WSL 0, a GameMode host 30). Retires when H >= 40 (the rule then matches nothing).
-//! One static floor, not the kernel's "raising is always allowed": seccomp cannot see the current nice, and a floor keeps lower/restore pairs consistent (both applied, or both ignored).
+//! A static rule, not the kernel's "lowering priority is always allowed": seccomp cannot see the current nice. From a floor every request in range succeeds; below H = 20 a single value does, as long as no thread of the app sits above it
+//! (10 and 19 both passing would make 19 -> 10 an EACCES).
 //! seccomp cannot count: the evidence is the test below and `xtask test app`'s priority row with and without `--no-app-seccomp`, which prints the tier line ([`NiceTiers::describe`]).
 
 mod arch;
@@ -44,23 +45,52 @@ pub fn granted_nice() -> u64 {
         .map_or(FULL_NICE_LIMIT, |h| h.min(FULL_NICE_LIMIT))
 }
 
-/// The app's thread-priority tiers for a hard limit: nice values from `floor` up reach the kernel (allowed from any current nice once soft = hard), lower ones are answered without effect.
+/// android.os.Process THREAD_PRIORITY_BACKGROUND: the nice a non-foreground process is born at, and the one value that reaches the kernel below H = 20.
+pub const THREAD_PRIORITY_BACKGROUND: i32 = 10;
+
+/// Which setpriority values reach the kernel ([`NiceTiers::applies`]); the others are answered without effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NiceTiers {
     pub granted: u64,
-    pub floor: i32,
+    /// The nice the filter's builder runs at, which its apps' foreground threads start from.
+    own: i32,
 }
 
 impl NiceTiers {
-    /// Kernel `can_nice`: nice n needs RLIMIT_NICE >= 20 - n, so the lowest always-allowed nice is 20 - H.
-    pub fn for_limit(granted: u64) -> Self {
-        let granted = granted.min(FULL_NICE_LIMIT);
-        let floor = MAX_NICE + 1 - i32::try_from(granted).expect("capped at 40");
-        NiceTiers { granted, floor }
+    pub fn for_limit(granted: u64, own: i32) -> Self {
+        NiceTiers {
+            granted: granted.min(FULL_NICE_LIMIT),
+            own,
+        }
     }
 
-    /// The rules matching a priority argument whose clamped nice is below the floor (each rule ANDs its conditions, the rules OR); None = no rule (nothing ignored, H = 40).
-    /// The argument is compared as the unsigned low 32 bits: negatives are >= 0x8000_0000, and a value above MAX_NICE clamps to MAX_NICE.
+    /// The tiers of apps started by this process.
+    pub fn host() -> io::Result<Self> {
+        let own = rustix::process::getpriority_process(None)?;
+        Ok(Self::for_limit(granted_nice(), own))
+    }
+
+    /// Kernel `can_nice`: nice n needs RLIMIT_NICE >= 20 - n, so from H = 20 on every nice >= 20 - H is always allowed. None: H < 20, where nothing is.
+    fn floor(self) -> Option<i32> {
+        (self.granted >= 20)
+            .then(|| MAX_NICE + 1 - i32::try_from(self.granted).expect("capped at 40"))
+    }
+
+    /// Whether the background value reaches the kernel below H = 20: not from a thread above it, which would get EACCES.
+    fn background_applies(self) -> bool {
+        self.own <= THREAD_PRIORITY_BACKGROUND
+    }
+
+    /// Whether a request for `nice` reaches the kernel.
+    pub fn applies(self, nice: i32) -> bool {
+        match self.floor() {
+            Some(floor) => nice.clamp(MIN_NICE, MAX_NICE) >= floor,
+            None => nice == THREAD_PRIORITY_BACKGROUND && self.background_applies(),
+        }
+    }
+
+    /// The rules matching a priority argument that does not apply (each rule ANDs its conditions, the rules OR); an empty list matches every call; None = no rule (nothing ignored, H = 40).
+    /// The argument is compared as the unsigned low 32 bits: negatives are >= 0x8000_0000.
     fn ignored(self) -> io::Result<Option<Vec<SeccompRule>>> {
         let cond = |op, v: u64| {
             SeccompCondition::new(PRIORITY_ARG, SeccompCmpArgLen::Dword, op, v)
@@ -68,32 +98,33 @@ impl NiceTiers {
         };
         let rule = |c: Vec<SeccompCondition>| SeccompRule::new(c).map_err(io::Error::other);
         let negative = || cond(SeccompCmpOp::Ge, NEGATIVE);
-        Ok(match self.floor {
-            f if f > MAX_NICE => Some(vec![]),
-            f if f > 0 => Some(vec![
-                rule(vec![negative()?])?,
-                rule(vec![cond(SeccompCmpOp::Lt, u64::from(f.unsigned_abs()))?])?,
-            ]),
-            0 => Some(vec![rule(vec![negative()?])?]),
-            f if f > MIN_NICE => Some(vec![rule(vec![
+        Ok(match self.floor() {
+            None if !self.background_applies() => Some(vec![]),
+            None => Some(vec![rule(vec![cond(
+                SeccompCmpOp::Ne,
+                u64::from(THREAD_PRIORITY_BACKGROUND.unsigned_abs()),
+            )?])?]),
+            Some(0) => Some(vec![rule(vec![negative()?])?]),
+            Some(f) if f > MIN_NICE => Some(vec![rule(vec![
                 negative()?,
                 // two's complement of f as a u32
                 cond(SeccompCmpOp::Lt, u64::from(f.cast_unsigned()))?,
             ])?]),
-            _ => None,
+            Some(_) => None,
         })
     }
 
     /// The tier as one line (the priority row's evidence).
     pub fn describe(self) -> String {
-        let tier = match self.floor {
-            f if f > MAX_NICE => "baseline",
-            f if f <= MIN_NICE => "host-nice",
-            _ => "host-nice+baseline",
+        let (tier, applied) = match self.floor() {
+            None if !self.background_applies() => ("baseline", "none".to_owned()),
+            None => ("background-only", format!("{THREAD_PRIORITY_BACKGROUND}")),
+            Some(f) if f <= MIN_NICE => ("host-nice", "all".to_owned()),
+            Some(f) => ("host-nice+baseline", format!(">={f}")),
         };
         format!(
-            "tier={tier} granted={} kernel-applies-nice>={} lower-answered-without-effect",
-            self.granted, self.floor
+            "tier={tier} granted={} kernel-applies-nice={applied} others-answered-without-effect",
+            self.granted
         )
     }
 }
@@ -112,9 +143,7 @@ pub fn program(profile: Profile, app_inet: bool) -> io::Result<BpfProgram> {
     let net = profile_inet(profile, app_inet);
     match profile {
         // the app's program; a web process runs it without INET (profile_inet). Narrowing to WebKit's own seccomp list is a step still to measure.
-        Profile::App | Profile::WebProcess | Profile::Adb => {
-            app_program(NiceTiers::for_limit(granted_nice()), net)
-        }
+        Profile::App | Profile::WebProcess | Profile::Adb => app_program(NiceTiers::host()?, net),
         Profile::BinderDaemon => binderd_program(),
         Profile::Installer => installer_program(),
     }
@@ -264,7 +293,7 @@ pub fn deaths(profile: Profile) -> u64 {
     DEATHS[profile_index(profile)].load(Ordering::Relaxed)
 }
 
-/// The app filter: [`inet_rules`], then seccompiler's program: setpriority below `tiers`' floor returns 0 (`SECCOMP_RET_ERRNO` with errno 0, the kernel's return value -0), every other call is allowed.
+/// The app filter: [`inet_rules`], then seccompiler's program: setpriority of a value `tiers` does not apply returns 0 (`SECCOMP_RET_ERRNO` with errno 0, the kernel's return value -0), every other call is allowed.
 fn app_program(tiers: NiceTiers, net: bool) -> io::Result<BpfProgram> {
     let rules: BTreeMap<i64, Vec<SeccompRule>> = tiers
         .ignored()?
@@ -386,7 +415,9 @@ mod tests {
     /// The probe runs in a child process: the filter binds the thread that applies it, and the test harness must not be filtered.
     const MODE_ENV: &str = "ATL_SECCOMP_PROBE";
     /// The probe's requests, the app row's sequence (Firebase's executor, ART's HandlerThread): THREAD_PRIORITY_BACKGROUND (10), back to the start value, THREAD_PRIORITY_FOREGROUND (-2).
-    const BACKGROUND: i32 = 10;
+    const BACKGROUND: i32 = THREAD_PRIORITY_BACKGROUND;
+    /// THREAD_PRIORITY_LOWEST: asked before BACKGROUND, which must still succeed.
+    const LOWEST: i32 = 19;
     const FOREGROUND: i32 = -2;
 
     /// Prints one line: the start nice, then per request whether it succeeded (`ok` or `err:<errno>`) and the nice after it. Run as a child with MODE_ENV set; a no-op otherwise.
@@ -424,6 +455,7 @@ mod tests {
         let before = getpriority_process(None).expect("getpriority");
         let mut line = format!("probe: mode={} before={before}", mode.to_string_lossy());
         for (name, nice) in [
+            ("lowest", LOWEST),
             ("background", BACKGROUND),
             ("restore", before),
             ("foreground", FOREGROUND),
@@ -550,17 +582,18 @@ mod tests {
     /// Unfiltered (the break): restoring the start value after BACKGROUND lowers nice, which the kernel refuses with EACCES (`err:13`, the SecurityException's cause) unless the soft limit allows it.
     #[test]
     fn requests_below_the_granted_limit_succeed_without_effect_and_fail_without_the_filter() {
-        let tiers = NiceTiers::for_limit(granted_nice());
+        let tiers = NiceTiers::host().expect("tiers");
         let filtered = run_probe("filtered");
         let mut nice: i32 = filtered["before"].parse().expect("a nice");
         let start = nice;
         for (name, want) in [
+            ("lowest", LOWEST),
             ("background", BACKGROUND),
             ("restore", start),
             ("foreground", FOREGROUND),
         ] {
             assert_eq!(filtered[name], "ok", "{name}: {filtered:?}");
-            if want >= tiers.floor {
+            if tiers.applies(want) {
                 nice = want;
             }
             assert_eq!(
@@ -573,32 +606,43 @@ mod tests {
         let plain = run_probe("plain");
         let soft = getrlimit(Resource::Nice).current.unwrap_or(FULL_NICE_LIMIT);
         let allowed = |n: i32| u64::try_from(MAX_NICE + 1 - n).is_ok_and(|need| soft >= need);
-        let start: i32 = plain["before"].parse().expect("a nice");
-        assert_eq!(plain["background"], "ok");
-        if allowed(start) {
-            assert_eq!(plain["restore"], "ok");
+        assert_eq!(plain["lowest"], "ok");
+        // from LOWEST, BACKGROUND is already a raise
+        if allowed(BACKGROUND) {
+            assert_eq!(plain["background"], "ok");
         } else {
-            assert_eq!(plain["restore"], format!("err:{}", libc::EACCES));
-            assert_eq!(plain["after_restore"], BACKGROUND.to_string());
+            assert_eq!(plain["background"], format!("err:{}", libc::EACCES));
+            assert_eq!(plain["after_background"], LOWEST.to_string());
         }
     }
 
-    /// The floor is kernel `can_nice`'s 20 - H: WSL's 0 ignores every nice, a GameMode host's 30 applies -10..19, Android's 40 (and unlimited, capped) applies all and needs no rule.
+    /// From H = 20 the floor is kernel `can_nice`'s 20 - H (a GameMode host's 30 applies -10..19, Android's 40 all and needs no rule); below, only BACKGROUND, and nothing from a builder above it.
     #[test]
     fn tiers_follow_the_kernel_limit_formula() {
-        assert_eq!(NiceTiers::for_limit(0).floor, 20);
-        assert_eq!(NiceTiers::for_limit(30).floor, -10);
-        assert_eq!(NiceTiers::for_limit(40).floor, -20);
-        assert_eq!(NiceTiers::for_limit(u64::MAX), NiceTiers::for_limit(40));
-        assert!(NiceTiers::for_limit(40).ignored().expect("rules").is_none());
+        let applied = |h, own| {
+            let t = NiceTiers::for_limit(h, own);
+            (-20..=19).filter(|&n| t.applies(n)).collect::<Vec<_>>()
+        };
+        for h in [0, 1, 19] {
+            assert_eq!(applied(h, 0), [10]);
+            assert_eq!(applied(h, 10), [10]);
+            assert!(applied(h, 11).is_empty());
+        }
+        assert_eq!(applied(20, 0), (0..=19).collect::<Vec<_>>());
+        assert_eq!(applied(30, 0), (-10..=19).collect::<Vec<_>>());
+        assert_eq!(applied(40, 0), (-20..=19).collect::<Vec<_>>());
+        assert_eq!(
+            NiceTiers::for_limit(u64::MAX, 0),
+            NiceTiers::for_limit(40, 0)
+        );
         assert!(
-            NiceTiers::for_limit(0)
+            NiceTiers::for_limit(40, 0)
                 .ignored()
                 .expect("rules")
-                .is_some_and(|r| r.is_empty())
+                .is_none()
         );
         for h in [0, 1, 19, 20, 21, 30, 39, 40] {
-            app_program(NiceTiers::for_limit(h), true).expect("a program per limit");
+            app_program(NiceTiers::for_limit(h, 0), true).expect("a program per limit");
         }
     }
 
