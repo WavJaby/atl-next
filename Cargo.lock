@@ -653,6 +653,7 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
+ "yeslogic-fontconfig-sys",
  "zbus",
 ]
 

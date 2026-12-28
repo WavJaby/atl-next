@@ -1248,6 +1248,13 @@ fn app_env_var(s: &str) -> Result<(OsString, OsString), String> {
     }
 }
 
+/// The XDG cache home every app process gets: DATA_XDG_CACHE, the package's writable xdg_cache mount. It is the dir Mesa and GLib already resolve to with no variable set (`<passwd home>/.cache`, home = DATA),
+/// so existing shader caches stay valid; fontconfig's writable cache goes there too, and a first start's font scan is kept for the next start.
+/// Explicit entry only, never a name in atl-broker APP_ENV: the desktop's own cache home is not forwarded.
+fn app_cache_home_env() -> (OsString, OsString) {
+    ("XDG_CACHE_HOME".into(), DATA_XDG_CACHE.into())
+}
+
 /// GTK's renderer variable, which atld sets for the apps only on a display with no GPU path ([`gsk_tier`]).
 const GSK_RENDERER: &str = "GSK_RENDERER";
 
@@ -4343,6 +4350,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             )),
         }
     }
+    app_env.push(app_cache_home_env());
     app_env.extend(a.app_env.iter().cloned());
     log(format_args!("apps' devices {app_devices:?}"));
     let desktop_ro = if a.ui.is_some() {
@@ -5011,6 +5019,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The apps' XDG_CACHE_HOME names the dir their xdg_cache mount is at (DATA_XDG_CACHE), so a library's cache dir stays the one it had with no variable set.
+    #[test]
+    fn app_cache_home_names_the_xdg_cache_mount() {
+        let (key, value) = app_cache_home_env();
+        assert_eq!(key, "XDG_CACHE_HOME");
+        assert_eq!(value, DATA_XDG_CACHE);
+    }
 
     /// Every installer run gets the adaptation switch ahead of its VM options when on (the default), and none when off: exact AOSP.
     #[test]

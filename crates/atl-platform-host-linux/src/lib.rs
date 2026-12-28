@@ -3,7 +3,8 @@
 //! the colour-scheme preference through the settings portal on the session bus (color_scheme.rs, zbus), the memory through /proc/meminfo (memory.rs), the network through the kernel's route tables, resolv.conf and GIO's network monitor, its change events through rtnetlink (network.rs), the UI language from the locale variables (locale.rs), the time zone from `TZ` and `/etc/localtime` (timezone.rs), launcher entries (.desktop + icon, launcher_entries.rs), notifications through the session bus's freedesktop notification service (notifications.rs, zbus), per-app Wayland security contexts (wayland_context.rs), per-app PipeWire security contexts + atld as their permission manager (pipewire_context.rs).
 //! GDK reports logical geometry, the refresh rate in milli-Hz and the panel's size in mm (0: unknown); `Monitor::from_desktop` (atl-platform-types) converts them.
 //! The alarm service's timers through timerfd (alarm_timer.rs): a boot-clock and a wall-clock timer. The clocks are read by [`now`]; the sensor event channel is a socket pair (bit_tube.rs).
-// `unsafe` only in pipewire_context.rs `security_context_create`: the SecurityContext extension has no pipewire-rs / pipewire-sys binding, so its bind + create go through the raw method tables
+// `unsafe` only in pipewire_context.rs `security_context_create` (the SecurityContext extension has no pipewire-rs / pipewire-sys binding, so its bind + create go through the raw method tables)
+// and fontconfig_cache.rs `cache_dirs` (FcConfigGetCacheDirs: no accessor in the safe fontconfig crate)
 #![deny(unsafe_code)]
 
 mod alarm_timer;
@@ -13,6 +14,7 @@ pub mod cgroup_scope;
 mod color_scheme;
 mod data_dir;
 mod device_name;
+mod fontconfig_cache;
 mod fonts;
 mod iio;
 mod launcher_entries;

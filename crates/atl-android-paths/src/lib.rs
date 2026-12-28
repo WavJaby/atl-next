@@ -122,7 +122,8 @@ pub const DATA_SYSTEM: &str = "/data/system";
 pub const DATA_USER: &str = "/data/user";
 /// Device-encrypted user data (`Environment.getDataUserDeDirectory`): `<DATA_USER_DE>/<user>/<package>`.
 pub const DATA_USER_DE: &str = "/data/user_de";
-/// No AOSP path: the XDG cache home a host library derives in an app process, `<passwd home>/.cache` with home = [`DATA`] and no `XDG_CACHE_HOME` or `HOME` set (Mesa disk_cache_os.c, GLib g_get_user_cache_dir).
+/// No AOSP path: the XDG cache home of an app process (atld sets `XDG_CACHE_HOME` to it; its writable mount). It is `<passwd home>/.cache` with home = [`DATA`], the dir Mesa disk_cache_os.c and GLib g_get_user_cache_dir
+/// resolved with no variable set, so their caches are where they were; fontconfig's writable cache is `fontconfig/` under it.
 /// An app on a device cannot list /data (0771 system:system) and finds nothing under this name.
 pub const DATA_XDG_CACHE: &str = "/data/.cache";
 /// keystore2's database dir (keystore2.rc: `/system/bin/keystore2 /data/misc/keystore`), its argv[1].
