@@ -32,6 +32,8 @@ include_dirs = [
     "frameworks/base/keystore/java",
     "frameworks/base/location/java",
     "frameworks/base/media/java",
+    # Session2Token, which ISessionManager names (framework-media-stable-aidl)
+    "packages/modules/Media/apex/aidl/stable",
     "frameworks/base/media/mca/effect/java",
     "frameworks/base/media/mca/filterfw/java",
     "frameworks/base/media/mca/filterpacks/java",
@@ -134,6 +136,7 @@ types = [
     "android.media.IAudioService",
     # the player handle the audio service ducks through (audio.rs, PlaybackActivityMonitor DuckedApp.addDuck)
     "android.media.IPlayer",
+    "android.media.session.ISessionManager", # the media_session service (media_session.rs)
     "android.app.IActivityClientController",
     "android.app.IRequestFinishCallback",
     "com.android.internal.view.IInputMethodManager",

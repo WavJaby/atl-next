@@ -25,6 +25,7 @@ use crate::codecs::android::app::NotificationChannel::NotificationChannel;
 use crate::codecs::android::app::NotificationChannelGroup::NotificationChannelGroup;
 use crate::codecs::android::app::ServiceStartArgs::ServiceStartArgs;
 use crate::codecs::android::app::job::JobInfo::JobInfo;
+use crate::codecs::android::media::session::MediaSession_QueueItem::MediaSession_QueueItem;
 use crate::parcel::*;
 use crate::parts::*;
 use crate::usage_stats::UsageStats;
@@ -111,6 +112,8 @@ elements! {
     PackageInstaller_SessionInfo => "android.content.pm.PackageInstaller$SessionInfo",
     // IUsageStatsManager.queryUsageStats
     UsageStats => "android.app.usage.UsageStats",
+    // ISessionController.getQueue and ISessionControllerCallback.onQueueChanged
+    MediaSession_QueueItem => "android.media.session.MediaSession$QueueItem",
 }
 
 /// AIDL names it raw (`ParceledListSlice`) and typed (`ParceledListSlice<ApplicationStartInfo>`) alike, so the type parameter is only a marker (default `()`, as `opaque!` does for the generic ones): the

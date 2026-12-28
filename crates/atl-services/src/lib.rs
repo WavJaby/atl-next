@@ -50,6 +50,7 @@ pub mod process_control;
 pub mod running_processes;
 pub mod sensor;
 pub mod service_records;
+pub mod session_stack;
 pub mod shared_memory;
 pub mod signing;
 pub mod state_file;
@@ -141,6 +142,8 @@ pub mod locale;
 pub mod location;
 #[cfg(feature = "converter")]
 pub mod lock_settings;
+#[cfg(feature = "converter")]
+pub mod media_session;
 #[cfg(feature = "converter")]
 pub mod netstats;
 #[cfg(feature = "converter")]
