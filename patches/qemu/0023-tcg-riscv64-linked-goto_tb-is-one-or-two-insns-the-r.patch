@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 05:06:33 +0800
+Subject: [PATCH] tcg/riscv64: linked goto_tb is one or two insns, the rest is
+ cold
+
+A goto_tb site was jal|nop, auipc, ld, jalr, followed by the path to
+exit_tb: 28 to 40 bytes in the middle of the hot code, most of them never
+run once the jump is linked.  A target farther than 1MB was reached with
+all four insns, the address coming from a load.
+
+Leave two insns at the site.  In reach: jal.  Farther: auipc+jalr without
+the load.  Everything else moves to the end of the TB.  The second insn
+changes once in the life of the TB, so that threads running the site while
+it is patched never combine halves of two addresses; the comment above
+tcg_out_goto_tb has the states and the argument.  A far jump that is
+linked again to another address goes through the load, out of line.
+
+The move is a pass over the op list in tcg.c, compiled only for backends
+that define TCG_TARGET_COLD_GOTO_TB.  Other hosts generate what they did.
+
+Upstream-Status: Pending
+Patch-Reason: the code a translated block's exits compile to is decided inside the TCG backend; no launcher, loader or environment setting reaches it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: MIT
+ tcg/riscv64/tcg-target.c.inc | 81 +++++++++++++++++++++++++++++++-----
+ tcg/tcg.c                    | 60 ++++++++++++++++++++++++++
+ 2 files changed, 131 insertions(+), 10 deletions(-)
+
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 6f8143fe6396faa3ac2b156cbf88036f97414e93..eb39781d924e8ebdee7cb445290e11e5bf663dfc 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -2006,17 +2006,60 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+     }
+ }
+ 
++/*
++ * A goto_tb site is two insns, patched while other threads run them:
++ *
++ *     site[0]                 site[1]
++ *     jal   x0, target        (not reached)    target within +-1MB
++ *     auipc tmp0, hi          jalr x0, lo(tmp0)    target farther away
++ *     jal   x0, far           (not reached)    likewise, site[1] taken
++ *     jal   x0, reset         (not reached)    not linked
++ *
++ * and, with the unlinked path at the end of the TB:
++ *
++ *     far:   auipc+ld+jalr through tb->jmp_target_addr[]
++ *     reset: the ops between goto_tb and exit_tb
++ *
++ * Each insn is aligned, so fetching it is atomic (Ziccif), but a thread may
++ * run any old site[0] followed by any newer or older site[1]: it can be
++ * preempted between the two, and nothing orders the two fetches.  Therefore
++ * site[1] changes only once in the life of the TB.  It begins as
++ * "jal x0, reset" and becomes the jalr of the first far target.  An auipc
++ * is stored only together with the jalr of the same low part, so that
++ * whatever auipc has run, site[1] either leaves by the unlinked path, which
++ * is always correct, or completes the address that this auipc began.
++ * A later target with another low part goes through "far".
++ */
++#define TCG_TARGET_COLD_GOTO_TB  2
++#define GOTO_TB_FAR_SIZE         12
++
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+-    /* Direct branch will be patched by tb_target_set_jmp_target. */
+-    set_jmp_insn_offset(s, which);
+-    tcg_out32(s, OPC_JAL);
++    tcg_insn_unit *site, *far;
++    bool ok;
++
++    /* The code before is not what runs before the code after. */
++    init_setting_vtype(s);
+ 
+-    /* When branch is out of range, fall through to indirect. */
++    if (!(which & TCG_TARGET_COLD_GOTO_TB)) {
++        set_jmp_insn_offset(s, which);
++        tcg_out32(s, OPC_JAL);
++        tcg_out32(s, OPC_JAL);
++        return;
++    }
++    which &= ~TCG_TARGET_COLD_GOTO_TB;
++
++    far = s->code_ptr;
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_TMP0, TCG_REG_ZERO,
+                get_jmp_target_addr(s, which));
+     tcg_out_opc_imm(s, OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, 0);
++    tcg_debug_assert(tcg_ptr_byte_diff(s->code_ptr, far) == GOTO_TB_FAR_SIZE);
+     set_jmp_reset_offset(s, which);
++
++    /* site[0] is set by tb_reset_jump before the TB is first used. */
++    site = s->code_buf + s->gen_tb->jmp_insn_offset[which] / sizeof(*site);
++    ok = reloc_jimm20(&site[1], tcg_splitwx_to_rx(s->code_ptr));
++    tcg_debug_assert(ok);
+ }
+ 
+ static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
+@@ -2028,15 +2071,33 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw)
+ {
+     uintptr_t addr = tb->jmp_target_addr[n];
+-    ptrdiff_t offset = addr - jmp_rx;
++    tcg_insn_unit *site = (tcg_insn_unit *)jmp_rw;
+     tcg_insn_unit insn = OPC_JAL; /* rd = TCG_REG_ZERO */
+ 
+-    /* Either directly branch, or fall through to indirect branch. */
+-    if (!encode_jimm20(&insn, offset)) {
+-        insn = OPC_NOP;
++    /* See tcg_out_goto_tb.  Calls for one site are serialized. */
++    if (!encode_jimm20(&insn, addr - jmp_rx)) {
++        tcg_insn_unit old = qatomic_read(&site[1]);
++        tcg_insn_unit jalr = 0;
++        int32_t hi = 0, lo;
++
++        if (split_auipc_offset(site, addr, &hi, &lo)) {
++            jalr = encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, lo);
++            if ((old & 0x7f) == OPC_JAL) {
++                qatomic_set(&site[1], jalr);
++                old = jalr;
++            }
++        }
++        if (old == jalr) {
++            insn = encode_u(OPC_AUIPC, TCG_REG_TMP0, hi);
++        } else {
++            uintptr_t far = (uintptr_t)tb->tc.ptr + tb->jmp_reset_offset[n]
++                            - GOTO_TB_FAR_SIZE;
++            bool ok = encode_jimm20(&insn, far - jmp_rx);
++            tcg_debug_assert(ok);
++        }
+     }
+-    qatomic_set((tcg_insn_unit *)jmp_rw, insn);
+-    flush_idcache_range(jmp_rx, jmp_rw, 4);
++    qatomic_set(&site[0], insn);
++    flush_idcache_range(jmp_rx, jmp_rw, 8);
+ }
+ 
+ 
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 1ebd3ce7e6baff156d815832491f404208eb2a9a..a337e41a600187386632385b6e33f8b04bb63739 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -6608,6 +6608,62 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
+ }
+ 
++#ifdef TCG_TARGET_COLD_GOTO_TB
++/*
++ * The unlinked path of a goto_tb, up to and including its exit_tb, runs only
++ * until the jump is linked.  Move it behind everything else in the TB, so
++ * that the linked path does not share cache lines with it.
++ *
++ * The path is a basic block of its own: goto_tb ends the previous one with
++ * all globals synced, and nothing else can enter it.  A second goto_tb op,
++ * with TCG_TARGET_COLD_GOTO_TB set in its argument, marks where it begins;
++ * the backend gets it for every goto_tb, whether or not the path has moved.
++ */
++static void tcg_sink_goto_tb_exits(TCGContext *s)
++{
++    TCGOp *last = QTAILQ_LAST(&s->ops);
++    TCGOp *op = QTAILQ_FIRST(&s->ops);
++
++    while (op) {
++        TCGOp *end, *next, *cold;
++        bool was_last = op == last;
++
++        if (op->opc != INDEX_op_goto_tb) {
++            op = was_last ? NULL : QTAILQ_NEXT(op, link);
++            continue;
++        }
++
++        for (end = op; end != last; ) {
++            end = QTAILQ_NEXT(end, link);
++            if (end->opc == INDEX_op_exit_tb ||
++                end->opc == INDEX_op_set_label ||
++                end->opc == INDEX_op_insn_start) {
++                break;
++            }
++        }
++
++        cold = tcg_op_insert_after(s, op, INDEX_op_goto_tb, 0, 1);
++        cold->args[0] = op->args[0] | TCG_TARGET_COLD_GOTO_TB;
++
++        if (was_last || end == last) {
++            /* Already the end of the TB. */
++            break;
++        }
++        if (end->opc != INDEX_op_exit_tb) {
++            op = end;
++            continue;
++        }
++
++        next = QTAILQ_NEXT(end, link);
++        for (op = cold; op != next; op = cold) {
++            cold = QTAILQ_NEXT(op, link);
++            QTAILQ_REMOVE(&s->ops, op, link);
++            QTAILQ_INSERT_TAIL(&s->ops, op, link);
++        }
++    }
++}
++#endif
++
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ {
+     int i, num_insns;
+@@ -6680,6 +6736,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         }
+     }
+ 
++#ifdef TCG_TARGET_COLD_GOTO_TB
++    tcg_sink_goto_tb_exits(s);
++#endif
++
+     /* Initialize goto_tb jump offsets. */
+     tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
