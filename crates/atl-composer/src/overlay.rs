@@ -192,7 +192,7 @@ fn busiest(engines: &[EngineRate]) -> Option<(f64, &str)> {
 /// The busiest engine of the scope.
 fn gpu_text(gpu: &Gpu) -> String {
     match gpu {
-        Gpu::NoFd => "gpu n/a (no DRM fdinfo)".to_owned(),
+        Gpu::NoFd => "gpu n/a (no GPU device open)".to_owned(),
         Gpu::NoEngines => "gpu n/a (no drm-engine keys)".to_owned(),
         Gpu::Engines(engines) => {
             if engines.iter().any(|e| e.rate == Rate::Refused) {
@@ -791,7 +791,7 @@ mod tests {
         );
         assert_eq!(
             text(&rows, "atld"),
-            "cpu 0.05/4 cores | 30 MiB | vram n/a | gpu n/a (no DRM fdinfo)"
+            "cpu 0.05/4 cores | 30 MiB | vram n/a | gpu n/a (no GPU device open)"
         );
         assert_eq!(
             text(&rows, "all"),
