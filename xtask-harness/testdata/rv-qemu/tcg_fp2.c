@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Guest arm64 program: scalar f32 operations that the engine may translate to the host FPU, against its own softfloat helper.
+// Guest arm64 program: scalar float operations (f32 arithmetic and compare, conversions) that the engine may translate to the host FPU, against its own softfloat helper.
 // The helper runs when the inexact flag is clear or the mode is not the plain one, the host FPU once inexact is set: each case runs both ways, and result bits and FPSR must agree.
 // `tcg_fp2 plain` runs only operands whose results need no helper: the gate checks that no helper runs then.
 
@@ -95,6 +95,171 @@ static uint64_t dead_result(void) {
     return f & FLAGS;
 }
 
+// Compare and conversions: a and b are the source bits (f32, f64 or integer), the result is x6.
+#define RUNX(prime, insn)                                                                              \
+    __asm__ volatile("msr fpsr, xzr\n fmov d0, %2\n fmov d1, %3\n fmov s3, #1.0\n fmov s4, #3.0\n"    \
+                     "msr fpcr, %4\n isb\n" prime insn "\n mrs %1, fpsr\n msr fpcr, xzr\n isb\n mov %0, x6\n" \
+                     : "=&r"(r.bits), "=&r"(r.fpsr)                                                    \
+                     : "r"(a), "r"(b), "r"(fpcr)                                                       \
+                     : "v0", "v1", "v2", "v3", "v4", "x6", "cc")
+struct xres {
+    uint64_t bits, fpsr;
+};
+#define XOP(name, insn)                                                         \
+    static struct xres name(uint64_t a, uint64_t b, uint64_t fpcr, int primed) { \
+        struct xres r;                                                          \
+        if (primed)                                                             \
+            RUNX("fdiv s3, s3, s4\n", insn);                                    \
+        else                                                                    \
+            RUNX("", insn);                                                     \
+        r.fpsr &= FLAGS;                                                        \
+        return r;                                                               \
+    }
+#define TOINT(r)                                                                                                            \
+    XOP(r##s_ws, "fcvt" #r "s w6, s0") XOP(r##u_ws, "fcvt" #r "u w6, s0") XOP(r##s_xs, "fcvt" #r "s x6, s0") XOP(r##u_xs, "fcvt" #r "u x6, s0") \
+    XOP(r##s_wd, "fcvt" #r "s w6, d0") XOP(r##u_wd, "fcvt" #r "u w6, d0") XOP(r##s_xd, "fcvt" #r "s x6, d0") XOP(r##u_xd, "fcvt" #r "u x6, d0")
+TOINT(n) TOINT(p) TOINT(m) TOINT(z) TOINT(a)
+XOP(zs_ss, "fcvtzs s2, s0\n fmov x6, d2")
+XOP(zu_dd, "fcvtzu d2, d0\n fmov x6, d2")
+XOP(cmp_q, "fcmp s0, s1\n mrs x6, nzcv")
+XOP(cmp_e, "fcmpe s0, s1\n mrs x6, nzcv")
+XOP(cmp_0, "fcmp s0, #0.0\n mrs x6, nzcv")
+XOP(ccmp_q, "cmp xzr, xzr\n fccmp s0, s1, #0, eq\n mrs x6, nzcv")
+XOP(ccmp_e, "cmp xzr, xzr\n fccmpe s0, s1, #0, eq\n mrs x6, nzcv")
+XOP(scvtf_w, "scvtf s2, %w2\n fmov x6, d2")
+XOP(ucvtf_w, "ucvtf s2, %w2\n fmov x6, d2")
+XOP(scvtf_x, "scvtf s2, %2\n fmov x6, d2")
+XOP(ucvtf_x, "ucvtf s2, %2\n fmov x6, d2")
+XOP(scvtf_ss, "scvtf s2, s0\n fmov x6, d2")
+XOP(cvt_ds, "fcvt d2, s0\n fmov x6, d2")
+XOP(cvt_sd, "fcvt s2, d0\n fmov x6, d2")
+
+enum { F32, F64, INT };
+typedef struct {
+    const char *name;
+    struct xres (*run)(uint64_t, uint64_t, uint64_t, int);
+    int src;
+} XOps;
+#define E(f, src) {#f, f, src}
+#define TOINTE(r) E(r##s_ws, F32), E(r##u_ws, F32), E(r##s_xs, F32), E(r##u_xs, F32), E(r##s_wd, F64), E(r##u_wd, F64), E(r##s_xd, F64), E(r##u_xd, F64)
+static const XOps XOPS[] = {
+    TOINTE(n), TOINTE(p), TOINTE(m), TOINTE(z), TOINTE(a), E(zs_ss, F32), E(zu_dd, F64),
+    E(cmp_q, F32), E(cmp_e, F32), E(cmp_0, F32), E(ccmp_q, F32), E(ccmp_e, F32),
+    E(scvtf_w, INT), E(ucvtf_w, INT), E(scvtf_x, INT), E(ucvtf_x, INT), E(scvtf_ss, INT), E(cvt_ds, F32), E(cvt_sd, F64),
+};
+
+static void checkx(const XOps *o, uint64_t a, uint64_t b, uint64_t fpcr) {
+    struct xres want = o->run(a, b, fpcr, 0), got = o->run(a, b, fpcr, 1);
+    if (got.bits == want.bits && got.fpsr == (want.fpsr | IXC))
+        return;
+    if (bad++ < 8)
+        printf("%s %llx %llx fpcr %llx: %llx flags %llx, helper %llx flags %llx\n", o->name, (unsigned long long)a, (unsigned long long)b, (unsigned long long)fpcr,
+               (unsigned long long)got.bits, (unsigned long long)got.fpsr, (unsigned long long)want.bits, (unsigned long long)want.fpsr);
+}
+
+static uint64_t f32bits(float f) {
+    uint32_t w;
+    memcpy(&w, &f, 4);
+    return w;
+}
+static uint64_t f64bits(double d) {
+    uint64_t w;
+    memcpy(&w, &d, 8);
+    return w;
+}
+
+// Halves and ties, the ends of int32, uint32, int64 and uint64, and for f64 -> f32 the ends of f32's normal range.
+static const double LIMIT[] = {0.0,          0.25,         0.49999997,   0.5,          0.75,         0.999999999,  1.0,          1.5,           2.5,           3.5,
+                               2147483520.0, 2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, 2147483649.0, 2147483904.0, 4294967040.0,  4294967295.0,  4294967295.5,
+                               4294967296.0, 9223371487098961920.0,      9223372036854775808.0,      18446742974197923840.0,     18446744073709551616.0,      1e30,
+                               0x1p-126,     0x1.fffffep-127,            0x1.ffffffp-127,            0x1.fffffffp-127,           0x1p-127,                    0x1p-149,
+                               0x1p-150,     0x1.fffffep127,             0x1.ffffffp127,             0x1p128,                    0x1.000001p0,                1e308};
+static const uint32_t ODD32[] = {0x00000001, 0x007fffff, 0x7f800000, 0x7f800001, 0x7fa00000, 0x7fc00000, 0x7fc12345, 0x4f000000, 0x5f000000};
+static const uint64_t ODD64[] = {1, 0x000fffffffffffffull, 0x0010000000000000ull, 0x7ff0000000000000ull, 0x7ff0000000000001ull, 0x7ff4000000000000ull, 0x7ff8000000000000ull, 0x7ff8000012345678ull};
+static const uint64_t ODDINT[] = {0, 1, 3, 0x1000001, 0x1000003, 0x7fffffff, 0x80000000u, 0xffffffffu, 0x7fffffffffffffffull, 0x8000000000000000ull, 0x8000008000000001ull, ~0ull, ~0ull - 1};
+#define LEN(a) (sizeof a / sizeof *a)
+
+// The i'th edge operand of a kind, or 0 past the last.
+static int edge(int src, unsigned i, uint64_t *v) {
+    if (src == INT) {
+        if (i >= 2 * LEN(ODDINT))
+            return 0;
+        *v = i & 1 ? -ODDINT[i / 2] : ODDINT[i / 2];
+        return 1;
+    }
+    uint64_t sign = (uint64_t)(i & 1) << (src == F32 ? 31 : 63);
+    i /= 2;
+    if (i < LEN(LIMIT))
+        *v = (src == F32 ? f32bits((float)LIMIT[i]) : f64bits(LIMIT[i])) | sign;
+    else if (i - LEN(LIMIT) < (src == F32 ? LEN(ODD32) : LEN(ODD64)))
+        *v = (src == F32 ? ODD32[i - LEN(LIMIT)] : ODD64[i - LEN(LIMIT)]) | sign;
+    else
+        return 0;
+    return 1;
+}
+
+// A random operand whose exponent is near a boundary: rounding to an integer, the integer limits, f32's range.
+static uint64_t near_edge(int src) {
+    static const int EXP[] = {-150, -127, -126, -1, 0, 1, 23, 30, 31, 32, 52, 62, 63, 64, 127, 128};
+    uint64_t x = rnd();
+    if (src == INT)
+        return x >> (x & 63);
+    int e = EXP[rnd() >> 60] + (int)(rnd() >> 62) - 1;
+    if (src == F32)
+        return (x & 0x807fffff) | (uint64_t)(e < -126 ? 0 : e > 127 ? 254 : e + 127) << 23;
+    if (x & 0x100) // a tail near the f64 -> f32 halfway point
+        x = (x & ~0x1fffffffull) | 0x10000000ull | (x & 3);
+    return (x & 0x800fffffffffffffull) | (uint64_t)(e + 1023) << 52;
+}
+
+static unsigned convert(const uint64_t *mode, unsigned modes) {
+    unsigned n = 0;
+    for (unsigned o = 0; o < LEN(XOPS); o++) {
+        const XOps *x = &XOPS[o];
+        int two = !strncmp(x->name, "cmp", 3) || !strncmp(x->name, "ccmp", 4);
+        uint64_t a, b;
+        for (unsigned m = 0; m < modes; m++)
+            for (unsigned i = 0; edge(x->src, i, &a); i++)
+                if (!two)
+                    checkx(x, a, 0, mode[m]), n++;
+                else
+                    for (unsigned j = 0; edge(x->src, j, &b); j++, n++)
+                        checkx(x, a, b, mode[m]);
+        for (unsigned i = 0; i < 2000; i++, n++) {
+            a = near_edge(x->src);
+            b = i & 1 ? near_edge(x->src) : a ^ (rnd() >> 62);
+            checkx(x, a, b, i & 2 ? mode[rnd() % modes] : 0);
+        }
+    }
+    return n;
+}
+
+// An inexact conversion after an FPSR clear in one block, and invalid from a conversion and a compare whose result nothing reads.
+static void convert_midblock(void) {
+    uint64_t f;
+    __asm__ volatile("fmov s0, %w1\n fcvtzs w6, s0\n fcvtzs w6, s0\n msr fpsr, xzr\n fcvtzs w6, s0\n mrs %0, fpsr\n" : "=&r"(f) : "r"(0x3fc00000) : "v0", "x6");
+    if ((f & FLAGS) != IXC)
+        bad++, printf("inexact conversion after a mid-block FPSR clear: flags %llx\n", (unsigned long long)f);
+    __asm__ volatile("msr fpsr, xzr\n fmov s0, %w1\n fcvtzs wzr, s0\n mrs %0, fpsr\n" : "=&r"(f) : "r"(0x7fc00000) : "v0");
+    if ((f & FLAGS) != IOC)
+        bad++, printf("NaN to an unread integer: flags %llx\n", (unsigned long long)f);
+    __asm__ volatile("msr fpsr, xzr\n fmov s0, %w1\n fcmpe s0, s0\n fcmp s0, #0.0\n mrs %0, fpsr\n" : "=&r"(f) : "r"(0x7fc00000) : "v0", "cc");
+    if ((f & FLAGS) != IOC)
+        bad++, printf("signalling compare with unread flags: flags %llx\n", (unsigned long long)f);
+}
+
+// Forms that keep the helper, against values from the instruction's definition: an inline form that ignored the fraction bits or the operand size would agree with itself in both runs above.
+static void convert_fixed_and_half(void) {
+    uint32_t i, f, h, hi;
+    __asm__ volatile(".arch armv8.2-a+fp16\n fmov s0, %w4\n fcvtzs %w0, s0, #8\n mov w6, #512\n scvtf s1, w6, #8\n fmov %w1, s1\n"
+                     "fmov s2, %w5\n fcvtzs %w2, h2\n mov w6, #3\n scvtf h3, w6\n fmov %w3, s3\n"
+                     : "=&r"(i), "=&r"(f), "=&r"(h), "=&r"(hi)
+                     : "r"(0x3fc00000u), "r"(0x3f804400u) // 1.5f; 4.0 as f16 under an upper half that makes it about 1 as f32
+                     : "v0", "v1", "v2", "v3", "x6");
+    if (i != 384 || f != 0x40000000u || h != 4 || hi != 0x4200)
+        bad++, printf("fixed point and half precision: %u %08x %u %04x, not 384 40000000 4 4200\n", i, f, h, hi);
+}
+
 static int plain(void) {
     uint32_t x = 0x3f8ccccd, out = 0; // 1.1
     (void)op_mul(x, x, 0, 1);         // sets inexact
@@ -102,6 +267,15 @@ static int plain(void) {
         uint32_t b = 0x3f000000 + (uint32_t)(rnd() & 0x00ffffff);
         // 0 * finite and x - x too: neither needs the helper
         __asm__ volatile("fmov s0, %w1\n fmov s1, %w2\n movi v3.2s, #0\n fmul s2, s0, s1\n fmul s3, s3, s1\n fadd s2, s2, s1\n fsub s2, s2, s0\n fsub s3, s1, s1\n fmov %w0, s2\n" : "=r"(out) : "r"(x), "r"(b) : "v0", "v1", "v2", "v3");
+    }
+    // conversions and compares that need no helper: zero from a positive input to unsigned and from f64 zero included
+    for (int i = 0; i < 1000; i++) {
+        uint32_t b = 0x3f000000 + (uint32_t)(rnd() & 0x00ffffff);
+        uint64_t r;
+        __asm__ volatile("fmov s0, %w1\n fcvtzs w6, s0\n fcvtas x6, s0\n fcvtzu w6, s0\n fcvtms x6, s0\n scvtf s2, w6\n ucvtf s2, x6\n fcmp s0, s2\n fccmpe s0, s0, #0, ne\n"
+                         "fcvt d2, s0\n fcvt s3, d2\n fcvtps w6, d2\n fmov d2, xzr\n fcvt s3, d2\n fmov s0, #0.25\n fcvtzu w6, s0\n fcvtzu x6, d2\n mov %0, x6\n"
+                         : "=r"(r) : "r"(b) : "v0", "v2", "v3", "x6", "cc");
+        out += (uint32_t)r;
     }
     printf("fp2 plain %08x\n", out);
     return 0;
@@ -121,6 +295,9 @@ int main(int argc, char **argv) {
             check(op, a, i & 1 ? aim(op, a, b) : b, 0);
         }
     }
+    n += convert(MODE, LEN(MODE));
+    convert_midblock();
+    convert_fixed_and_half();
     uint64_t f = cleared_midblock();
     if (f != IXC)
         bad++, printf("inexact operation after a mid-block FPSR clear: flags %lx\n", f);

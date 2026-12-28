@@ -14,7 +14,7 @@
 //! 6. misaligned (testdata/rv-qemu/tcg_misaligned.c under the same `qemu-aarch64`, once as it is and once with slow_unaligned.c preloaded, which makes hwprobe rate misaligned access slow): loads, stores and page-boundary faults match a byte-wise reference in both, and the generated code tests addresses for alignment only when rated slow.
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
-//! 9. fp2: scalar f32 operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patch `guarded f32 ... on the host FPU`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
+//! 9. fp2: scalar float operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patches `guarded f32 ... on the host FPU` and `inline float compare and conversions`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -83,7 +83,20 @@ struct Toolchain {
 }
 
 /// Helpers behind the scalar f32 operations the engine has inline.
-const FP2_HELPERS: [&str; 3] = ["helper_vfp_adds", "helper_vfp_subs", "helper_vfp_muls"];
+const FP2_HELPERS: [&str; 12] = [
+    "helper_vfp_adds",
+    "helper_vfp_subs",
+    "helper_vfp_muls",
+    "helper_vfp_cmps_a64",
+    "helper_vfp_cmpes_a64",
+    "helper_vfp_tos",
+    "helper_vfp_tou",
+    "helper_vfp_sqtos",
+    "helper_vfp_uqtos",
+    "helper_vfp_fcvtds",
+    "helper_vfp_fcvtsd",
+    "helper_set_rmode",
+];
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let arches_table = arches::load(root)?;
