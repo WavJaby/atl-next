@@ -16,7 +16,7 @@ use atl_services_types::display_model::DENSITY_DEFAULT;
 
 use crate::frame_rate::{PERIOD_NS, Second};
 use crate::tilt::SharedTilt;
-use atl_services_types::usage::{Gpu, Rate, Report, Scope};
+use atl_services_types::usage::{EngineRate, Gpu, Rate, Report, Scope};
 
 /// The chord's key: F12 (`KEY_F12`, input-event-codes.h). With the modifier its press, repeats and release are swallowed; without it F12 is the app's (capture.rs's foreign probe presses it).
 /// MangoHud's default toggle is Shift_R+F12 [recall], so the keys a Linux player knows (manager D1, 2026-12-20).
@@ -157,13 +157,36 @@ fn scope_text(s: &Scope, cores: u32) -> String {
     )
 }
 
-/// The log form of a scope: `cpu=<cores>` (`-` without a rate) and `ram=<MiB>`, the numbers the overlay shows.
+/// The log form of a scope: `cpu=<cores>`, `gpu=<percent>` and `ram=<MiB>`, the numbers the overlay shows.
+/// `-` is a rate still waiting; a GPU with no rate names its n/a reason in one word (`nofd`, `noengines`, `refused`).
 fn scope_log(s: &Scope) -> String {
     let cpu = match s.cpu {
         Rate::Pct(p) => format!("{:.3}", p / 100.0),
         Rate::Waiting | Rate::Refused => "-".to_owned(),
     };
-    format!("cpu={cpu} ram={}", s.ram_bytes >> 20)
+    let gpu = match &s.gpu {
+        Gpu::NoFd => "nofd".to_owned(),
+        Gpu::NoEngines => "noengines".to_owned(),
+        Gpu::Engines(engines) if engines.iter().any(|e| e.rate == Rate::Refused) => {
+            "refused".to_owned()
+        }
+        Gpu::Engines(engines) => match busiest(engines) {
+            Some((p, _)) => format!("{p:.3}"),
+            None => "-".to_owned(),
+        },
+    };
+    format!("cpu={cpu} gpu={gpu} ram={}", s.ram_bytes >> 20)
+}
+
+/// The engine with the highest measured rate, and that rate in percent of its capacity.
+fn busiest(engines: &[EngineRate]) -> Option<(f64, &str)> {
+    engines
+        .iter()
+        .filter_map(|e| match e.rate {
+            Rate::Pct(p) => Some((p, e.engine.as_str())),
+            _ => None,
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// The busiest engine of the scope.
@@ -172,17 +195,10 @@ fn gpu_text(gpu: &Gpu) -> String {
         Gpu::NoFd => "gpu n/a (no DRM fdinfo)".to_owned(),
         Gpu::NoEngines => "gpu n/a (no drm-engine keys)".to_owned(),
         Gpu::Engines(engines) => {
-            let busiest = engines
-                .iter()
-                .filter_map(|e| match e.rate {
-                    Rate::Pct(p) => Some((p, &e.engine)),
-                    _ => None,
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0));
             if engines.iter().any(|e| e.rate == Rate::Refused) {
                 format!("gpu {REFUSED}")
             } else {
-                match busiest {
+                match busiest(engines) {
                     Some((p, engine)) if p > 0.0 => format!("{engine} {}", percent_text(p)),
                     Some(_) => "gpu idle".to_owned(),
                     None => "gpu ...".to_owned(),
@@ -727,6 +743,29 @@ mod tests {
             answer: Some(answer),
             since: Some(at),
         }
+    }
+
+    /// The log form: the busiest engine's percent, `-` while waiting, one word per n/a reason, `refused` over any engine's rate.
+    #[test]
+    fn scope_log_names_the_gpu_rate_or_its_reason() {
+        let log = |gpu| scope_log(&scope(Rate::Waiting, 1, None, gpu));
+        assert!(log(Gpu::NoFd).contains(" gpu=nofd "));
+        assert!(log(Gpu::NoEngines).contains(" gpu=noengines "));
+        assert!(log(engines(&[("gfx", Rate::Waiting)])).contains(" gpu=- "));
+        assert!(
+            log(engines(&[
+                ("gfx", Rate::Refused),
+                ("compute", Rate::Pct(9.0))
+            ]))
+            .contains(" gpu=refused ")
+        );
+        assert!(
+            log(engines(&[
+                ("compute", Rate::Pct(0.0)),
+                ("gfx", Rate::Pct(40.0))
+            ]))
+            .contains(" gpu=40.000 ")
+        );
     }
 
     /// One row per scope from hand-set values (300 kB over, not counted); the busiest engine is named; without DRM fdinfo vram and gpu are `n/a` with the reason, never 0.
