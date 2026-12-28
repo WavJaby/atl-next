@@ -5,7 +5,7 @@
 
 use atl_engine_api::AtlLanes;
 
-use super::{AAPCS64, HOST, HostRules, place, refuse_up};
+use super::{AAPCS64, HOST, HostRules, UP_STACK, place, refuse_up};
 use crate::engine::objects::Sig;
 
 /// The host rules the up direction places into: the build's, except under break `up_no_nanbox`, which leaves a float unboxed (the callee then reads canonical NaN: the app gate's glesPbuffer reads 1024).
@@ -20,7 +20,18 @@ const UP: HostRules = HostRules {
 /// Calls `target` with the guest lanes `lanes` placed by `sig`. Answers (a0, fa0 bits): the asm reads both, the caller keeps the one `sig.ret` names.
 pub(super) fn call(target: usize, lanes: &AtlLanes, _fp: bool, sig: Sig) -> (u64, u64) {
     let image = match sig.params {
-        Some(params) => place(params, lanes, AAPCS64, UP).unwrap_or_else(|| refuse_up(target)),
+        Some(params) => {
+            let mut to = AtlLanes::default();
+            place(
+                params,
+                (&lanes.regs, &lanes.fp, &lanes.stack),
+                AAPCS64,
+                (&mut to.regs, &mut to.fp, &mut to.stack[..UP_STACK]),
+                UP,
+            )
+            .unwrap_or_else(|| refuse_up(target));
+            to
+        }
         None => *lanes,
     };
     lp64d(target, &image)
