@@ -88,6 +88,7 @@ use crate::tasks::{DisplayChange, TaskId, TaskSize, Tasks, WindowHandle};
 use crate::ui_agents::{AppProcess, UiAgents};
 use crate::uid_state::{self, ProcessState, Settle, UidView};
 use crate::usagestats;
+use atl_broker::control::ProcessGroup;
 use atl_services_types::display_model::DisplayModel;
 use atl_services_types::packages::SCREEN_ORIENTATION_UNSPECIFIED;
 use atl_services_types::permission::{self, ROOT_UID, SHELL_UID, SYSTEM_UID};
@@ -595,6 +596,8 @@ struct ProcessRecord {
     started: u64,
     /// why the activity service ended this process; None while it lives. Read by its death (services_died: restart or not)
     kill_reason: Option<KillReason>,
+    /// what the host was last told ([`Inner::apply_process_groups`]); None: nothing yet
+    group: Option<ProcessGroup>,
 }
 
 /// Why the activity service ended a process it started: a window's close (removeTask, M29), the empty-headless end rule (uid_state::ends), or a crash that made it bad
@@ -2326,6 +2329,42 @@ impl Inner {
         *sent = Some(holder);
     }
 
+    /// Tells the host the group of each process whose group changed (OomAdjuster applyOomAdjLSP's `setProcessGroup`), after the change signal [`Inner::use_changed`]. On the handler thread only, so a later state is never overtaken.
+    /// Default: an activity on screen or about to be (a start's record waits in its Task before the process attaches), a foreground service, instrumentation. Background: everything else, a process bound by the front app included.
+    fn apply_process_groups(&self) {
+        let changed: Vec<(i32, ProcessGroup)> = {
+            let mut st = self.state();
+            let groups: Vec<ProcessGroup> = st
+                .processes
+                .iter()
+                .map(|r| {
+                    let mut holdings = self.holdings_locked(&st, r);
+                    // not gated on the attach, as the observable state is: a start for an activity counts from the start
+                    holdings.activity = self.atm.activity_state(r.pid);
+                    let front = holdings.instrumented
+                        || uid_state::process_state(&holdings) <= ProcessState::ForegroundService;
+                    if front {
+                        ProcessGroup::Default
+                    } else {
+                        ProcessGroup::Background
+                    }
+                })
+                .collect();
+            st.processes
+                .iter_mut()
+                .zip(groups)
+                .filter_map(|(r, group)| {
+                    (r.group.replace(group) != Some(group)).then_some((r.pid, group))
+                })
+                .collect()
+        };
+        for (pid, group) in changed {
+            if let Err(e) = self.control.set_process_group(pid, group) {
+                log(format_args!("process {pid}: group {group:?}: {e}"));
+            }
+        }
+    }
+
     fn touch_all(&self) {
         let mut st = self.state();
         self.touch_all_locked(&mut st);
@@ -2394,7 +2433,10 @@ impl Inner {
             Timer::FgsAnr(pid) => self.foreground_anr(pid),
             Timer::HeldLaunch(seq) => self.attach_activities(seq),
             Timer::LaunchTurn(change) => self.display_turned(change, "launch"),
-            Timer::Use => self.report_use(false),
+            Timer::Use => {
+                self.report_use(false);
+                self.apply_process_groups();
+            }
         }
     }
 
@@ -3080,6 +3122,7 @@ impl Inner {
             touched: now,
             started: now,
             kill_reason: None,
+            group: None,
         });
         self.arm_settle(p.uid, settle);
         self.touch_all_locked(st);
@@ -5402,6 +5445,9 @@ mod tests {
         fn kill(&self, _: i32) -> std::io::Result<()> {
             Ok(())
         }
+        fn set_process_group(&self, _: i32, _: ProcessGroup) -> std::io::Result<()> {
+            Ok(())
+        }
         fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
             Ok(pid)
         }
@@ -5422,6 +5468,9 @@ mod tests {
             Err(std::io::Error::other("no processes in this test"))
         }
         fn kill(&self, _: i32) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn set_process_group(&self, _: i32, _: ProcessGroup) -> std::io::Result<()> {
             Ok(())
         }
         fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
@@ -5588,6 +5637,7 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
+            group: None,
         };
         am.inner
             .state()
@@ -5624,6 +5674,7 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
+            group: None,
         };
         // 41 shows a Task (windowed), 43 none (headless)
         hosted_task(&am, 10_001, 41);
@@ -5917,6 +5968,7 @@ mod tests {
         target_sdks: Mutex<Vec<i32>>,
         disabled: Mutex<Vec<Vec<i64>>>,
         kills: Mutex<Vec<i32>>,
+        groups: Mutex<Vec<(i32, ProcessGroup)>>,
     }
 
     impl ProcessControl for RecordingProcesses {
@@ -5936,6 +5988,10 @@ mod tests {
         }
         fn kill(&self, pid: i32) -> std::io::Result<()> {
             self.kills.lock().expect("kills").push(pid);
+            Ok(())
+        }
+        fn set_process_group(&self, pid: i32, group: ProcessGroup) -> std::io::Result<()> {
+            self.groups.lock().expect("groups").push((pid, group));
             Ok(())
         }
         fn program_pid(&self, pid: i32) -> std::io::Result<i32> {
@@ -6072,6 +6128,7 @@ mod tests {
             touched: now,
             started: now,
             kill_reason: None,
+            group: None,
         });
         (
             am,
@@ -6080,6 +6137,64 @@ mod tests {
                 pid: BIND_PID,
             },
         )
+    }
+
+    /// Waits for the handler thread to have told the host `want`, the groups of the process in order.
+    fn groups_told(control: &RecordingProcesses, want: &[(i32, ProcessGroup)]) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while control.groups.lock().expect("groups").len() < want.len()
+            && std::time::Instant::now() < end
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(*control.groups.lock().expect("groups"), want);
+    }
+
+    /// The group follows the activity through the change signal: Default with its activity on screen, Background once it stops, Default when it returns.
+    #[test]
+    fn process_group_follows_the_activity_stopping_and_returning() {
+        use crate::activity_task::tests::{
+            PACKAGE, PID, UID, app_thread, attach_launcher_with_task,
+        };
+        use ProcessGroup::{Background, Default};
+        let mut package = fixture::record(PACKAGE);
+        package.uid = UID;
+        let control = Arc::new(RecordingProcesses::default());
+        let am = manager_over(
+            Arc::clone(&control) as Arc<dyn ProcessControl>,
+            vec![package],
+        );
+        let now = am.inner.now_ms();
+        am.inner.state().processes.push(ProcessRecord {
+            package: PACKAGE.into(),
+            process_name: PACKAGE.into(),
+            uid: UID,
+            start_seq: 1,
+            pid: PID,
+            disabled_compat_changes: vec![],
+            attach: Attach::None,
+            launch_activity: true,
+            instr: None,
+            attach_finished: false,
+            touched: now,
+            started: now,
+            kill_reason: None,
+            group: None,
+        });
+        let atm = am.activity_tasks();
+        let (thread, _scheduled) = app_thread();
+        let (task, token) = attach_launcher_with_task(&atm, &thread);
+        atm.resumed(&token);
+        groups_told(&control, &[(PID, Default)]);
+        atm.visibility(task, false);
+        atm.paused(&token);
+        groups_told(&control, &[(PID, Default), (PID, Background)]);
+        atm.stopped(&token);
+        atm.visibility(task, true);
+        groups_told(
+            &control,
+            &[(PID, Default), (PID, Background), (PID, Default)],
+        );
     }
 
     fn register_bind_process(am: &ActivityManager, process: AppProcess) {
@@ -7203,6 +7318,7 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
+            group: None,
         });
         let (caller, told) = waiting_caller();
         assert!(ask_for_provider(&am, &caller).is_none());
@@ -7503,6 +7619,7 @@ mod tests {
             touched: 0,
             started: 0,
             kill_reason: None,
+            group: None,
         }
     }
 

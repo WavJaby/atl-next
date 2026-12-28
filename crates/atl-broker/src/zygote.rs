@@ -122,6 +122,8 @@ pub struct AppSpawn {
     pub nice_name: String,
     /// Started for no activity: born at [`crate::THREAD_PRIORITY_BACKGROUND`].
     pub background: bool,
+    /// The cgroup its leaf is made in ([`AppGroup`]).
+    pub cgroup_parent: PathBuf,
     /// Its SELinux context ([`Spawn::context`]).
     pub context: String,
     /// [`Spawn::code_view`].
@@ -478,7 +480,7 @@ impl Broker {
             self.landlock,
         );
         plan.birth_nice = app.background.then_some(crate::THREAD_PRIORITY_BACKGROUND);
-        let group = AppGroup::new()?;
+        let group = AppGroup::new(&app.cgroup_parent)?;
         let mut fds = vec![
             FdRole::Cgroup,
             FdRole::Stdout,

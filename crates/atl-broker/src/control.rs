@@ -81,6 +81,13 @@ pub fn staging_name(session: u32) -> String {
     format!("vmdl{session}.tmp")
 }
 
+/// The groups of `android.os.Process.setProcessGroup` atld weighs apart (THREAD_GROUP_DEFAULT and THREAD_GROUP_BACKGROUND).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessGroup {
+    Default,
+    Background,
+}
+
 /// `Install` / `Commit` are the installd half of an install (PackageInstallerSession staging + installd): the services own the package list and ask the host for file work only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -169,6 +176,11 @@ pub enum Request {
     /// Every package with launcher entries, after the boot's [`Request::LauncherEntries`]: the data root's entries of any other package go. Answered [`Response::Noted`].
     LauncherSync {
         packages: Vec<String>,
+    },
+    /// `Process.setProcessGroup`: the CPU weight of the cgroup leaf of a process atld started, by host pid. Answered [`Response::Noted`], also where `cpu` is not delegated (nothing changes then).
+    SetProcessGroup {
+        pid: i32,
+        group: ProcessGroup,
     },
     /// What the services hold in use now (a window, a foreground service, an install, an instrumentation run), named for `status`; None: nothing. Sent when the answer changes, first once their boot is over.
     /// The host's idle clock runs while it is None (atld `--idle-exit`). Answered [`Response::Noted`].
@@ -280,6 +292,7 @@ impl Request {
             Request::Start(_)
             | Request::Kill { .. }
             | Request::ProgramPid { .. }
+            | Request::SetProcessGroup { .. }
             | Request::Notify { .. }
             | Request::Withdraw { .. }
             | Request::LauncherEntries { .. }
