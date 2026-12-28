@@ -131,11 +131,11 @@ pub enum Request {
         session: u32,
         refusal: String,
     },
-    /// PMS's system scan of one preinstalled package dir (`dir`: its Android path, one of atl-services-types `system_packages::scan`'s dirs, e.g. `/product/app/Fixture`): the installer parses it
-    /// where it lies (read-only partition, no staging, no native-library copy). No uid yet: PMS assigns the appId only to a package the scan accepts. Answered [`Response::Staged`]; a failed run
-    /// answers its stderr.
-    Scan {
-        dir: String,
+    /// PMS's boot scan of package dirs (Android paths): preinstalled ones of atl-services-types `system_packages::scan` (e.g. `/product/app/Fixture`), or `/data/app/<name>` of an installed package. An
+    /// installer parses each where it lies (no staging, no native-library copy), several at once (AOSP ParallelPackageParser). No uid yet: PMS assigns the appId only to a package the scan accepts.
+    /// Answered [`Response::Scanned`], one end per dir in this order.
+    ScanMany {
+        dirs: Vec<String>,
     },
     /// installd's rmPackageDir: the code of /data package `package` (`apps/<package>/apk`) goes; its data dirs stay (installd destroyAppData is a separate request). The services
     /// send it at boot only: a system copy that supersedes the /data update, or a /data copy a system package disables. Answered [`Response::CodeRemoved`].
@@ -279,7 +279,7 @@ impl Request {
         match self {
             Request::Install { .. }
             | Request::Inherit { .. }
-            | Request::Scan { .. }
+            | Request::ScanMany { .. }
             | Request::Commit { .. }
             | Request::ScanCommit { .. }
             | Request::RemoveCode { .. }
@@ -365,6 +365,10 @@ pub enum Response {
     Refused {
         message: String,
     },
+    /// [`Request::ScanMany`]'s ends, in the request's order ([`scanned`]).
+    Scanned {
+        ends: Vec<ScanEnd>,
+    },
     /// The installed package's files are in the staging dir ([`Request::Inherit`]).
     Inherited,
     /// The package is in place.
@@ -408,6 +412,52 @@ pub enum Response {
     Error {
         message: String,
     },
+}
+
+/// One dir's end of a [`Request::ScanMany`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "end")]
+pub enum ScanEnd {
+    /// As [`Response::Staged`].
+    Staged { frames: String },
+    /// As [`Response::Refused`].
+    Refused { message: String },
+    /// As [`Response::Error`].
+    Failed { message: String },
+}
+
+/// The most dirs one [`Request::ScanMany`] names: its reply must fit a packet, so a longer scan goes in several.
+pub const SCAN_BATCH: usize = 128;
+
+/// The reply carrying `ends`. Over a packet, every message keeps its tail within an equal share of what the rest leaves.
+pub fn scanned(mut ends: Vec<ScanEnd>) -> Response {
+    // the error frame is longer than the envelope's own
+    let size = |ends: &[ScanEnd]| {
+        serde_json::to_vec(&Response::Scanned {
+            ends: ends.to_vec(),
+        })
+        .map_or(usize::MAX, |b| b.len().saturating_add(ERROR_FRAME))
+    };
+    if size(&ends) > MAX_MESSAGE {
+        let texts: Vec<String> = ends
+            .iter_mut()
+            .filter_map(|e| match e {
+                ScanEnd::Refused { message } | ScanEnd::Failed { message } => {
+                    Some(std::mem::take(message))
+                }
+                ScanEnd::Staged { .. } => None,
+            })
+            .collect();
+        let room = MAX_MESSAGE.saturating_sub(size(&ends)) / ESCAPE_MAX / texts.len().max(1);
+        let slots = ends.iter_mut().filter_map(|e| match e {
+            ScanEnd::Refused { message } | ScanEnd::Failed { message } => Some(message),
+            ScanEnd::Staged { .. } => None,
+        });
+        for (slot, text) in slots.zip(&texts) {
+            *slot = keep_tail(text, room);
+        }
+    }
+    Response::Scanned { ends }
 }
 
 fn encode<T: Serialize>(m: &T) -> io::Result<Vec<u8>> {
@@ -1079,8 +1129,8 @@ mod tests {
                 session: 1,
                 refusal: "INSTALL_FAILED_VERSION_DOWNGRADE: Update version code 2 is older than current 3".into(),
             },
-            Request::Scan {
-                dir: "scanned-dir".into(),
+            Request::ScanMany {
+                dirs: vec!["scanned-dir".into()],
             },
             Request::Commit {
                 session: 1,
@@ -1108,6 +1158,41 @@ mod tests {
         server.join().expect("server");
         let expected: Vec<_> = calls.into_iter().map(|c| (c, "lane")).collect();
         assert_eq!(*ran.lock().expect("ran"), expected);
+    }
+
+    /// A full batch of long messages still fits a packet: each keeps its end; a reply that fits is left whole.
+    #[test]
+    fn scan_ends_over_a_packet_are_cut_to_fit_it() {
+        let ends: Vec<ScanEnd> = (0..SCAN_BATCH)
+            .map(|i| match i % 2 {
+                0 => ScanEnd::Failed {
+                    message: format!("{}the end", "\u{1}".repeat(MAX_ERROR_TEXT)),
+                },
+                _ => ScanEnd::Staged {
+                    frames: format!("/{}/scan-{i}.frames", "r".repeat(100)),
+                },
+            })
+            .collect();
+        let reply = scanned(ends);
+        let packet = serde_json::to_vec(&Envelope {
+            id: u64::MAX,
+            body: &reply,
+        })
+        .expect("encode");
+        assert!(packet.len() <= MAX_MESSAGE, "{} bytes", packet.len());
+        let Response::Scanned { ends } = reply else {
+            panic!("a scan reply");
+        };
+        assert_eq!(ends.len(), SCAN_BATCH);
+        assert!(
+            matches!(&ends[0], ScanEnd::Failed { message } if message.ends_with("the end")),
+            "{:?}",
+            ends[0]
+        );
+        let one = vec![ScanEnd::Refused {
+            message: "x".repeat(MAX_ERROR_TEXT),
+        }];
+        assert_eq!(scanned(one.clone()), Response::Scanned { ends: one });
     }
 
     /// Installer replies are answered with the error reply that fits when the reply itself cannot be sent (over MAX_MESSAGE): the caller returns, it does not wait.

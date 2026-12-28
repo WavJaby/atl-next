@@ -930,9 +930,18 @@ pub fn scan(
     let mut removed: BTreeSet<String> = BTreeSet::new();
     // /data copies scanned as the update of a hidden system copy (identity.disabled); a hidden copy without one stands again below
     let mut rescanned: BTreeSet<String> = BTreeSet::new();
+    // two batches, each parsed at once and committed in order: the system dirs, then the /data dirs the system pass left
+    let system: Vec<String> = dirs[..first_data].iter().map(|d| d.0.clone()).collect();
+    let mut replies = control.scan_many(&system)?.into_iter();
     for (i, (dir, flags, private_flags, uniform)) in dirs.into_iter().enumerate() {
         if i == first_data {
             identity.reserve_legacy();
+            let left: Vec<String> = data
+                .iter()
+                .filter(|name| !removed.contains(*name))
+                .map(|name| format!("{DATA_APP}/{name}"))
+                .collect();
+            replies = control.scan_many(&left)?.into_iter();
         }
         let data_name = dir
             .strip_prefix(DATA_APP)
@@ -959,7 +968,8 @@ pub fn scan(
         // (assertPackageIsValid :4669-4673 DUPLICATE_PACKAGE) and, for a system dir, by a hidden system copy: AOSP keeps that one off mPackages and skips a later system dir of it by its
         // disabled setting (addForInitLI "ignored: updated version .. better than this"). The /data dir of a hidden name is its update, no duplicate.
         // First system dir wins, hidden as recorded; AOSP would enable a later one versioned above the /data copy, not modelled.
-        let accepted = match control.scan(&dir)? {
+        let reply = replies.next().context("fewer scan ends than dirs")?;
+        let accepted = match reply? {
             ScanReply::Staged(frames) => {
                 let parsed = Parsed::read(&frames)
                     .with_context(|| format!("scan {dir}: installer output"))?;
@@ -1478,9 +1488,7 @@ mod tests {
         let commits = Arc::new(Mutex::new(Vec::new()));
         let committed = Arc::clone(&commits);
         let (control, server) = fake_atld(move |r| match r {
-            Request::Scan { dir } => Response::Staged {
-                frames: frames[&dir].clone(),
-            },
+            Request::ScanMany { dirs } => staged(&dirs, |dir| frames[dir].clone()),
             Request::ScanCommit { dir, .. } => {
                 committed.lock().expect("commits").push(dir);
                 Response::Committed
@@ -1591,6 +1599,137 @@ mod tests {
         assert_eq!(server.join().expect("server"), ["Install", "Abandon"]);
         assert!(reports.is_empty(), "{reports:?}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The answer to `ScanMany` over `dirs`: every dir parsed, its frames file `of(dir)`.
+    fn staged(dirs: &[String], of: impl Fn(&str) -> String) -> Response {
+        atl_broker::control::scanned(
+            dirs.iter()
+                .map(|dir| atl_broker::control::ScanEnd::Staged { frames: of(dir) })
+                .collect(),
+        )
+    }
+
+    /// (the ScanMany batches, the commits, the removed packages)
+    type Seen = (Vec<Vec<String>>, Vec<(String, u32)>, Vec<String>);
+
+    /// Two system dirs and a /data package, each with its own name, over a fake atld: the ScanMany batches sent, the ScanCommits (dir, uid) and the RemoveCodes in order.
+    /// `system`: the first system copy's version over a stored /data update of it (that update's name is then `UPDATED`), else no stored state. `refused`: the dir ending so does not parse.
+    fn scan_batches(tag: &str, system: Option<i32>, refused: Option<&'static str>) -> Seen {
+        const UPDATED: &str = "com.example.a";
+        let tmp = std::env::temp_dir().join(format!("atl-scan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let [a, b] = ["A", "B"].map(|d| format!("{}/priv-app/{d}", atl_android_paths::PRODUCT));
+        let data_name = if system.is_some() {
+            UPDATED
+        } else {
+            "com.example.c"
+        };
+        let data_dir = format!("{DATA_APP}/{data_name}");
+        let mut frames = BTreeMap::new();
+        for (i, (dir, name, version)) in [
+            (&a, UPDATED, system.unwrap_or(1)),
+            (&b, "com.example.b", 1),
+            (&data_dir, data_name, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::create_dir_all(tmp.join(dir.trim_start_matches('/'))).expect("dir");
+            let path = tmp.join(format!("{i}.frames"));
+            frames_file(&path, name, version, dir);
+            frames.insert(dir.clone(), path.to_string_lossy().into_owned());
+        }
+        let seen = Arc::new(Mutex::new((Vec::new(), Vec::new(), Vec::new())));
+        let record = Arc::clone(&seen);
+        use atl_broker::control::ScanEnd;
+        let (control, server) = fake_atld(move |r| {
+            let mut seen = record.lock().expect("seen");
+            match r {
+                Request::ScanMany { dirs } => {
+                    seen.0.push(dirs.clone());
+                    atl_broker::control::scanned(
+                        dirs.iter()
+                            .map(|dir| match refused {
+                                Some(end) if dir.ends_with(end) => ScanEnd::Refused {
+                                    message: "parse error -2: x".into(),
+                                },
+                                _ => ScanEnd::Staged {
+                                    frames: frames[dir].clone(),
+                                },
+                            })
+                            .collect(),
+                    )
+                }
+                Request::ScanCommit { dir, uid, .. } => {
+                    seen.1.push((dir, uid));
+                    Response::Committed
+                }
+                Request::RemoveCode { package } => {
+                    seen.2.push(package);
+                    Response::CodeRemoved
+                }
+                other => Response::Error {
+                    message: format!("unexpected {other:?}"),
+                },
+            }
+        });
+        let mut identity = Identity::fresh();
+        if system.is_some() {
+            stored(&mut identity, UPDATED, 10_001, 2);
+            let mut row = identity.settings.packages[UPDATED].clone();
+            row.code_path = a.clone();
+            row.long_version_code = 1;
+            row.flags = i64::from(FLAG_SYSTEM);
+            identity.settings.updated.insert(UPDATED.to_owned(), row);
+        }
+        scan(
+            &control,
+            Some(&tmp),
+            &[data_name.to_owned()],
+            &mut identity,
+            &test_config(),
+            &BTreeMap::new(),
+        )
+        .expect("scan");
+        drop(control);
+        server.join().expect("server");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let seen = seen.lock().expect("seen").clone();
+        seen
+    }
+
+    #[test]
+    fn the_system_dirs_then_the_data_dirs_are_scanned_and_committed_in_their_order() {
+        let (batches, commits, _) = scan_batches("order", None, None);
+        let [a, b] = ["A", "B"].map(|d| format!("{}/priv-app/{d}", atl_android_paths::PRODUCT));
+        let data = format!("{DATA_APP}/com.example.c");
+        assert_eq!(batches, [vec![a.clone(), b.clone()], vec![data.clone()]]);
+        assert_eq!(consecutive(&commits), [a, b, data]);
+    }
+
+    /// The committed dirs, whose uids were taken one after another in this order.
+    fn consecutive(commits: &[(String, u32)]) -> Vec<String> {
+        for pair in commits.windows(2) {
+            assert_eq!(pair[1].1, pair[0].1 + 1, "{commits:?}");
+        }
+        commits.iter().map(|c| c.0.clone()).collect()
+    }
+
+    #[test]
+    fn a_dir_that_does_not_parse_leaves_the_others_of_its_batch() {
+        let (_, commits, _) = scan_batches("one-refused", None, Some("/priv-app/A"));
+        let b = format!("{}/priv-app/B", atl_android_paths::PRODUCT);
+        let data = format!("{DATA_APP}/com.example.c");
+        assert_eq!(consecutive(&commits), [b, data]);
+    }
+
+    #[test]
+    fn a_data_dir_the_system_pass_removed_is_not_scanned() {
+        let (batches, _, removed) = scan_batches("removed", Some(3), None);
+        let [a, b] = ["A", "B"].map(|d| format!("{}/priv-app/{d}", atl_android_paths::PRODUCT));
+        assert_eq!(removed, ["com.example.a"]);
+        assert_eq!(batches, [vec![a, b]]);
     }
 
     /// A fake atld on a socketpair: `answer` serves the control protocol; the services' end comes back as a ControlSocket. Drop it, then join the server.
@@ -2673,15 +2812,19 @@ mod tests {
         let (script, frames) = (script.to_owned(), frames.to_owned());
         let server = std::thread::spawn(move || {
             let answer = move |r: Request| match r {
-                Request::Scan { dir } => {
-                    let out = std::process::Command::new("/bin/sh")
-                        .args(["-c", &script])
-                        .output()
-                        .expect("sh");
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    InstallerEnd::of(&out.status, &stderr, Path::new("atl-installer"))
-                        .scan_reply(&dir, &frames)
-                }
+                Request::ScanMany { dirs } => control::scanned(
+                    dirs.iter()
+                        .map(|dir| {
+                            let out = std::process::Command::new("/bin/sh")
+                                .args(["-c", &script])
+                                .output()
+                                .expect("sh");
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            InstallerEnd::of(&out.status, &stderr, Path::new("atl-installer"))
+                                .scan_end(dir, &frames)
+                        })
+                        .collect(),
+                ),
                 Request::ScanCommit { .. } => Response::Committed,
                 other => Response::Error {
                     message: format!("unexpected {other:?}"),

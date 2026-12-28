@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 
 use crate::Profile;
-use crate::control::{MAX_ERROR_TEXT, Response, keep_tail};
+use crate::control::{MAX_ERROR_TEXT, ScanEnd, keep_tail};
 use crate::seccomp::death;
 
 /// The head of a failed run's text: `atl-installer exited <status>`. The billing harness (xtask-harness billing.rs) finds a run's first error by it.
@@ -67,16 +67,16 @@ impl InstallerEnd {
         InstallerEnd::Failed(format!("{first}\n{}", keep_tail(stderr, room)))
     }
 
-    /// The answer to a scan of `dir` (control `Scan`): the frames file at `frames` when parsed, the verdict as `Refused`, else an error naming the package and the end.
-    pub fn scan_reply(&self, dir: &str, frames: &str) -> Response {
+    /// The scan of `dir`'s end (control `ScanMany`): the frames file at `frames` when parsed, the verdict as `Refused`, else an error naming the package and the end.
+    pub fn scan_end(&self, dir: &str, frames: &str) -> ScanEnd {
         match self {
-            InstallerEnd::Parsed => Response::Staged {
+            InstallerEnd::Parsed => ScanEnd::Staged {
                 frames: frames.to_owned(),
             },
-            InstallerEnd::Refused(verdict) => Response::Refused {
+            InstallerEnd::Refused(verdict) => ScanEnd::Refused {
                 message: verdict.clone(),
             },
-            InstallerEnd::Failed(text) => Response::Error {
+            InstallerEnd::Failed(text) => ScanEnd::Failed {
                 message: format!("scan {dir}: {text}"),
             },
         }
@@ -95,6 +95,7 @@ pub fn head(status: &ExitStatus) -> String {
 )]
 mod tests {
     use super::*;
+    use crate::control::Response;
     use std::process::Command;
 
     /// A real child running `script` under sh: its status and stderr.

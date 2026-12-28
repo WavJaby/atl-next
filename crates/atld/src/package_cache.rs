@@ -9,8 +9,6 @@
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use atl_broker::installer_end::InstallerEnd;
@@ -149,17 +147,8 @@ struct Header {
     sha256: String,
 }
 
-#[derive(Default)]
-struct Tally {
-    hits: u32,
-    misses: u32,
-    /// the first scan's start, the last scan's or commit's end
-    span: Option<(Instant, Instant)>,
-}
-
 pub struct PackageCache {
     dir: PathBuf,
-    tally: Mutex<Tally>,
 }
 
 impl PackageCache {
@@ -170,10 +159,7 @@ impl PackageCache {
         if let Err(e) = Self::sweep(&base, &dir) {
             log(format_args!("package cache: {e:#}"));
         }
-        PackageCache {
-            dir,
-            tally: Mutex::default(),
-        }
+        PackageCache { dir }
     }
 
     fn sweep(base: &Path, keep: &Path) -> Result<()> {
@@ -195,7 +181,7 @@ impl PackageCache {
         Ok(())
     }
 
-    /// One package's scan: the cached frames written to `out` and [`InstallerEnd::Parsed`], or `parse` (the installer, which writes `out`) and its end; a parse that succeeded is stored.
+    /// One package's scan: the cached frames written to `out` and [`InstallerEnd::Parsed`], or `parse` (the installer, which writes `out`) and its end; a parse that succeeded is stored. The bool: served from the cache.
     /// `key` None: no cache for this package. `icons`: the installer's `--launcher-icons` argument of this start.
     pub fn scan(
         &self,
@@ -203,8 +189,7 @@ impl PackageCache {
         icons: Option<&str>,
         out: &Path,
         parse: impl FnOnce() -> Result<InstallerEnd>,
-    ) -> Result<InstallerEnd> {
-        let start = Instant::now();
+    ) -> Result<(InstallerEnd, bool)> {
         let cached = key.and_then(|k| match self.load(k, icons) {
             Ok(frames) => Some(frames),
             Err(why) => {
@@ -229,33 +214,7 @@ impl PackageCache {
                 end
             }
         };
-        let mut t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
-        if hit {
-            t.hits += 1;
-        } else {
-            t.misses += 1;
-        }
-        t.span.get_or_insert((start, start)).1 = Instant::now();
-        Ok(end)
-    }
-
-    /// A scanned package was committed: the scan's span reaches to here.
-    pub fn committed(&self) {
-        let mut t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(span) = &mut t.span {
-            span.1 = Instant::now();
-        }
-    }
-
-    /// The start's one line, once the scan is over.
-    pub fn summary(&self) -> String {
-        let t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
-        format!(
-            "package scan: {} cached, {} parsed, {} ms",
-            t.hits,
-            t.misses,
-            t.span.map_or(0, |(from, to)| (to - from).as_millis())
-        )
+        Ok((end, hit))
     }
 
     /// `/data/app/a.b` -> `data@app@a.b`. Two dirs of one name are told apart by [`Key::dir`].
@@ -396,7 +355,7 @@ mod tests {
             let out = self.root.join("out.frames");
             let _ = std::fs::remove_file(&out);
             let before = self.runs.get();
-            let end = cache
+            let (end, served) = cache
                 .scan(Some(key), icons, &out, || {
                     self.runs.set(self.runs.get() + 1);
                     std::fs::write(&out, self.frames(icons.is_some()))?;
@@ -405,12 +364,7 @@ mod tests {
                 .expect("the scan goes on");
             assert_eq!(end, InstallerEnd::Parsed);
             let hit = self.runs.get() == before;
-            let want = if hit {
-                "package scan: 1 cached, 0 parsed, "
-            } else {
-                "package scan: 0 cached, 1 parsed, "
-            };
-            assert!(cache.summary().starts_with(want), "{}", cache.summary());
+            assert_eq!(served, hit, "a hit is told as one");
             (hit, std::fs::read(&out).unwrap())
         }
 
@@ -565,7 +519,7 @@ mod tests {
                 Ok(refused())
             })
             .unwrap();
-        assert_eq!(end, refused());
+        assert_eq!(end, (refused(), false));
         assert!(!f.entry().exists());
     }
 

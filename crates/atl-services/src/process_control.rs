@@ -8,7 +8,8 @@ use std::io;
 use std::os::fd::OwnedFd;
 
 use atl_broker::control::{
-    self, AppSizes, ProcessGroup, Request, Response, SizedPackage, StagedName, StartRequest,
+    self, AppSizes, ProcessGroup, Request, Response, SCAN_BATCH, ScanEnd, SizedPackage, StagedName,
+    StartRequest,
 };
 
 pub trait ProcessControl: Send + Sync {
@@ -134,16 +135,24 @@ impl ControlSocket {
         }
     }
 
-    /// Runs the installer over the preinstalled package dir `dir` (an Android path): the frames file's host path, or its parse verdict.
-    pub fn scan(&self, dir: &str) -> io::Result<ScanReply> {
-        match self.call(&Request::Scan {
-            dir: dir.to_owned(),
-        })? {
-            Response::Staged { frames } => Ok(ScanReply::Staged(frames)),
-            Response::Refused { message } => Ok(ScanReply::Refused(message)),
-            Response::Error { message } => Err(io::Error::other(message)),
-            other => Err(io::Error::other(format!("scan answered {other:?}"))),
+    /// Runs an installer over each package dir of `dirs` (Android paths), several at once: in `dirs`' order, the frames file's host path, the parse verdict, or that dir's failure.
+    pub fn scan_many(&self, dirs: &[String]) -> io::Result<Vec<io::Result<ScanReply>>> {
+        let mut replies = Vec::with_capacity(dirs.len());
+        for batch in dirs.chunks(SCAN_BATCH) {
+            let ends = match self.call(&Request::ScanMany {
+                dirs: batch.to_vec(),
+            })? {
+                Response::Scanned { ends } if ends.len() == batch.len() => ends,
+                Response::Error { message } => return Err(io::Error::other(message)),
+                other => return Err(io::Error::other(format!("scan answered {other:?}"))),
+            };
+            replies.extend(ends.into_iter().map(|end| match end {
+                ScanEnd::Staged { frames } => Ok(ScanReply::Staged(frames)),
+                ScanEnd::Refused { message } => Ok(ScanReply::Refused(message)),
+                ScanEnd::Failed { message } => Err(io::Error::other(message)),
+            }));
         }
+        Ok(replies)
     }
 
     /// Removes the /data code of `package` (installd rmPackageDir; its data dirs stay).

@@ -44,7 +44,9 @@ use atl_android_paths::{
     PRODUCT, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT,
     SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
 };
-use atl_broker::control::{self, ProcessGroup, Request, Response, StagedName, StartRequest};
+use atl_broker::control::{
+    self, ProcessGroup, Request, Response, ScanEnd, StagedName, StartRequest,
+};
 use atl_broker::installer_end::{self, InstallerEnd};
 use atl_broker::{
     AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
@@ -90,6 +92,7 @@ mod inherit;
 mod installed_code;
 mod package_cache;
 mod processes;
+mod scan_pool;
 mod usage;
 use processes::Processes;
 use serde::Deserialize;
@@ -1333,7 +1336,7 @@ struct Installd {
     session_mounts: Vec<Mount>,
     /// a system scan's installer view besides `mounts`: /system, /product, /system_ext read-only at their Android paths and the host files their links name at their own
     scan_mounts: Vec<Mount>,
-    /// the installed /data packages passed as `--data-package` (installed_code::data_packages): the only `/data/app/<name>` dirs a `Scan` may name
+    /// the installed /data packages passed as `--data-package` (installed_code::data_packages): the only `/data/app/<name>` dirs a `ScanMany` may name
     data_packages: BTreeSet<String>,
     /// the boot scan's parses of earlier starts
     cache: package_cache::PackageCache,
@@ -1784,11 +1787,30 @@ impl Host {
         Ok(())
     }
 
-    /// Request `Scan`: runs the installer over package dir `dir` (an Android path) where it lies: a preinstalled dir atl-services-types `system_packages::scan` finds in the root (parse only, no
+    /// Request `ScanMany`: [`Host::scan`] of every dir, several at once ([`scan_pool`]); a dir's failure is its own end.
+    fn scan_many(&self, dirs: &[String]) -> Response {
+        let start = Instant::now();
+        let scans = scan_pool::in_order(dirs, scan_pool::width(), |dir| {
+            self.scan(dir).unwrap_or_else(|e| {
+                log(format_args!("control request failed: {e:#}"));
+                let message = format!("{e:#}");
+                (ScanEnd::Failed { message }, false)
+            })
+        });
+        let hits = scans.iter().filter(|(_, hit)| *hit).count();
+        log(format_args!(
+            "package scan: {} dirs, {hits} cached, {} ms",
+            dirs.len(),
+            start.elapsed().as_millis()
+        ));
+        control::scanned(scans.into_iter().map(|(end, _)| end).collect())
+    }
+
+    /// Runs the installer over package dir `dir` (an Android path) where it lies: a preinstalled dir atl-services-types `system_packages::scan` finds in the root (parse only, no
     /// native-library root), or `/data/app/<name>` of a listed installed package (the boot-scan mode `--installed`, as an unchanged session: the install's ABI, no library copied).
     /// A package the installer would read as at its last parse is served from the cache ([`package_cache`]), no installer started.
-    /// The answer is the installer's end ([`InstallerEnd::scan_reply`]): the frames file, the parse verdict (`Refused`), or an error naming the package.
-    fn scan(&self, dir: &str) -> Result<Response> {
+    /// The answer is the installer's end ([`InstallerEnd::scan_end`]): the frames file, the parse verdict (`Refused`), or a failure naming the package; and whether the cache served it.
+    fn scan(&self, dir: &str) -> Result<(ScanEnd, bool)> {
         let i = &self.installd;
         let data = dir
             .strip_prefix(DATA_APP)
@@ -1865,7 +1887,7 @@ impl Host {
             .root
             .join("install")
             .join(format!("scan-{tag}.frames"));
-        let end = i
+        let (end, hit) = i
             .cache
             .scan(key.as_ref(), icon_arg.as_deref(), &frames, || {
                 let log_path = self.root.log(&format!("installer-scan-{tag}"));
@@ -1911,7 +1933,7 @@ impl Host {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(dir.to_owned());
         }
-        Ok(end.scan_reply(dir, &frames.to_string_lossy()))
+        Ok((end.scan_end(dir, &frames.to_string_lossy()), hit))
     }
 
     /// Request `ScanCommit`: scanned `dir` is package `package` of `uid`: its data dirs and external dirs (installd createAppData, as for any package); no ES1 fact (no native-library root).
@@ -1977,7 +1999,6 @@ impl Host {
                     code: dir.to_owned(),
                 },
             );
-        i.cache.committed();
         log(format_args!("scanned {package}: uid {uid}, code {dir}"));
         Ok(())
     }
@@ -3268,7 +3289,7 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::Abandon { session, refusal } => host
                 .abandon(session, &refusal)
                 .map(|()| Response::Abandoned),
-            Request::Scan { dir } => host.scan(&dir),
+            Request::ScanMany { dirs } => Ok(host.scan_many(&dirs)),
             Request::ScanCommit { dir, package, uid } => host
                 .scan_commit(&dir, &package, uid)
                 .map(|()| Response::Committed),
@@ -4719,8 +4740,6 @@ fn run(a: &Args) -> Result<ExitCode> {
                 * u32::try_from(a.packages.len() + system_packages::scan(&r.root)?.dirs.len())?,
     )?;
     log(format_args!("services ready"));
-    // the boot scan is over before the services report ready
-    log(format_args!("{}", host.installd.cache.summary()));
 
     if let (Some(class), Some(uid), Some(name)) = (&a.run_class, a.run_uid, &a.run_name) {
         let boot: Vec<String> = host.boot.iter().cloned().chain(run_boot).collect();
