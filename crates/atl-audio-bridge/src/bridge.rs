@@ -52,6 +52,7 @@ pub(crate) mod ffi {
         fn track_frames_flushed(track: Pin<&mut Track>) -> i64;
         fn track_frames_ready_unflushed(track: &Track) -> u64;
         fn track_frames_released(track: Pin<&mut Track>) -> i64;
+        fn track_publish_timestamp(track: Pin<&mut Track>);
         fn track_client_gain(track: Pin<&mut Track>, left: &mut f32, right: &mut f32);
         fn track_shaper_gain(track: Pin<&mut Track>, frame: i64) -> f32;
         fn track_draining(track: Pin<&mut Track>) -> bool;

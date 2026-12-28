@@ -7,6 +7,7 @@
 //! Checks: session ids nonzero and distinct; getMinBufferSize equals the expected bytes (stereo, 16-bit); AudioManager's output rate and frames-per-buffer properties are the served profile's; a track reaches STATE_INITIALIZED with a nonzero piid (AudioTrack calls baseRegisterPlayer only after native_setup succeeds, AudioTrack.java:912) and the expected frame count; the low-latency track initialises although the server refuses FAST (counted); AudioFlinger's and AudioPolicyService's calls were answered in-process; the policy engine's answers through AudioManager are judged by `policy_verdicts` (the media and ring volume groups found and distinct, the TTS legacy stream's flags FLAG_BEACON).
 //! `--break-serve` starts the app with `--no-audio-service` (atld, then the launcher): it serves neither name, so the session line must go red. `--break-cblk` starts it with `--break-cblk`: each streaming track's region is one buffer short, createTrack refuses it, and both streaming tracks fail to initialise (a static track has no buffer of its own to be short of). `--break-mix` starts it with `--break-mix`: the mixer plays silence, so the PCM checks find no tone and must go red. `--unreachable` makes the desktop's server a stale socket file (`PIPEWIRE_REMOTE` for atld): the app must still reach `done` (the launch is not fatal), its track must fail with STATE_UNINITIALIZED and a counted refusal, and no tone may reach the sink.
 //! `--volume`: the app volume on the app's host stream instead of the PCM checks (app_volume.rs).
+//! `--media`: MediaPlayer and a streaming track instead of the PCM checks (MediaRun.java, `media_verdicts`): positions and timestamps advance, and the NuPlayerRenderer threads stay idle between drains.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,7 +61,7 @@ pub struct Args {
     /// The app-volume run (app_volume.rs): the fixture sets STREAM_MUSIC through AudioManager (its index as an asset), the gate reads the node's volume back and changes it from outside; only those checks are judged (the silent recording is not).
     #[arg(long)]
     volume: bool,
-    /// The media run (MediaRun.java): MediaPlayer over an OGG and a WAV made here by ffmpeg (loop, pause, seek, stop, replay, gapless, several players, a SoundPool beside them); judged are the NuPlayerRenderer threads of each window.
+    /// The media run (MediaRun.java): MediaPlayer over an OGG and a WAV made here by ffmpeg (loop, pause, seek, stop, replay, gapless, several players, a SoundPool beside them); judged are getCurrentPosition, AudioTrack.getTimestamp and the NuPlayerRenderer threads of each window.
     #[arg(long)]
     media: bool,
 }
@@ -250,7 +251,7 @@ const FIXTURE: &str = "xtask-harness/testdata/audio";
 const TAG: &str = "AtlAudio: ";
 const DONE: &str = "AtlAudio: done";
 /// The run's time limit: the APK's start, the two binder lookups' waits (5 s each when a service is missing) and the two tracks.
-const LIMIT: Duration = Duration::from_secs(600);
+const LIMIT: Duration = Duration::from_secs(180);
 
 /// The served profile: the PCM output's granted rate and quantum, which on this host are PipeWire's defaults (`default.clock.rate`, `default.clock.quantum`). The expectation is worked from these, not read back from the service.
 const SPEC_RATE_HZ: u64 = 48_000;
@@ -673,15 +674,78 @@ fn unreachable_verdicts(app: &str, services: &str, wav: &Path) -> bool {
     ok
 }
 
+/// The media run's lines. Position: a 1x player's getCurrentPosition moves with the wall clock. Timestamp: the frames between two AudioTrack timestamps are their time apart at the track's rate, each timestamp a mix quantum coarse.
+/// Renderer: a NuPlayerRenderer that sleeps between drains stays far under a tenth of a core; one that reposts with no delay takes most of one.
+fn media_verdicts(app: &str) -> bool {
+    for l in app.lines().filter(|l| l.contains("media: ")) {
+        println!("{l}");
+    }
+    // two quanta of the served output
+    let slack_ms = i64::try_from(2 * SPEC_FRAMES * 1000 / SPEC_RATE_HZ).unwrap_or(0) + 1;
+    let position = line_value(app, "media: position ");
+    let (moved, wall) = (field(position, "delta_ms"), field(position, "wall_ms"));
+    let mut ok = verdict(
+        "media position",
+        moved
+            .zip(wall)
+            .is_some_and(|(m, w)| (m - w).abs() <= 2 * slack_ms),
+        &format!(
+            "moved {moved:?} ms in {wall:?} ms (within {} ms)",
+            2 * slack_ms
+        ),
+    );
+    let ts = line_value(app, "media: timestamp ");
+    let (got, frames, ns) = (field(ts, "ok"), field(ts, "frames"), field(ts, "ns"));
+    let rate = i64::try_from(TONE_RATE_HZ).unwrap_or(0);
+    let slack = slack_ms * rate / 1000;
+    ok &= verdict(
+        "media timestamp",
+        got == Some(1)
+            && frames
+                .zip(ns)
+                .is_some_and(|(f, n)| n > 0 && (f - n * rate / 1_000_000_000).abs() <= slack),
+        &format!("ok {got:?}, {frames:?} frames in {ns:?} ns at {rate} Hz (within {slack})"),
+    );
+    let windows: Vec<i64> = app
+        .lines()
+        .filter_map(|l| l.split("media: ").nth(1))
+        .filter_map(|l| field(Some(l), "renderer_cpu_ms").zip(field(Some(l), "wall_ms")))
+        .map(|(cpu, wall)| cpu * 100 / wall.max(1))
+        .collect();
+    let busiest = windows.iter().copied().max();
+    ok &= verdict(
+        "media renderer",
+        busiest.is_some_and(|p| p < 10),
+        &format!(
+            "busiest of {} windows: {busiest:?} % of a core (< 10)",
+            windows.len()
+        ),
+    );
+    ok
+}
+
 /// The media run's assets: its selector and one tone as OGG Vorbis and as PCM WAV.
 fn media_assets(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     fs::write(dir.join("media"), "")?;
-    for (name, seconds, codec) in [ ("tone.ogg", "1.5", "libvorbis"), ("short.ogg", "0.2", "libvorbis"), ("tone.wav", "6", "pcm_s16le")] {
+    for (name, seconds, codec) in [
+        ("tone.ogg", "1.5", "libvorbis"),
+        ("tone.wav", "6", "pcm_s16le"),
+    ] {
         host_art::exec(
             std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-                .arg(format!("sine=frequency=440:sample_rate=44100:duration={seconds}"))
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                ])
+                .arg(format!(
+                    "sine=frequency=440:sample_rate=44100:duration={seconds}"
+                ))
                 .args(["-ac", "2", "-c:a", codec])
                 .arg(dir.join(name)),
             "ffmpeg media fixture",
@@ -837,10 +901,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         });
     }
     if args.media {
-        for l in app.lines().filter(|l| l.contains("media: ")) {
-            println!("{l}");
-        }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if media_verdicts(&app) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
     if args.unreachable {
         let ok = unreachable_verdicts(&app, &services, &wav);

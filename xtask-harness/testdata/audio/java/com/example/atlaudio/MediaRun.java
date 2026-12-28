@@ -4,6 +4,9 @@ package com.example.atlaudio;
 import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTimestamp;
+import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.media.SoundPool;
 import android.os.SystemClock;
@@ -41,8 +44,9 @@ final class MediaRun implements Runnable {
             try (AssetFileDescriptor fd = context.getAssets().openFd("tone.ogg")) {
                 effect = pool.load(fd, 1);
             }
+            positionProbe();
+            timestampProbe();
             phases();
-            fuzz();
         } catch (Exception e) {
             Log.e(TAG, "media: failed", e);
         }
@@ -115,67 +119,48 @@ final class MediaRun implements Runnable {
         }
     }
 
-    private static final String[] ASSETS = {"short.ogg", "tone.ogg", "tone.wav"};
+    /** A looped OGG shorter than the renderer's 1.5 s system-clock fallback: its position moves only on the sink's timestamps. */
+    private void positionProbe() throws Exception {
+        MediaPlayer p = open("tone.ogg");
+        p.setLooping(true);
+        p.start();
+        SystemClock.sleep(300);
+        int from = p.getCurrentPosition();
+        long start = SystemClock.elapsedRealtime();
+        SystemClock.sleep(700);
+        int to = p.getCurrentPosition();
+        Log.i(TAG, "media: position delta_ms=" + (to - from) + " wall_ms=" + (SystemClock.elapsedRealtime() - start));
+        p.release();
+    }
 
-    /** Seeded random transport calls on three players; a burst whose renderers then use CPU is logged with its calls. */
-    private void fuzz() throws Exception {
-        java.util.Random r = new java.util.Random(1);
-        MediaPlayer[] players = new MediaPlayer[3];
-        boolean[] stopped = new boolean[3];
-        for (int i = 0; i < 3; i++) {
-            players[i] = open(ASSETS[i]);
-        }
-        StringBuilder calls = new StringBuilder();
-        for (int burst = 0; burst < 120; burst++) {
-            calls.setLength(0);
-            for (int k = r.nextInt(5) + 1; k > 0; k--) {
-                int i = r.nextInt(3);
-                int op = r.nextInt(9);
-                MediaPlayer p = players[i];
-                if (stopped[i] && op != 5 && op != 7) {
-                    try { p.prepare(); } catch (IllegalStateException e) { calls.append("!"); }
-                    stopped[i] = false;
-                    calls.append(i).append(":prepare ");
-                }
-                switch (op) {
-                    case 0: case 1: p.start(); break;
-                    case 2: p.pause(); break;
-                    case 3: p.seekTo(r.nextBoolean() ? 0 : r.nextInt(300)); break;
-                    case 4: p.setLooping(r.nextBoolean()); break;
-                    case 5: p.stop(); stopped[i] = true; break;
-                    case 6: p.seekTo(0); p.start(); break;
-                    case 7: p.release(); players[i] = open(ASSETS[r.nextInt(3)]); stopped[i] = false; break;
-                    default: p.pause(); p.start(); break;
-                }
-                calls.append(i).append(":").append(op).append(" ");
-                int gap = r.nextInt(4);
-                if (gap > 0) {
-                    int ms = gap == 1 ? r.nextInt(30) : gap == 2 ? r.nextInt(300) : 300 + r.nextInt(600);
-                    calls.append("+").append(ms).append(" ");
-                    SystemClock.sleep(ms);
+    /** A streaming track kept full by blocking writes: two timestamps one second apart. */
+    private void timestampProbe() throws Exception {
+        int rate = 44100;
+        AudioFormat format = new AudioFormat.Builder().setSampleRate(rate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build();
+        int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        final AudioTrack track = new AudioTrack.Builder().setAudioFormat(format).setBufferSizeInBytes(min).build();
+        track.play();
+        Thread writer = new Thread() {
+            @Override
+            public void run() {
+                short[] silence = new short[2048];
+                while (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING && track.write(silence, 0, silence.length) > 0) {
                 }
             }
-            SystemClock.sleep(SETTLE_MS);
-            Map<String, long[]> before = renderers();
-            SystemClock.sleep(500);
-            Map<String, long[]> after = renderers();
-            long cpu = 0;
-            long wakeups = 0;
-            for (Map.Entry<String, long[]> e : after.entrySet()) {
-                long[] was = before.get(e.getKey());
-                if (was != null) {
-                    cpu += e.getValue()[0] - was[0];
-                    wakeups += e.getValue()[1] - was[1];
-                }
-            }
-            if (cpu * 10 > 100 || wakeups > 100) {
-                Log.i(TAG, "media: SPIN burst=" + burst + " cpu_ms=" + cpu * 10 + " wakeups=" + wakeups + " calls=" + calls);
-            }
-        }
-        Log.i(TAG, "media: fuzz done");
-        for (MediaPlayer p : players) {
-            p.release();
-        }
+        };
+        writer.start();
+        AudioTimestamp a = new AudioTimestamp();
+        AudioTimestamp b = new AudioTimestamp();
+        SystemClock.sleep(500);
+        boolean first = track.getTimestamp(a);
+        SystemClock.sleep(1000);
+        boolean second = track.getTimestamp(b);
+        Log.i(TAG, "media: timestamp ok=" + (first && second ? 1 : 0) + " frames=" + (b.framePosition - a.framePosition)
+                + " ns=" + (b.nanoTime - a.nanoTime));
+        track.stop();
+        writer.join();
+        track.release();
     }
 
     private MediaPlayer open(String asset) throws IOException {

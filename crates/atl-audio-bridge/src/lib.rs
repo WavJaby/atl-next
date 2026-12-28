@@ -474,6 +474,12 @@ impl Mix {
         MUTED.store(muted, Ordering::Relaxed);
         self.out.fill(0.0);
         bridge::ffi::mix_process(self.inner.pin_mut());
+        // each mix cycle, as AOSP's threadLoop does for its active tracks
+        for name in &self.enabled {
+            if let Some(track) = self.tracks.get_mut(name) {
+                bridge::ffi::track_publish_timestamp(track.proxy.pin_mut());
+            }
+        }
         self.next = 0;
     }
 

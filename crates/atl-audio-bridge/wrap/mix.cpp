@@ -6,6 +6,7 @@
 #include <new>
 
 #include <binder/Parcel.h>
+#include <utils/Timers.h>
 
 #include "audio_utils/format.h"
 #include "audio_utils/minifloat.h"
@@ -190,6 +191,15 @@ uint64_t track_frames_ready_unflushed(const Track& track) {
 
 int64_t track_frames_flushed(Track& track) {
     return track.proxy->framesFlushed();
+}
+
+// Track::updateTrackFrameInfo (Tracks.cpp) for an output that gives no presentation position: the SERVER location alone, as AOSP leaves KERNEL invalid when the HAL has none. The frame map it runs sink positions through is the identity there.
+void track_publish_timestamp(Track& track) {
+    android::ExtendedTimestamp timestamp;
+    timestamp.mPosition[android::ExtendedTimestamp::LOCATION_SERVER] = track.proxy->framesReleased();
+    timestamp.mTimeNs[android::ExtendedTimestamp::LOCATION_SERVER] = systemTime();
+    timestamp.mFlushed = track.proxy->framesFlushed();
+    track.proxy->setTimestamp(timestamp);
 }
 
 int64_t track_frames_released(Track& track) {

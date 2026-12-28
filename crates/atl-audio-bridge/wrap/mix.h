@@ -76,6 +76,8 @@ int64_t track_frames_flushed(Track& track);
 /// framesReadySafe: framesReady without applying a pending flush (a full buffer while one is pending).
 uint64_t track_frames_ready_unflushed(const Track& track);
 int64_t track_frames_released(Track& track);
+/// AudioTrackServerProxy::setTimestamp with the frames released so far, at now (CLOCK_MONOTONIC): what the client's getTimestamp reads.
+void track_publish_timestamp(Track& track);
 /// The client's volume, unpacked from the control block (getVolumeLR; float_from_gain of each side).
 void track_client_gain(Track& track, float& left, float& right);
 /// VolumeHandler::getVolume(frame).first: the track's shaper gain at `frame` (Threads.cpp:5860-5862).
