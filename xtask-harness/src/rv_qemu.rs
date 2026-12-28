@@ -15,6 +15,8 @@
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
 //! 9. fp2: scalar float operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patches `guarded f32 ... on the host FPU` and `inline float compare and conversions`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
+//! 10. tbinval: the guest program of `test qemu` (testdata/qemu/tbinval.c: translated code follows changes to the guest's pages; return stack cases) under the same `qemu-aarch64`, on the baseline model alone (the return stack has no V code; about a minute a model). The only gate with a host that has the return stack: on x86_64 the `ret-` cases prove the expected results alone.
+//!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -29,7 +31,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::ndk::NdkTarget;
 use xtask::user_qemu;
 
-use crate::{arches, cross, deps, qemu, qemu_spike, verdict};
+use crate::{arches, cross, deps, qemu, qemu_gate, qemu_spike, verdict};
 
 const CMD: &str = "rv-qemu";
 const FIXTURES: &str = "xtask-harness/testdata/rv-qemu";
@@ -40,6 +42,8 @@ const V_MODELS: [&str; 2] = ["rva23u64,vlen=128", "rva23u64,vlen=256"];
 const UNIT_CRATES: [&str; 2] = ["atl-property-service", "atl-native-bridge"];
 /// The guest of check 5: the translated ISA whose engine the riscv64 gates run.
 const GUEST: &str = "arm64";
+/// The case of check 10's program that two emulators cannot run dependably.
+const TBINVAL_SKIP: &str = "ret-race";
 /// SIGILL: how a core without V answers the probe's vsetvli.
 const SIGILL: i32 = 4;
 
@@ -186,6 +190,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .static_exe(&[&fx.join("tcg_vreg.c")], &work.join("tcg_vreg"))?;
     let fp2 = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_fp2.c")], &work.join("tcg_fp2"))?;
+    let tbinval = qemu_gate::build_guest(root, &build, &work, qemu_gate::TBINVAL_SRC, "tbinval")?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -251,6 +256,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             );
             check("vreg-reach", run.vreg_reach(model, &engine, &vreg, &work)?);
             check("fp2", run.fp2(model, &engine, &fp2, &work)?);
+            if model.baseline {
+                check("tbinval", run.tbinval(model, &engine, &tbinval)?);
+            }
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -625,6 +633,25 @@ impl Runner {
         Ok(fp2_result(&cases, &plain, &asm))
     }
 
+    fn tbinval(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+    ) -> Result<Result<String, String>> {
+        // the default guest cpu: the FPCR.AH and BTI cases need its features
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine).arg(guest).arg(format!("-{TBINVAL_SKIP}"));
+        let start = std::time::Instant::now();
+        let output = self.output(cmd, "tbinval")?;
+        Ok(tbinval_result(&output).map(|()| {
+            format!(
+                "every case but {TBINVAL_SKIP}, {:.0} s",
+                start.elapsed().as_secs_f64()
+            )
+        }))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -860,6 +887,21 @@ fn fp2_result(cases: &Output, plain: &Output, asm: &str) -> Result<String, Strin
     Ok(last)
 }
 
+/// Check 10: the program ran every case and said so.
+fn tbinval_result(output: &Output) -> Result<(), String> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && text == qemu_gate::TBINVAL_OK {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "{}: {} {}",
+        output.status,
+        text.lines().next().unwrap_or("no output"),
+        stderr.lines().last().unwrap_or_default()
+    ))
+}
+
 /// Check 5: every fixture line `ok`, and the engine's generated code holds V instructions exactly when V=1 (`in_asm` logs the blocks the outer QEMU translates, the inner one's generated code among them).
 fn engine_result(output: &Output, asm: &str, v: bool) -> Result<String, String> {
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1054,6 +1096,26 @@ mod tests {
         assert!(fp2_result(&cases, &plain, &ran).is_err());
         let wrong = out("fp2 wrong, 9 cases, 1 wrong\n", ok());
         assert!(fp2_result(&wrong, &plain, div).is_err());
+    }
+
+    #[test]
+    fn tbinval_needs_the_ok_line_and_exit_0() {
+        let ok = "tbinval: ok
+";
+        assert!(tbinval_result(&out(ok, ExitStatus::from_raw(0))).is_ok());
+        assert!(tbinval_result(&out(ok, ExitStatus::from_raw(1 << 8))).is_err());
+        let failed = out(
+            "tbinval: FAIL ret-deep
+",
+            ExitStatus::from_raw(1 << 8),
+        );
+        assert!(
+            tbinval_result(&failed)
+                .unwrap_err()
+                .contains("FAIL ret-deep")
+        );
+        // died before its line
+        assert!(tbinval_result(&out("", ExitStatus::from_raw(0))).is_err());
     }
 
     #[test]

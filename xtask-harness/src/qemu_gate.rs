@@ -28,8 +28,8 @@ use crate::verdict::{Failure, Verdict};
 /// The hello program: a repo fixture, a stand-in for an NDK-built app executable (CLAUDE.md, C/C++ test fixtures).
 const HELLO_SRC: &str = "xtask-harness/testdata/qemu/hello.c";
 /// The translation-cache fixture (aarch64): mprotect, munmap, remap and rewrite of code pages.
-const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
-const TBINVAL_OK: &str = "tbinval: ok\n";
+pub(crate) const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
+pub(crate) const TBINVAL_OK: &str = "tbinval: ok\n";
 /// madvise on a host mapping under identity mapping.
 const MADVISE_SRC: &str = "xtask-harness/testdata/qemu/madvise.c";
 const MADVISE_OK: &str = "madvise: ok\n";
@@ -260,7 +260,13 @@ fn guest_program(
 }
 
 /// Builds `src` (a repo fixture) static for the arch's bionic as `gate/<name>`.
-fn build_guest(root: &Path, b: &Build, gate: &Path, src: &str, name: &str) -> Result<PathBuf> {
+pub(crate) fn build_guest(
+    root: &Path,
+    b: &Build,
+    gate: &Path,
+    src: &str,
+    name: &str,
+) -> Result<PathBuf> {
     let ndk = crate::ndk::default_ndk(root)?;
     let bin = gate.join(name);
     let src = root.join(src);

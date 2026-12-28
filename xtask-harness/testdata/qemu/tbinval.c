@@ -1078,7 +1078,7 @@ static const struct {
     {"ret-deep", ret_deep},
 };
 
-// no argument: every case in order (ret-flush and lookup-flush need a process that has started no thread yet), up to the first failure; else the named one alone
+// no argument: every case in order (ret-flush and lookup-flush need a process that has started no thread yet), up to the first failure; `name`: that case alone; `-name`: every case but that one
 int main(int argc, char **argv) {
     pg = sysconf(_SC_PAGESIZE);
     struct sigaction sa;
@@ -1090,16 +1090,17 @@ int main(int argc, char **argv) {
         printf("tbinval: FAIL sigaction\n");
         return 1;
     }
-    int ran = 0;
-    for (size_t i = 0; i < sizeof cases / sizeof *cases && !failed; i++) {
-        if (argc < 2 || !strcmp(argv[1], cases[i].name)) {
-            cases[i].run();
-            ran++;
-        }
-    }
-    if (!ran) {
+    const size_t n = sizeof cases / sizeof *cases;
+    const char *only = argc > 1 && argv[1][0] != '-' ? argv[1] : NULL;
+    const char *skip = argc > 1 && argv[1][0] == '-' ? argv[1] + 1 : NULL;
+    size_t named = 0;
+    for (size_t i = 0; i < n; i++) named += argc > 1 && !strcmp(only ? only : skip, cases[i].name);
+    if (argc > 1 && !named) {
         printf("tbinval: FAIL no such case\n");
         return 1;
+    }
+    for (size_t i = 0; i < n && !failed; i++) {
+        if (only ? !strcmp(only, cases[i].name) : !skip || strcmp(skip, cases[i].name)) cases[i].run();
     }
     if (failed) {
         return 1;
