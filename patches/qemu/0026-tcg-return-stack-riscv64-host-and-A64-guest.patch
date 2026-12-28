@@ -1,0 +1,682 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 20:21:11 +0800
+Subject: [PATCH] tcg: return stack, riscv64 host and A64 guest
+
+A guest call pushes its return pc and the host address of its TB's second
+goto_tb; a guest return whose pc equals the top entry's jumps there instead of
+looking the TB up. Everything else takes the lookup as before.
+
+The second goto_tb of a TB is linked and unlinked like any other, so the
+address stays right when the TB it leads to is invalidated. It may also be
+entered after its own TB was: tb_remove_from_jmp_list now resets it. tb_flush
+and a change of hflags empty the stack.
+
+New op label_ptr: the host address of a label of the TB.
+
+Upstream-Status: Pending
+Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/cpu-exec.c             |  7 ++++
+ accel/tcg/tb-jmp-cache.h         | 38 +++++++++++++++++++
+ accel/tcg/tb-maint.c             |  9 +++--
+ accel/tcg/translate-all.c        | 10 +++++
+ accel/tcg/translator.c           | 63 ++++++++++++++++++++++++++++++++
+ include/exec/tb-flush.h          |  9 +++++
+ include/exec/translation-block.h |  6 +++
+ include/exec/translator.h        | 29 +++++++++++++++
+ include/hw/core/cpu.h            |  1 +
+ include/tcg/tcg-op-common.h      | 16 ++++++++
+ include/tcg/tcg-opc.h            |  2 +
+ target/arm/tcg/hflags.c          | 15 +++++++-
+ target/arm/tcg/translate-a64.c   | 39 ++++++++++++++++++++
+ target/arm/tcg/translate.h       |  4 ++
+ tcg/riscv64/tcg-target.c.inc     |  8 ++++
+ tcg/riscv64/tcg-target.h         |  1 +
+ tcg/tcg-op.c                     | 13 +++++++
+ tcg/tcg.c                        | 45 +++++++++++++++++++++++
+ 18 files changed, 310 insertions(+), 5 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4e6c8269d8fd1b6eee3e7b26d552b5a604cb99df..22792aecaad92c2b702d7c5bc60bc04aaf3401cc 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -31,6 +31,7 @@
+ #include "exec/page-protection.h"
+ #include "exec/mmap-lock.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-flush.h"
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
+@@ -1098,7 +1099,13 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     /* Pick up one-insn-per-tb and -d nochain from the command line. */
+     tcg_update_cflags(cpu);
+ 
++#ifdef TCG_TARGET_RET_STACK
++    cpu->tb_jmp_cache = g_malloc0(sizeof(CPUJumpCache) + RET_STACK_ALLOC);
++    ret_stack_guard(cpu->tb_jmp_cache)->pc = RET_STACK_GUARD_PC;
++    tcg_flush_ret_stack(cpu);
++#else
+     cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
++#endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index eb1a65d659e43d9de2a32379e9d4e2e89716cad4..485b58b49485c8adc52cfb6bc1b540d95a58bd66 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -40,6 +40,44 @@ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
+     CPUJumpCacheEntry set[TB_JMP_CACHE_SETS][TB_JMP_CACHE_WAYS];
+     uint8_t next[TB_JMP_CACHE_SETS]; /* way of the next insertion */
++    uint8_t ret_stack[]; /* TCG_TARGET_RET_STACK: RET_STACK_ALLOC bytes */
+ } CPUJumpCache;
+ 
++/*
++ * The return stack: a guest call pushes its return pc and the host address of
++ * its TB's jump 1 (tb->ret_landing); a guest return whose pc equals the top
++ * entry's jumps there.  Anything else takes the lookup and pops nothing.
++ *
++ * The ring begins at a multiple of twice its size, so a push wraps by
++ * clearing one bit.  A pop does not wrap: below the ring lies a guard entry
++ * that no return matches.  Hence all entries between the guard and the top
++ * were written since the stack was last emptied, and to empty it is to point
++ * the top at the guard.
++ *
++ * The host address stays right without a check, because
++ *  - it is jump 1 of a TB: invalidating the TB it leads to resets it, and so
++ *    does invalidating the TB it is in (tb_remove_from_jmp_list);
++ *  - tb_flush, the only thing that frees code, empties all stacks;
++ *  - a jump may only lead to a TB of the same cpu state flags, so the target
++ *    empties the stack when they change.
++ * Entries are only used by their own CPU's thread.
++ */
++#define RET_STACK_ENTRIES 32
++typedef struct RetStackEntry {
++    uint64_t pc;
++    uintptr_t host;
++} RetStackEntry;
++#define RET_STACK_SIZE (RET_STACK_ENTRIES * sizeof(RetStackEntry))
++QEMU_BUILD_BUG_ON(RET_STACK_SIZE & (RET_STACK_SIZE - 1));
++#define RET_STACK_ALLOC (sizeof(RetStackEntry) + 3 * RET_STACK_SIZE)
++/* No canonical pc: bits 63:56 differ from bit 55. */
++#define RET_STACK_GUARD_PC (1ull << 56)
++
++static inline RetStackEntry *ret_stack_guard(CPUJumpCache *jc)
++{
++    uintptr_t first = (uintptr_t)jc->ret_stack + sizeof(RetStackEntry);
++
++    return (RetStackEntry *)ROUND_UP(first, 2 * RET_STACK_SIZE) - 1;
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 6870e015b049e4e59d55b356f8dfddfed107e14b..ce6c6a26975ed5aa8b4ed074a04ac652103189d8 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -815,6 +815,7 @@ static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     TranslationBlock *dest;
+     TranslationBlock *tb;
+     uintptr_t *pprev;
++    bool reset;
+     int n;
+ 
+     /* mark the LSB of jmp_dest[] so that no further jumps can be inserted */
+@@ -844,11 +845,13 @@ static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+      * We first acquired the lock, and since the destination pointer matches,
+      * we know for sure that @orig is in the jmp list.
+      */
+-    if (dest == orig) {
++    reset = dest == orig || (n_orig == 1 && orig->ret_landing);
++    if (reset) {
+         /*
+          * In the case of a TB that links to itself, removing the entry
+          * from the list means that it won't be present later during
+-         * tb_jmp_unlink -- unlink now.
++         * tb_jmp_unlink -- unlink now.  The same holds for a jump that
++         * return stacks still lead to: it must not outlive @dest.
+          */
+         tb_reset_jump(orig, n_orig);
+     }
+@@ -858,7 +861,7 @@ static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+             *pprev = tb->jmp_list_next[n];
+             /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+             qemu_spin_unlock(&dest->jmp_lock);
+-            return dest == orig;
++            return reset;
+         }
+         pprev = &tb->jmp_list_next[n];
+     }
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index cf13557ee73581816704a1450a505075d01cc3a7..a7e777ad65b9ce1c3bdcf58ebaed2df940abcf17 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -638,4 +638,14 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+             qatomic_set(&jc->set[i][w].tb, NULL);
+         }
+     }
++    tcg_flush_ret_stack(cpu);
++}
++
++void tcg_flush_ret_stack(CPUState *cpu)
++{
++#ifdef TCG_TARGET_RET_STACK
++    if (cpu->tb_jmp_cache) {
++        cpu->neg.ret_stack_top = ret_stack_guard(cpu->tb_jmp_cache);
++    }
++#endif
+ }
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 892a2319fdd69e16af17892a4934e004b28c4211..b8700e1ebeb36556abd46f3750fe2d4f4568ad5c 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -20,9 +20,11 @@
+ #endif
+ #include "exec/plugin-gen.h"
+ #include "tcg/tcg-op-common.h"
++#include "tcg/tcg-temp-internal.h"
+ #include "internal-common.h"
+ #include "disas/disas.h"
+ #include "tb-internal.h"
++#include "tb-jmp-cache.h"
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void set_can_do_io(DisasContextBase *db, bool val)
+@@ -152,6 +154,67 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest)
+     return use_cross_page_goto_tb() || translator_is_same_page(db, dest);
+ }
+ 
++bool translator_use_ret_stack(const DisasContextBase *db)
++{
++#ifdef TCG_TARGET_RET_STACK
++    /* Exec logging: only the lookup helper logs the blocks it enters. */
++    return !(tb_cflags(db->tb) &
++             (CF_NO_GOTO_TB | CF_NO_GOTO_PTR | CF_PCREL)) &&
++           use_cross_page_goto_tb() &&
++           !qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC);
++#else
++    return false;
++#endif
++}
++
++#define RET_STACK_TOP_OFS \
++    ((intptr_t)offsetof(CPUState, neg.ret_stack_top) - \
++     (intptr_t)sizeof(CPUState))
++
++TCGLabel *translator_push_ret(TCGv_i64 pc)
++{
++    TCGLabel *landing = gen_new_label();
++    TCGv_ptr top = tcg_temp_ebb_new_ptr();
++    TCGv_ptr host = tcg_temp_ebb_new_ptr();
++    TCGv_i64 next = tcg_temp_ebb_new_i64();
++
++    tcg_gen_ld_ptr(top, tcg_env, RET_STACK_TOP_OFS);
++    tcg_gen_label_ptr(host, landing);
++    tcg_gen_extu_ptr_i64(next, top);
++    tcg_gen_addi_i64(next, next, sizeof(RetStackEntry));
++    tcg_gen_andi_i64(next, next, ~(int64_t)RET_STACK_SIZE);
++    tcg_gen_trunc_i64_ptr(top, next);
++    tcg_gen_st_i64(pc, top, offsetof(RetStackEntry, pc));
++    tcg_gen_st_ptr(host, top, offsetof(RetStackEntry, host));
++    tcg_gen_st_ptr(top, tcg_env, RET_STACK_TOP_OFS);
++
++    tcg_temp_free_i64(next);
++    tcg_temp_free_ptr(host);
++    tcg_temp_free_ptr(top);
++    return landing;
++}
++
++void translator_pop_ret(TCGv_i64 pc)
++{
++    TCGLabel *miss = gen_new_label();
++    TCGv_ptr top = tcg_temp_ebb_new_ptr();
++    TCGv_ptr host = tcg_temp_ebb_new_ptr();
++    TCGv_i64 entry_pc = tcg_temp_ebb_new_i64();
++
++    tcg_gen_ld_ptr(top, tcg_env, RET_STACK_TOP_OFS);
++    tcg_gen_ld_i64(entry_pc, top, offsetof(RetStackEntry, pc));
++    tcg_gen_brcond_i64(TCG_COND_NE, pc, entry_pc, miss);
++    tcg_gen_ld_ptr(host, top, offsetof(RetStackEntry, host));
++    tcg_gen_addi_ptr(top, top, -(intptr_t)sizeof(RetStackEntry));
++    tcg_gen_st_ptr(top, tcg_env, RET_STACK_TOP_OFS);
++    tcg_gen_goto_ptr(host);
++    gen_set_label(miss);
++
++    tcg_temp_free_i64(entry_pc);
++    tcg_temp_free_ptr(host);
++    tcg_temp_free_ptr(top);
++}
++
+ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+                      vaddr pc, void *host_pc, const TranslatorOps *ops,
+                      DisasContextBase *db, TCGType addr_type)
+diff --git a/include/exec/tb-flush.h b/include/exec/tb-flush.h
+index e971d4ba6d69b9f666b75c7ede5948e2c2e6e224..479d5f18b103930ed7b7c7beb90e3c53917abd94 100644
+--- a/include/exec/tb-flush.h
++++ b/include/exec/tb-flush.h
+@@ -35,4 +35,13 @@ void queue_tb_flush(CPUState *cs);
+ 
+ void tcg_flush_jmp_cache(CPUState *cs);
+ 
++/**
++ * tcg_flush_ret_stack() - forget the calls whose returns are predicted
++ * @cs: CPUState, the caller's own or one that does not run
++ *
++ * The target calls this when what cpu_get_tb_cpu_state() returns, apart from
++ * the pc, has changed: a predicted return does not compare it.
++ */
++void tcg_flush_ret_stack(CPUState *cs);
++
+ #endif /* _TB_FLUSH_H_ */
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 5a7a638b087f066764242b81ec6813d3b0b383f0..c86c413d95dbd4d48e91d0b96f77154efb1d1b57 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -126,6 +126,12 @@ struct TranslationBlock {
+ #define TB_JMP_OFFSET_INVALID 0xffff /* indicates no jump generated */
+     uint16_t jmp_reset_offset[2]; /* offset of original jump target */
+     uint16_t jmp_insn_offset[2];  /* offset of direct jump insn */
++    /*
++     * Jump 1 is where the return of the call that ends this TB lands.  Its
++     * host address is on return stacks (tb-jmp-cache.h), so other TBs may
++     * run it after this one was invalidated.
++     */
++    bool ret_landing;
+     uintptr_t jmp_target_addr[2]; /* target address */
+ 
+     /*
+diff --git a/include/exec/translator.h b/include/exec/translator.h
+index 4e6e424e7cfc194626307f970502ecb1ad9ab902..a70a39e06f3159e58444e05504dbe093ec069d6c 100644
+--- a/include/exec/translator.h
++++ b/include/exec/translator.h
+@@ -164,6 +164,35 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+  */
+ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
+ 
++/**
++ * translator_use_ret_stack
++ * @db: Disassembly context
++ *
++ * Return true if calls and returns in this TB may use the return stack
++ * (accel/tcg/tb-jmp-cache.h).  Both ends need the same conditions as a direct
++ * jump to any page.
++ */
++bool translator_use_ret_stack(const DisasContextBase *db);
++
++/**
++ * translator_push_ret
++ * @pc: the return address
++ *
++ * Emit the push of a call.  The caller ends the TB with the returned label,
++ * goto_tb(1) and an exit to @pc.
++ */
++TCGLabel *translator_push_ret(TCGv_i64 pc);
++
++/**
++ * translator_pop_ret
++ * @pc: the return address, as it will be compared with that of the call: no
++ *      value RET_STACK_GUARD_PC possible
++ *
++ * Emit the jump to the landing of the matching call.  The code after it runs
++ * when there is none; the cpu state must be complete before, pc included.
++ */
++void translator_pop_ret(TCGv_i64 pc);
++
+ /**
+  * translator_io_start
+  * @db: Disassembly context
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 5b7c330047dc7ab830339b51742bc99a90a30379..3fc7d1dde8378aa550c8495de85c925c3f4940d3 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -381,6 +381,7 @@ typedef struct CPUNegativeOffsetState {
+     uint64_t plugin_mem_value_high;
+     int32_t plugin_cb_flags;
+ #endif
++    void *ret_stack_top; /* the current entry, see accel/tcg/tb-jmp-cache.h */
+     IcountDecr icount_decr;
+     bool can_do_io;
+ } CPUNegativeOffsetState;
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index 714cc3ce8e6fb517fee8bacd04d302d57427b5db..71f562f6fd0e183b706de494d448e4d33c030720 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -60,6 +60,22 @@ QEMU_ARG_NONNULL void gen_set_label(TCGLabel *l);
+ QEMU_ARG_NONNULL void tcg_gen_br(TCGLabel *l);
+ void tcg_gen_mb(TCGBar);
+ 
++/**
++ * tcg_gen_label_ptr() - the host address of a label of this TB
++ * @ret: output
++ * @l: label; may be set later.  It counts as used, so its code is kept.
++ *
++ * Only with TCG_TARGET_RET_STACK.  The address is valid until the next
++ * tb_flush, also after this TB was invalidated.
++ */
++QEMU_ARG_NONNULL void tcg_gen_label_ptr(TCGv_ptr ret, TCGLabel *l);
++
++/**
++ * tcg_gen_goto_ptr() - jump to a host address inside a TB
++ * @ptr: address from tcg_gen_label_ptr
++ */
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
++
+ /**
+  * tcg_gen_exit_tb() - output exit_tb TCG operation
+  * @tb: The TranslationBlock from which we are exiting
+diff --git a/include/tcg/tcg-opc.h b/include/tcg/tcg-opc.h
+index 89703c5c16cfc90d467f202554bd7fb124154dfb..7621efd94a9cd649269b94482726c00771df919a 100644
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -36,6 +36,8 @@ DEF(call, 0, 0, 3, TCG_OPF_CALL_CLOBBER | TCG_OPF_NOT_PRESENT)
+ DEF(br, 0, 0, 1, TCG_OPF_BB_END | TCG_OPF_NOT_PRESENT)
+ DEF(brcond, 0, 2, 2, TCG_OPF_BB_END | TCG_OPF_COND_BRANCH | TCG_OPF_INT)
+ 
++DEF(label_ptr, 1, 0, 1, TCG_OPF_NOT_PRESENT)
++
+ DEF(mb, 0, 0, 1, TCG_OPF_NOT_PRESENT)
+ 
+ DEF(mov, 1, 1, 0, TCG_OPF_INT | TCG_OPF_NOT_PRESENT)
+diff --git a/target/arm/tcg/hflags.c b/target/arm/tcg/hflags.c
+index c0b47f484e65fd1e79fbe9b5117f0184e914fa87..fa5b441e8a4ad6181bf219a2ab0396e5c8237796 100644
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -11,6 +11,7 @@
+ #include "internals.h"
+ #include "cpu-features.h"
+ #include "exec/translation-block.h"
++#include "exec/tb-flush.h"
+ #include "accel/tcg/cpu-ops.h"
+ #include "cpregs.h"
+ 
+@@ -691,9 +692,19 @@ static CPUARMTBFlags rebuild_hflags_internal(CPUARMState *env)
+     }
+ }
+ 
++/* A return on the return stack leads to a TB of the flags of its call. */
++static void set_hflags_a64(CPUARMState *env, CPUARMTBFlags flags)
++{
++    if (flags.flags != env->hflags.flags ||
++        flags.flags2 != env->hflags.flags2) {
++        env->hflags = flags;
++        tcg_flush_ret_stack(env_cpu(env));
++    }
++}
++
+ void arm_rebuild_hflags(CPUARMState *env)
+ {
+-    env->hflags = rebuild_hflags_internal(env);
++    set_hflags_a64(env, rebuild_hflags_internal(env));
+ }
+ 
+ /*
+@@ -742,7 +753,7 @@ void HELPER(rebuild_hflags_a64)(CPUARMState *env, int el)
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+ 
+-    env->hflags = rebuild_hflags_a64(env, el, fp_el, mmu_idx);
++    set_hflags_a64(env, rebuild_hflags_a64(env, el, fp_el, mmu_idx));
+ }
+ 
+ static void assert_hflags_rebuild_correctly(CPUARMState *env)
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..c3ef3835cb5b3de49e0c5b6da78f6db03a8d471b 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -582,6 +582,36 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+     }
+ }
+ 
++/*
++ * The return stack (accel/tcg/tb-jmp-cache.h).  With TBI0 no return has the
++ * pc of the guard entry.  hflags.c empties the stack when the flags change;
++ * BTYPE is not among them, but it is 0 after a return.
++ */
++static bool use_ret_stack(DisasContext *s)
++{
++    return !s->ss_active && !s->gcs_en && (s->tbii & 1) &&
++           translator_use_ret_stack(&s->base);
++}
++
++static void gen_push_ret(DisasContext *s, TCGv_i64 link)
++{
++    if (use_ret_stack(s)) {
++        s->ret_landing = translator_push_ret(link);
++    }
++}
++
++/* After the last op of a TB that ends with a call. */
++static void gen_ret_landing(DisasContext *s)
++{
++    if (s->ret_landing) {
++        gen_set_label(s->ret_landing);
++        s->ret_landing = NULL;
++        tcg_gen_goto_tb(1);
++        tcg_gen_movi_i64(cpu_pc, s->pc_curr + 4);
++        tcg_gen_exit_tb(s->base.tb, 1);
++    }
++}
++
+ /*
+  * Register access functions
+  *
+@@ -1747,9 +1777,11 @@ static bool trans_BL(DisasContext *s, arg_i *a)
+         gen_add_gcs_record(s, link);
+     }
+     tcg_gen_mov_i64(cpu_reg(s, 30), link);
++    gen_push_ret(s, link);
+ 
+     reset_btype(s);
+     gen_goto_tb(s, 0, a->imm);
++    gen_ret_landing(s);
+     return true;
+ }
+ 
+@@ -1938,6 +1970,7 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
+     }
+     gen_a64_set_pc(s, cpu_reg(s, a->rn));
+     tcg_gen_mov_i64(cpu_reg(s, 30), link);
++    gen_push_ret(s, link);
+ 
+     set_btype_for_blr(s);
+     s->base.is_jmp = DISAS_JUMP;
+@@ -1953,6 +1986,7 @@ static bool trans_RET(DisasContext *s, arg_r *a)
+     } else {
+         gen_a64_set_pc(s, target);
+     }
++    s->is_ret = true;
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -2031,6 +2065,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
+     } else {
+         gen_a64_set_pc(s, dst);
+     }
++    s->is_ret = true;
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -11356,7 +11391,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             tcg_gen_lookup_and_goto_ptr();
+             break;
+         case DISAS_JUMP:
++            if (dc->is_ret && use_ret_stack(dc)) {
++                translator_pop_ret(cpu_pc);
++            }
+             gen_a64_lookup_and_goto_ptr();
++            gen_ret_landing(dc);
+             break;
+         case DISAS_NORETURN:
+         case DISAS_SWI:
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index 2a5a4c6cfedc360944d3feb6d8fd7fc9b19e153e..3781a5b3fcb05ef0866429c367766b279f136cc6 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -43,6 +43,10 @@ typedef struct DisasContext {
+ 
+     /* The address of the current instruction being translated. */
+     vaddr pc_curr;
++    /* Where the return of the call that ends the TB lands, or NULL. */
++    TCGLabel *ret_landing;
++    /* The TB ends with a return. */
++    bool is_ret;
+     /*
+      * fp_host_slow(): nonzero if FPST_A64 rules out the host FPU.  Computed
+      * when fp_slow_labels was the label count; NULL if not yet, or if the
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 2319583be6981e3ebed04217a1a70d1159dc23f3..8beaeee45b82e356b57469781d7f7c60d838fb55 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -1200,6 +1200,14 @@ static void tcg_out_br(TCGContext *s, TCGLabel *l)
+     tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
+ }
+ 
++static void tcg_out_label_ptr(TCGContext *s, TCGReg ret, TCGLabel *l)
++{
++    /* R_RISCV_CALL fits: addi has its immediate where jalr has it. */
++    tcg_out_reloc(s, s->code_ptr, R_RISCV_CALL, l, 0);
++    tcg_out_opc_upper(s, OPC_AUIPC, ret, 0);
++    tcg_out_opc_imm(s, OPC_ADDI, ret, ret, 0);
++}
++
+ static const struct {
+     RISCVInsn op;
+     bool swap;
+diff --git a/tcg/riscv64/tcg-target.h b/tcg/riscv64/tcg-target.h
+index a11fd6e38b9d1619f6ab707fad5227268791d02c..9c0bc5f8f6c578b9d7fc9d41479cf708bf762e26 100644
+--- a/tcg/riscv64/tcg-target.h
++++ b/tcg/riscv64/tcg-target.h
+@@ -28,6 +28,7 @@
+ #define TCG_TARGET_INSN_UNIT_SIZE 4
+ #define TCG_TARGET_NB_REGS 64
+ #define TCG_TARGET_DEFERRED_JMP_FLUSH 1
++#define TCG_TARGET_RET_STACK 1
+ #define MAX_CODE_GEN_BUFFER_SIZE  ((size_t)-1)
+ 
+ typedef enum {
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index ec9f2986ccd6097db309f538fa425605242630ff..6f43f1070660e690d3d85f25ce6ddf3356c68334 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -186,6 +186,19 @@ void tcg_gen_br(TCGLabel *l)
+     add_as_label_use(l, tcg_gen_op1(INDEX_op_br, 0, label_arg(l)));
+ }
+ 
++void tcg_gen_label_ptr(TCGv_ptr ret, TCGLabel *l)
++{
++    add_as_label_use(l, tcg_gen_op2(INDEX_op_label_ptr, TCG_TYPE_PTR,
++                                    tcgv_ptr_arg(ret), label_arg(l)));
++}
++
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    tcg_debug_assert(!(tcg_ctx->gen_tb->cflags & CF_NO_GOTO_PTR));
++    plugin_gen_disable_mem_helpers();
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_mb(TCGBar mb_type)
+ {
+ #ifdef CONFIG_USER_ONLY
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index c4fb19cfdd5dd1452b1b7e61f194508757aafdf3..4d5eb69cb45a884c99332f9c9602d533ea6f4830 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -2423,6 +2423,13 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_goto_ptr:
+         return true;
+ 
++    case INDEX_op_label_ptr:
++#ifdef TCG_TARGET_RET_STACK
++        return type == TCG_TYPE_PTR;
++#else
++        return false;
++#endif
++
+     case INDEX_op_qemu_ld:
+     case INDEX_op_qemu_st:
+         tcg_debug_assert(type <= TCG_TYPE_REG);
+@@ -3065,6 +3072,7 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
+             case INDEX_op_set_label:
+             case INDEX_op_br:
+             case INDEX_op_brcond:
++            case INDEX_op_label_ptr:
+                 col += ne_fprintf(f, "%s$L%d", k ? "," : "",
+                                   arg_label(op->args[k])->id);
+                 i++, k++;
+@@ -3534,6 +3542,9 @@ void tcg_op_remove(TCGContext *s, TCGOp *op)
+     case INDEX_op_brcond:
+         remove_label_use(op, 3);
+         break;
++    case INDEX_op_label_ptr:
++        remove_label_use(op, 1);
++        break;
+     default:
+         break;
+     }
+@@ -3632,6 +3643,9 @@ static void move_label_uses(TCGLabel *to, TCGLabel *from)
+         case INDEX_op_brcond:
+             op->args[3] = label_arg(to);
+             break;
++        case INDEX_op_label_ptr:
++            op->args[1] = label_arg(to);
++            break;
+         default:
+             g_assert_not_reached();
+         }
+@@ -5004,6 +5018,30 @@ static void tcg_reg_alloc_do_movi(TCGContext *s, TCGTemp *ots,
+     }
+ }
+ 
++#ifdef TCG_TARGET_RET_STACK
++/* The host address of a label, for a jump from another TB. */
++static void tcg_reg_alloc_label_ptr(TCGContext *s, const TCGOp *op)
++{
++    const TCGLifeData arg_life = op->life;
++    TCGTemp *ots = arg_temp(op->args[0]);
++    TCGReg reg;
++
++    tcg_debug_assert(!temp_readonly(ots));
++    reg = tcg_reg_alloc(s, tcg_target_available_regs[ots->type],
++                        s->reserved_regs, output_pref(op, 0),
++                        ots->indirect_base);
++    set_temp_val_reg(s, ots, reg);
++    ots->mem_coherent = 0;
++    tcg_out_label_ptr(s, reg, arg_label(op->args[1]));
++
++    if (NEED_SYNC_ARG(0)) {
++        temp_sync(s, ots, s->reserved_regs, 0, IS_DEAD_ARG(0));
++    } else if (IS_DEAD_ARG(0)) {
++        temp_dead(s, ots);
++    }
++}
++#endif
++
+ /*
+  * Specialized code generation for INDEX_op_mov_*.
+  */
+@@ -6807,6 +6845,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_insn_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_insn_offset[1] = TB_JMP_OFFSET_INVALID;
++    tb->ret_landing = false;
+ 
+     tcg_reg_alloc_start(s);
+ 
+@@ -6887,6 +6926,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         case INDEX_op_goto_tb:
+             tcg_out_goto_tb(s, op->args[0]);
+             break;
++#ifdef TCG_TARGET_RET_STACK
++        case INDEX_op_label_ptr:
++            tcg_reg_alloc_label_ptr(s, op);
++            tb->ret_landing = true;
++            break;
++#endif
+         case INDEX_op_br:
+             tcg_out_br(s, arg_label(op->args[0]));
+             break;
