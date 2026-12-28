@@ -2361,6 +2361,14 @@ public class ParcelTruth {
         check("PlaybackState", state, android.media.session.PlaybackState.CREATOR);
         check("MediaController.PlaybackInfo", new android.media.session.MediaController.PlaybackInfo(2, 2, 10, 4,
                 new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build(), "vol"), android.media.session.MediaController.PlaybackInfo.CREATOR);
+        check("MediaRoute2Info", new android.media.MediaRoute2Info.Builder("r", "name").addFeature(android.media.MediaRoute2Info.FEATURE_LIVE_AUDIO)
+                .setType(android.media.MediaRoute2Info.TYPE_BUILTIN_SPEAKER).setSystemRoute(true).setDescription("d").setClientPackageName("c")
+                .setVolumeHandling(android.media.MediaRoute2Info.PLAYBACK_VOLUME_VARIABLE).setVolumeMax(15).setVolume(4).setExtras(extras)
+                .setConnectionState(android.media.MediaRoute2Info.CONNECTION_STATE_CONNECTED).build(), android.media.MediaRoute2Info.CREATOR);
+        check("RoutingSessionInfo", new android.media.RoutingSessionInfo.Builder("s", "c").addSelectedRoute("a").addTransferableRoute("b")
+                .setSystemSession(true).setVolumeMax(15).setVolume(3).setControlHints(extras).build(), android.media.RoutingSessionInfo.CREATOR);
+        check("RouteDiscoveryPreference", new android.media.RouteDiscoveryPreference.Builder(java.util.Collections.singletonList("f"), true)
+                .setAllowedPackages(java.util.Collections.singletonList("p")).build(), android.media.RouteDiscoveryPreference.CREATOR);
         check("MediaMetadata", new android.media.MediaMetadata.Builder().putString(android.media.MediaMetadata.METADATA_KEY_TITLE, "t").putLong(android.media.MediaMetadata.METADATA_KEY_DURATION, 9).build(), android.media.MediaMetadata.CREATOR);
         check("Rating", android.media.Rating.newStarRating(android.media.Rating.RATING_5_STARS, 3f), android.media.Rating.CREATOR);
         check("KeyEvent", new android.view.KeyEvent(10, 20, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 1), android.view.KeyEvent.CREATOR);

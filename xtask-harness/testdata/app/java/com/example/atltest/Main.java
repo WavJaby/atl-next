@@ -3737,10 +3737,23 @@ public class Main extends Activity {
             android.media.MediaRouter.RouteInfo selected = router.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
             String line = "routes=" + router.getRouteCount() + " default=" + (selected == router.getDefaultRoute()) + " types=" + selected.getSupportedTypes();
             router.removeCallback(callback);
-            return line;
+            return line + " " + mediaRouter2();
         } catch (Throwable t) {
             return t.getClass().getName();
         }
+    }
+
+    /** The same through MediaRouter2: the system route and session, and a route callback registering and unregistering. */
+    private String mediaRouter2() {
+        android.media.MediaRouter2 router = android.media.MediaRouter2.getInstance(this);
+        android.media.MediaRouter2.RouteCallback callback = new android.media.MediaRouter2.RouteCallback() {};
+        router.registerRouteCallback(getMainExecutor(), callback,
+                new android.media.RouteDiscoveryPreference.Builder(java.util.Collections.singletonList(android.media.MediaRoute2Info.FEATURE_LIVE_AUDIO), false).build());
+        android.media.MediaRouter2.RoutingController controller = router.getSystemController();
+        android.media.MediaRoute2Info route = controller.getSelectedRoutes().get(0);
+        String line = "r2 routes=" + router.getRoutes().size() + " selected=" + controller.getSelectedRoutes().size() + " system=" + route.isSystemRoute() + " type=" + route.getType() + " volume=" + (route.getVolumeMax() > 0);
+        router.unregisterRouteCallback(callback);
+        return line;
     }
 
     /** A player's use of MediaSession: state and metadata through a controller made from the token, transport controls and a media button back to the session, release. Callbacks arrive on their own thread, awaited 5 s each. */

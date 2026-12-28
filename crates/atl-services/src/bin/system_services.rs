@@ -748,8 +748,11 @@ fn main() -> Result<()> {
         binder::add_service(MEDIA_SESSION, media_sessions.binder())
             .context("addService media_session")?;
     }
-    let media_router =
-        atl_services::media_router::MediaRouter::new(Arc::clone(&permissions), Arc::clone(&table));
+    let media_router = atl_services::media_router::MediaRouter::new(
+        Arc::clone(&permissions),
+        Arc::clone(&table),
+        Arc::clone(&app_volumes),
+    );
     if !a.omit_service.iter().any(|s| s == MEDIA_ROUTER) {
         binder::add_service(MEDIA_ROUTER, media_router.binder())
             .context("addService media_router")?;

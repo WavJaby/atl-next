@@ -332,13 +332,13 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// a desktop has no radio idle state, so the default network is active (rule 3).
 /// sync: Main.sync, ContentResolver.requestSync(account, authority, extras) and requestSync(SyncRequest): the services parse the SyncRequest (BAD_VALUE without its codec) and hand both to the SyncManager they lack ([`SYNC_HANDOVER`]).
 /// appwidget: Main.appWidgets with no widget host (appwidget.rs): no provider listed or bound, ids handed to a host, another package's provider refused.
-/// media_router: Main.mediaRouter, the legacy MediaRouter of a video player: one route (the built-in speaker), selected; a missing service is a NullPointerException in the constructor.
+/// media_router: Main.mediaRouter, the legacy MediaRouter of a video player: one route (the built-in speaker), selected, then MediaRouter2's system route and session through a route callback; a missing service is a NullPointerException in the constructor.
 /// wifi: Main.wifi, WifiManager as an app without location access reads it ([`wifi_want`]; `absent` in the switch-off run).
 const SERVICE_LINES: [(&str, &str, Option<&str>); 55] = [
     (
         "media_router",
         "AtlTest: media_router: ",
-        Some("routes=1 default=true types=3"),
+        Some("routes=1 default=true types=3 r2 routes=1 selected=1 system=true type=2 volume=true"),
     ),
     (
         "media_session",

@@ -62,6 +62,9 @@ use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
 use atl_parcelables::android::media::{MediaMetadata, Rating};
+use atl_parcelables::android::media::{
+    MediaRoute2Info, RouteDiscoveryPreference, RoutingSessionInfo,
+};
 use atl_parcelables::android::net::{
     LinkProperties, NetworkStats, NetworkStatsHistory, NetworkTemplate, ProxyInfo,
 };
@@ -566,6 +569,11 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
             round_trip_as::<MediaSession_QueueItem>(input, mode)
         }
         "android.media.session.PlaybackState" => round_trip_as::<PlaybackState>(input, mode),
+        "android.media.MediaRoute2Info" => round_trip_as::<MediaRoute2Info>(input, mode),
+        "android.media.RoutingSessionInfo" => round_trip_as::<RoutingSessionInfo>(input, mode),
+        "android.media.RouteDiscoveryPreference" => {
+            round_trip_as::<RouteDiscoveryPreference>(input, mode)
+        }
         "android.media.session.MediaController$PlaybackInfo" => {
             round_trip_as::<MediaController_PlaybackInfo>(input, mode)
         }
