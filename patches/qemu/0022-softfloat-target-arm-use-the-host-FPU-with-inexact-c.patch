@@ -1,0 +1,943 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 12:39:57 +0800
+Subject: [PATCH] softfloat, target/arm: use the host FPU with inexact clear
+
+Rounding to nearest was not enough for the host path: the inexact flag
+had to be set already, so a guest that keeps it clear ran in software.
+Add, sub, f32 mul, div and sqrt now raise inexact from an exactness
+test on the host result, and a zero sum of any operands stays on the
+host. Operations without a cheap test (f64 mul, div, sqrt, fused
+multiply-add, integer conversion, the loop over lanes) keep the old
+condition.
+
+A write of FPSR clears the host flags: set inexact again where the
+written value has IXC.
+
+test-softfloat-hard compares with a second compile of softfloat.c that
+never uses the host FPU, bits and all flags, the flag clear and set.
+
+Upstream-Status: Pending
+Patch-Reason: the cost is inside softfloat; no launcher or environment setting reaches it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND LicenseRef-SoftFloat-2a AND BSD-3-Clause AND GPL-2.0-or-later
+ fpu/softfloat.c                  | 193 ++++++++++++++++++++--------
+ target/arm/tcg/vfp_helper.c      |  13 ++
+ tests/unit/meson.build           |   8 +-
+ tests/unit/softfloat-ops.c.inc   |  66 ++++++++++
+ tests/unit/softfloat-ref.c       |  17 +++
+ tests/unit/softfloat-ref.h       |   4 +
+ tests/unit/test-softfloat-hard.c | 212 ++++++++++++++++++++++---------
+ 7 files changed, 400 insertions(+), 113 deletions(-)
+ create mode 100644 tests/unit/softfloat-ops.c.inc
+ create mode 100644 tests/unit/softfloat-ref.c
+ create mode 100644 tests/unit/softfloat-ref.h
+
+diff --git a/fpu/softfloat.c b/fpu/softfloat.c
+index d4e1e2f1fbfe4c03f3874f5c5e607a7ebab6a574..e3aa3dcccfcd58c19016feaa7b1030eb4f26fdaf 100644
+--- a/fpu/softfloat.c
++++ b/fpu/softfloat.c
+@@ -214,9 +214,10 @@ GEN_INPUT_FLUSH3(float64_input_flush3, float64)
+ #endif
+ 
+ /*
+- * Some targets clear the FP flags before most FP operations. This prevents
+- * the use of hardfloat, since hardfloat relies on the inexact flag being
+- * already set.
++ * The host FPU gives the guest's result when rounding to nearest, but no
++ * flags: inexact must either be set already or follow from an exactness test
++ * on the result. Targets that clear the flags before most operations keep the
++ * latter. QEMU_NO_HARDFLOAT=1 on the command line gives the soft reference.
+  */
+ # if defined(__FAST_MATH__)
+ #  warning disabling hardfloat due to -ffast-math: hardfloat requires an exact \
+@@ -224,7 +225,9 @@ GEN_INPUT_FLUSH3(float64_input_flush3, float64)
+ # define QEMU_NO_HARDFLOAT 1
+ # define QEMU_SOFTFLOAT_ATTR QEMU_FLATTEN
+ #else
+-# define QEMU_NO_HARDFLOAT 0
++# ifndef QEMU_NO_HARDFLOAT
++#  define QEMU_NO_HARDFLOAT 0
++# endif
+ # define QEMU_SOFTFLOAT_ATTR QEMU_FLATTEN __attribute__((noinline))
+ #endif
+ 
+@@ -233,8 +236,18 @@ static inline bool can_use_fpu(const float_status *s)
+     if (QEMU_NO_HARDFLOAT) {
+         return false;
+     }
+-    return likely(s->float_exception_flags & float_flag_inexact &&
+-                  get_float_rounding_mode(s) == float_round_nearest_even);
++    return likely(get_float_rounding_mode(s) == float_round_nearest_even);
++}
++
++static inline bool inexact_is_set(const float_status *s)
++{
++    return s->float_exception_flags & float_flag_inexact;
++}
++
++/* For operations without an exactness test. */
++static inline bool can_use_fpu_inexact_set(const float_status *s)
++{
++    return can_use_fpu(s) && likely(inexact_is_set(s));
+ }
+ 
+ /*
+@@ -261,6 +274,14 @@ typedef union {
+ 
+ typedef bool (*f32_check_fn)(union_float32 a, union_float32 b);
+ typedef bool (*f64_check_fn)(union_float64 a, union_float64 b);
++/*
++ * Over @r, a finite result of finite zero-or-normal operands, zero or above
++ * the smallest normal. f32 operands: true iff @r is the exact result.
++ */
++typedef bool (*f32_result_fn)(union_float32 a, union_float32 b,
++                              union_float32 r);
++typedef bool (*f64_result_fn)(union_float64 a, union_float64 b,
++                              union_float64 r);
+ 
+ typedef float32 (*soft_f32_op2_fn)(float32 a, float32 b, float_status *s);
+ typedef float64 (*soft_f64_op2_fn)(float64 a, float64 b, float_status *s);
+@@ -335,17 +356,21 @@ static inline bool f64_is_inf(union_float64 a)
+     return float64_is_infinity(a.s);
+ }
+ 
++/*
++ * @post: must a result of magnitude up to the smallest normal go to @soft?
++ * @exact: NULL if the operation has no cheap test, so inexact must be set.
++ */
+ static inline float32
+ float32_gen2(float32 xa, float32 xb, float_status *s,
+              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
+-             f32_check_fn pre, f32_check_fn post)
++             f32_check_fn pre, f32_result_fn post, f32_result_fn exact)
+ {
+     union_float32 ua, ub, ur;
+ 
+     ua.s = xa;
+     ub.s = xb;
+ 
+-    if (unlikely(!can_use_fpu(s))) {
++    if (unlikely(exact ? !can_use_fpu(s) : !can_use_fpu_inexact_set(s))) {
+         goto soft;
+     }
+ 
+@@ -356,9 +381,15 @@ float32_gen2(float32 xa, float32 xb, float_status *s,
+ 
+     ur.h = hard(ua.h, ub.h);
+     if (unlikely(f32_is_inf(ur))) {
+-        float_raise(float_flag_overflow, s);
+-    } else if (unlikely(fabsf(ur.h) <= FLT_MIN) && post(ua, ub)) {
++        /* A rebiasing target wants another result than infinity. */
++        if (unlikely(s->rebias_overflow)) {
++            goto soft;
++        }
++        float_raise(float_flag_overflow | float_flag_inexact, s);
++    } else if (unlikely(fabsf(ur.h) <= FLT_MIN) && post(ua, ub, ur)) {
+         goto soft;
++    } else if (exact && !inexact_is_set(s) && !exact(ua, ub, ur)) {
++        float_raise(float_flag_inexact, s);
+     }
+     return ur.s;
+ 
+@@ -421,10 +452,10 @@ float32_lanes2(float32 *d, const float32 *a, const float32 *b, float32 b0,
+ 
+ /*
+  * float32_lanes2 with the same bits and flags, on the host FPU up to the
+- * first pair that may not keep its results. can_use_fpu() stays true once it
+- * is, since operations only add flags. The rest goes to @op, which flushes,
+- * raises flags and propagates NaNs: as a tail call, so that the loop needs
+- * no stack frame.
++ * first pair that may not keep its results. The loop raises no flag, so it
++ * runs only with inexact set, which operations never clear. The rest goes to
++ * @op, which flushes, raises flags and propagates NaNs: as a tail call, so
++ * that the loop needs no stack frame.
+  */
+ static inline void
+ float32_gen2_vec(float32 *d, const float32 *a, const float32 *b, float32 b0,
+@@ -433,7 +464,7 @@ float32_gen2_vec(float32 *d, const float32 *a, const float32 *b, float32 b0,
+ {
+     const F32Pair b2 = { .s = { b0, b0 } };
+ 
+-    if (likely(can_use_fpu(s))) {
++    if (likely(can_use_fpu_inexact_set(s))) {
+         for (; n; n -= 2, d += 2, a += 2, b += b_scalar ? 0 : 2) {
+             const F32Pair *pa = (const F32Pair *)a;
+             const F32Pair *pb = b_scalar ? &b2 : (const F32Pair *)b;
+@@ -455,14 +486,14 @@ float32_gen2_vec(float32 *d, const float32 *a, const float32 *b, float32 b0,
+ static inline float64
+ float64_gen2(float64 xa, float64 xb, float_status *s,
+              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
+-             f64_check_fn pre, f64_check_fn post)
++             f64_check_fn pre, f64_result_fn post, f64_result_fn exact)
+ {
+     union_float64 ua, ub, ur;
+ 
+     ua.s = xa;
+     ub.s = xb;
+ 
+-    if (unlikely(!can_use_fpu(s))) {
++    if (unlikely(exact ? !can_use_fpu(s) : !can_use_fpu_inexact_set(s))) {
+         goto soft;
+     }
+ 
+@@ -473,9 +504,14 @@ float64_gen2(float64 xa, float64 xb, float_status *s,
+ 
+     ur.h = hard(ua.h, ub.h);
+     if (unlikely(f64_is_inf(ur))) {
+-        float_raise(float_flag_overflow, s);
+-    } else if (unlikely(fabs(ur.h) <= DBL_MIN) && post(ua, ub)) {
++        if (unlikely(s->rebias_overflow)) {
++            goto soft;
++        }
++        float_raise(float_flag_overflow | float_flag_inexact, s);
++    } else if (unlikely(fabs(ur.h) <= DBL_MIN) && post(ua, ub, ur)) {
+         goto soft;
++    } else if (exact && !inexact_is_set(s) && !exact(ua, ub, ur)) {
++        float_raise(float_flag_inexact, s);
+     }
+     return ur.s;
+ 
+@@ -1759,47 +1795,72 @@ static double hard_f64_sub(double a, double b)
+     return a - b;
+ }
+ 
+-static bool f32_addsubmul_post(union_float32 a, union_float32 b)
++/*
++ * A zero sum is exact and raises nothing, x - x included. A nonzero one up
++ * to the smallest normal is exact as well, but flushes or underflows.
++ */
++static bool f32_addsub_post(union_float32 a, union_float32 b, union_float32 r)
+ {
+-    if (QEMU_HARDFLOAT_2F32_USE_FP) {
+-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
+-    }
+-    return !(float32_is_zero(a.s) && float32_is_zero(b.s));
++    return r.h != 0;
+ }
+ 
+-static bool f64_addsubmul_post(union_float64 a, union_float64 b)
++static bool f64_addsub_post(union_float64 a, union_float64 b, union_float64 r)
+ {
+-    if (QEMU_HARDFLOAT_2F64_USE_FP) {
+-        return !(fpclassify(a.h) == FP_ZERO && fpclassify(b.h) == FP_ZERO);
+-    } else {
+-        return !(float64_is_zero(a.s) && float64_is_zero(b.s));
+-    }
++    return r.h != 0;
++}
++
++/*
++ * Both halves: r - a is exact when |a| >= |b| and r - b when |b| >= |a|,
++ * and which holds is not known.
++ */
++static bool f32_add_exact(union_float32 a, union_float32 b, union_float32 r)
++{
++    return r.h - a.h == b.h && r.h - b.h == a.h;
++}
++
++static bool f32_sub_exact(union_float32 a, union_float32 b, union_float32 r)
++{
++    b.h = -b.h;
++    return f32_add_exact(a, b, r);
++}
++
++static bool f64_add_exact(union_float64 a, union_float64 b, union_float64 r)
++{
++    return r.h - a.h == b.h && r.h - b.h == a.h;
++}
++
++static bool f64_sub_exact(union_float64 a, union_float64 b, union_float64 r)
++{
++    b.h = -b.h;
++    return f64_add_exact(a, b, r);
+ }
+ 
+ static float32 float32_addsub(float32 a, float32 b, float_status *s,
+-                              hard_f32_op2_fn hard, soft_f32_op2_fn soft)
++                              hard_f32_op2_fn hard, soft_f32_op2_fn soft,
++                              f32_result_fn exact)
+ {
+     return float32_gen2(a, b, s, hard, soft,
+-                        f32_is_zon2, f32_addsubmul_post);
++                        f32_is_zon2, f32_addsub_post, exact);
+ }
+ 
+ static float64 float64_addsub(float64 a, float64 b, float_status *s,
+-                              hard_f64_op2_fn hard, soft_f64_op2_fn soft)
++                              hard_f64_op2_fn hard, soft_f64_op2_fn soft,
++                              f64_result_fn exact)
+ {
+     return float64_gen2(a, b, s, hard, soft,
+-                        f64_is_zon2, f64_addsubmul_post);
++                        f64_is_zon2, f64_addsub_post, exact);
+ }
+ 
+ float32 QEMU_FLATTEN
+ float32_add(float32 a, float32 b, float_status *s)
+ {
+-    return float32_addsub(a, b, s, hard_f32_add, soft_f32_add);
++    return float32_addsub(a, b, s, hard_f32_add, soft_f32_add, f32_add_exact);
+ }
+ 
+ float32 QEMU_FLATTEN
+ float32_sub(float32 a, float32 b, float_status *s)
+ {
+-    return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub);
++    return float32_addsub(a, b, s, hard_f32_sub, soft_f32_sub, f32_sub_exact);
+ }
+ 
+ void float32_add_vec(float32 *d, const float32 *a, const float32 *b,
+@@ -1817,13 +1878,13 @@ void float32_sub_vec(float32 *d, const float32 *a, const float32 *b,
+ float64 QEMU_FLATTEN
+ float64_add(float64 a, float64 b, float_status *s)
+ {
+-    return float64_addsub(a, b, s, hard_f64_add, soft_f64_add);
++    return float64_addsub(a, b, s, hard_f64_add, soft_f64_add, f64_add_exact);
+ }
+ 
+ float64 QEMU_FLATTEN
+ float64_sub(float64 a, float64 b, float_status *s)
+ {
+-    return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub);
++    return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub, f64_sub_exact);
+ }
+ 
+ static float64 float64r32_addsub(float64 a, float64 b, float_status *status,
+@@ -1957,7 +2018,7 @@ static double hard_f64_mul(double a, double b)
+  * The product of a zero and a zero or normal is an exact zero that raises
+  * no flag: only a tiny product of two normals can underflow.
+  */
+-static bool f32_mul_post(union_float32 a, union_float32 b)
++static bool f32_mul_post(union_float32 a, union_float32 b, union_float32 r)
+ {
+     if (QEMU_HARDFLOAT_2F32_USE_FP) {
+         return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
+@@ -1965,7 +2026,7 @@ static bool f32_mul_post(union_float32 a, union_float32 b)
+     return !(float32_is_zero(a.s) || float32_is_zero(b.s));
+ }
+ 
+-static bool f64_mul_post(union_float64 a, union_float64 b)
++static bool f64_mul_post(union_float64 a, union_float64 b, union_float64 r)
+ {
+     if (QEMU_HARDFLOAT_2F64_USE_FP) {
+         return !(fpclassify(a.h) == FP_ZERO || fpclassify(b.h) == FP_ZERO);
+@@ -1973,11 +2034,17 @@ static bool f64_mul_post(union_float64 a, union_float64 b)
+     return !(float64_is_zero(a.s) || float64_is_zero(b.s));
+ }
+ 
++/* Two 24-bit significands: the product is exact in f64. */
++static bool f32_mul_exact(union_float32 a, union_float32 b, union_float32 r)
++{
++    return (double)a.h * b.h == (double)r.h;
++}
++
+ float32 QEMU_FLATTEN
+ float32_mul(float32 a, float32 b, float_status *s)
+ {
+     return float32_gen2(a, b, s, hard_f32_mul, soft_f32_mul,
+-                        f32_is_zon2, f32_mul_post);
++                        f32_is_zon2, f32_mul_post, f32_mul_exact);
+ }
+ 
+ void float32_mul_vec(float32 *d, const float32 *a, const float32 *b,
+@@ -1996,7 +2063,7 @@ float64 QEMU_FLATTEN
+ float64_mul(float64 a, float64 b, float_status *s)
+ {
+     return float64_gen2(a, b, s, hard_f64_mul, soft_f64_mul,
+-                        f64_is_zon2, f64_mul_post);
++                        f64_is_zon2, f64_mul_post, NULL);
+ }
+ 
+ float64 float64r32_mul(float64 a, float64 b, float_status *status)
+@@ -2125,7 +2192,7 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
+     ub.s = xb;
+     uc.s = xc;
+ 
+-    if (unlikely(!can_use_fpu(s))) {
++    if (unlikely(!can_use_fpu_inexact_set(s))) {
+         goto soft;
+     }
+     if (unlikely(flags & float_muladd_suppress_add_product_zero)) {
+@@ -2171,6 +2238,11 @@ float32_muladd(float32 xa, float32 xb, float32 xc, int flags, float_status *s)
+         ur.h = fmaf(ua.h, ub.h, uc.h);
+ 
+         if (unlikely(f32_is_inf(ur))) {
++            if (unlikely(s->rebias_overflow)) {
++                ua = ua_orig;
++                uc = uc_orig;
++                goto soft;
++            }
+             float_raise(float_flag_overflow, s);
+         } else if (unlikely(fabsf(ur.h) <= FLT_MIN)) {
+             ua = ua_orig;
+@@ -2202,7 +2274,7 @@ void float32_muladd_scalar_vec(float32 *d, const float32 *a, float32 b,
+ {
+     const F32Pair b2 = { .s = { b, b } };
+ 
+-    if (likely(can_use_fpu(s) && !force_soft_fma)) {
++    if (likely(can_use_fpu_inexact_set(s) && !force_soft_fma)) {
+         for (; n; n -= 2, d += 2, a += 2, c += 2) {
+             const F32Pair *pa = (const F32Pair *)a;
+             const F32Pair *pc = (const F32Pair *)c;
+@@ -2230,7 +2302,7 @@ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
+     ub.s = xb;
+     uc.s = xc;
+ 
+-    if (unlikely(!can_use_fpu(s))) {
++    if (unlikely(!can_use_fpu_inexact_set(s))) {
+         goto soft;
+     }
+ 
+@@ -2273,6 +2345,11 @@ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
+         ur.h = fma(ua.h, ub.h, uc.h);
+ 
+         if (unlikely(f64_is_inf(ur))) {
++            if (unlikely(s->rebias_overflow)) {
++                ua = ua_orig;
++                uc = uc_orig;
++                goto soft;
++            }
+             float_raise(float_flag_overflow, s);
+         } else if (unlikely(fabs(ur.h) <= FLT_MIN)) {
+             ua = ua_orig;
+@@ -2398,7 +2475,7 @@ static bool f64_div_pre(union_float64 a, union_float64 b)
+     return float64_is_zero_or_normal(a.s) && float64_is_normal(b.s);
+ }
+ 
+-static bool f32_div_post(union_float32 a, union_float32 b)
++static bool f32_div_post(union_float32 a, union_float32 b, union_float32 r)
+ {
+     if (QEMU_HARDFLOAT_2F32_USE_FP) {
+         return fpclassify(a.h) != FP_ZERO;
+@@ -2406,7 +2483,7 @@ static bool f32_div_post(union_float32 a, union_float32 b)
+     return !float32_is_zero(a.s);
+ }
+ 
+-static bool f64_div_post(union_float64 a, union_float64 b)
++static bool f64_div_post(union_float64 a, union_float64 b, union_float64 r)
+ {
+     if (QEMU_HARDFLOAT_2F64_USE_FP) {
+         return fpclassify(a.h) != FP_ZERO;
+@@ -2414,18 +2491,23 @@ static bool f64_div_post(union_float64 a, union_float64 b)
+     return !float64_is_zero(a.s);
+ }
+ 
++static bool f32_div_exact(union_float32 a, union_float32 b, union_float32 r)
++{
++    return (double)r.h * b.h == (double)a.h;
++}
++
+ float32 QEMU_FLATTEN
+ float32_div(float32 a, float32 b, float_status *s)
+ {
+     return float32_gen2(a, b, s, hard_f32_div, soft_f32_div,
+-                        f32_div_pre, f32_div_post);
++                        f32_div_pre, f32_div_post, f32_div_exact);
+ }
+ 
+ float64 QEMU_FLATTEN
+ float64_div(float64 a, float64 b, float_status *s)
+ {
+     return float64_gen2(a, b, s, hard_f64_div, soft_f64_div,
+-                        f64_div_pre, f64_div_post);
++                        f64_div_pre, f64_div_post, NULL);
+ }
+ 
+ float64 float64r32_div(float64 a, float64 b, float_status *status)
+@@ -3850,7 +3932,7 @@ float32 int64_to_float32_scalbn(int64_t a, int scale, float_status *status)
+     FloatParts64 p;
+ 
+     /* Without scaling, there are no overflow concerns. */
+-    if (likely(scale == 0) && can_use_fpu(status)) {
++    if (likely(scale == 0) && can_use_fpu_inexact_set(status)) {
+         union_float32 ur;
+         ur.h = a;
+         return ur.s;
+@@ -3890,7 +3972,7 @@ float64 int64_to_float64_scalbn(int64_t a, int scale, float_status *status)
+     FloatParts64 p;
+ 
+     /* Without scaling, there are no overflow concerns. */
+-    if (likely(scale == 0) && can_use_fpu(status)) {
++    if (likely(scale == 0) && can_use_fpu_inexact_set(status)) {
+         union_float64 ur;
+         ur.h = a;
+         return ur.s;
+@@ -4070,7 +4152,7 @@ float32 uint64_to_float32_scalbn(uint64_t a, int scale, float_status *status)
+     FloatParts64 p;
+ 
+     /* Without scaling, there are no overflow concerns. */
+-    if (likely(scale == 0) && can_use_fpu(status)) {
++    if (likely(scale == 0) && can_use_fpu_inexact_set(status)) {
+         union_float32 ur;
+         ur.h = a;
+         return ur.s;
+@@ -4110,7 +4192,7 @@ float64 uint64_to_float64_scalbn(uint64_t a, int scale, float_status *status)
+     FloatParts64 p;
+ 
+     /* Without scaling, there are no overflow concerns. */
+-    if (likely(scale == 0) && can_use_fpu(status)) {
++    if (likely(scale == 0) && can_use_fpu_inexact_set(status)) {
+         union_float64 ur;
+         ur.h = a;
+         return ur.s;
+@@ -4565,6 +4647,9 @@ float32 QEMU_FLATTEN float32_sqrt(float32 xa, float_status *s)
+         goto soft;
+     }
+     ur.h = sqrtf(ua.h);
++    if (!inexact_is_set(s) && (double)ur.h * ur.h != (double)ua.h) {
++        float_raise(float_flag_inexact, s);
++    }
+     return ur.s;
+ 
+  soft:
+@@ -4576,7 +4661,7 @@ float64 QEMU_FLATTEN float64_sqrt(float64 xa, float_status *s)
+     union_float64 ua, ur;
+ 
+     ua.s = xa;
+-    if (unlikely(!can_use_fpu(s))) {
++    if (unlikely(!can_use_fpu_inexact_set(s))) {
+         goto soft;
+     }
+ 
+diff --git a/target/arm/tcg/vfp_helper.c b/target/arm/tcg/vfp_helper.c
+index 8d3f6e3a2e7aa694869fd5767f929154dff2d347..2eec0bc53da8770cadccd26ba5fc22f5cf68530a 100644
+--- a/target/arm/tcg/vfp_helper.c
++++ b/target/arm/tcg/vfp_helper.c
+@@ -155,6 +155,19 @@ void vfp_clear_float_status_exc_flags(CPUARMState *env)
+     set_float_exception_flags(0, &env->vfp.fp_status[FPST_STD_F16]);
+     set_float_exception_flags(0, &env->vfp.fp_status[FPST_AH]);
+     set_float_exception_flags(0, &env->vfp.fp_status[FPST_AH_F16]);
++
++    /*
++     * With inexact set, softfloat skips its exactness test. An FPSR read
++     * ORs these words into a value that has IXC, so it changes nothing.
++     */
++    if (env->vfp.fpsr & FPSR_IXC) {
++        set_float_exception_flags(float_flag_inexact,
++                                  &env->vfp.fp_status[FPST_A32]);
++        set_float_exception_flags(float_flag_inexact,
++                                  &env->vfp.fp_status[FPST_A64]);
++        set_float_exception_flags(float_flag_inexact,
++                                  &env->vfp.fp_status[FPST_STD]);
++    }
+ }
+ 
+ static void vfp_sync_and_clear_float_status_exc_flags(CPUARMState *env)
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index d22da6bdcf20fb10d3b09d8ddfa8eef64d64a9be..d2fa3f473b7572b3ccb22d51d4e7ee7663c5135c 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -1,6 +1,12 @@
+ 
+ testblock = declare_dependency(dependencies: [block], sources: 'iothread.c')
+ 
++# The soft reference of test-softfloat-hard: its own compile and symbols.
++softfloat_ref = shared_library('softfloat-ref', ['softfloat-ref.c', genh],
++                               dependencies: [glib],
++                               gnu_symbol_visibility: 'hidden')
++softfloat_ref_dep = declare_dependency(link_with: softfloat_ref)
++
+ tests = {
+   'check-block-qdict': [],
+   'check-qdict': [],
+@@ -50,7 +56,7 @@ tests = {
+   'test-interval-tree': [],
+   'test-fifo': [],
+   'test-envlist': [],
+-  'test-softfloat-hard': ['../../fpu/softfloat.c'],
++  'test-softfloat-hard': ['../../fpu/softfloat.c', softfloat_ref_dep],
+ }
+ 
+ if have_system or have_tools
+diff --git a/tests/unit/softfloat-ops.c.inc b/tests/unit/softfloat-ops.c.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f0e37f8fb4b2c3420d28d5acd2f7230dd849e91
+--- /dev/null
++++ b/tests/unit/softfloat-ops.c.inc
+@@ -0,0 +1,66 @@
++/*
++ * The operations test-softfloat-hard runs against the soft reference,
++ * compiled once with the host FPU and once without (softfloat-ref.c).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++typedef struct {
++    const char *name;
++    float32 (*f32)(float32, float32, float_status *);
++    float64 (*f64)(float64, float64, float_status *);
++} Op;
++
++/* One operand; b is unused. */
++static float32 op32_sqrt(float32 a, float32 b, float_status *s)
++{
++    return float32_sqrt(a, s);
++}
++
++static float64 op64_sqrt(float64 a, float64 b, float_status *s)
++{
++    return float64_sqrt(a, s);
++}
++
++/* The addend is b. */
++static float32 op32_muladd(float32 a, float32 b, float_status *s)
++{
++    return float32_muladd(a, b, b, 0, s);
++}
++
++static float64 op64_muladd(float64 a, float64 b, float_status *s)
++{
++    return float64_muladd(a, b, b, 0, s);
++}
++
++/* The operand's bits as an integer. */
++static float32 op32_from_int(float32 a, float32 b, float_status *s)
++{
++    return int64_to_float32((int32_t)float32_val(a), s);
++}
++
++static float64 op64_from_int(float64 a, float64 b, float_status *s)
++{
++    return int64_to_float64((int64_t)float64_val(a), s);
++}
++
++static float32 op32_from_uint(float32 a, float32 b, float_status *s)
++{
++    return uint64_to_float32(float32_val(a), s);
++}
++
++static float64 op64_from_uint(float64 a, float64 b, float_status *s)
++{
++    return uint64_to_float64(float64_val(a), s);
++}
++
++static const Op softfloat_ops[] = {
++    { "mul", float32_mul, float64_mul },
++    { "add", float32_add, float64_add },
++    { "sub", float32_sub, float64_sub },
++    { "div", float32_div, float64_div },
++    { "sqrt", op32_sqrt, op64_sqrt },
++    { "muladd", op32_muladd, op64_muladd },
++    { "from-int", op32_from_int, op64_from_int },
++    { "from-uint", op32_from_uint, op64_from_uint },
++};
+diff --git a/tests/unit/softfloat-ref.c b/tests/unit/softfloat-ref.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..07516b0050dc764e4969197ce603c0ce1b689fe8
+--- /dev/null
++++ b/tests/unit/softfloat-ref.c
+@@ -0,0 +1,17 @@
++/*
++ * The soft reference of test-softfloat-hard: a second compile of softfloat.c
++ * that never uses the host FPU. A shared library with hidden visibility, so
++ * that its symbols do not collide with the tested compile's.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#define QEMU_NO_HARDFLOAT 1
++#include "../../fpu/softfloat.c"
++#include "softfloat-ops.c.inc"
++#include "softfloat-ref.h"
++
++const void *softfloat_ref_ops(void)
++{
++    return softfloat_ops;
++}
+diff --git a/tests/unit/softfloat-ref.h b/tests/unit/softfloat-ref.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..76f3e867d226b166db9e8364e89da6ea73a795d7
+--- /dev/null
++++ b/tests/unit/softfloat-ref.h
+@@ -0,0 +1,4 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++/* softfloat-ops.c.inc's table, from the soft-only compile. */
++__attribute__((visibility("default"))) const void *softfloat_ref_ops(void);
+diff --git a/tests/unit/test-softfloat-hard.c b/tests/unit/test-softfloat-hard.c
+index a591549328d32bece3aa62fefee8a6a46ef755f1..2b1510929105f906697d00c775ceda481b9e86bd 100644
+--- a/tests/unit/test-softfloat-hard.c
++++ b/tests/unit/test-softfloat-hard.c
+@@ -1,12 +1,10 @@
+ /*
+- * Hardfloat against softfloat: float32/float64 add, sub and mul must give
+- * the same bits and flags whether or not they may use the host FPU.
+- *
+- * softfloat.c uses the host FPU only while float_flag_inexact is already
+- * set. Each pair therefore runs twice, with that flag preset (hard path)
+- * and with no flag set (soft path). Inexact itself is not compared: the
+- * hard path starts with it. tests/fp clears the flags before every
+- * operation and so never reaches the hard path.
++ * Hardfloat against softfloat: the operations of softfloat-ops.c.inc must give
++ * the bits and all flags, inexact included, of the soft reference, a second
++ * compile of softfloat.c without the host FPU (softfloat-ref.c). Each pair runs
++ * with no flag set, where the host path has to work inexact out, and with
++ * inexact set. tests/fp clears the flags before every operation and compares
++ * against testfloat, not with inexact already set.
+  *
+  * The functions over lanes must give the bits and flags, inexact included,
+  * of one call per lane.
+@@ -22,19 +20,9 @@
+ #define MAX_LANES 8
+ 
+ typedef float32 (*op32_fn)(float32, float32, float_status *);
+-typedef float64 (*op64_fn)(float64, float64, float_status *);
+ 
+-typedef struct {
+-    const char *name;
+-    op32_fn f32;
+-    op64_fn f64;
+-} Op;
+-
+-static const Op ops[] = {
+-    { "mul", float32_mul, float64_mul },
+-    { "add", float32_add, float64_add },
+-    { "sub", float32_sub, float64_sub },
+-};
++#include "softfloat-ops.c.inc"
++#include "softfloat-ref.h"
+ 
+ /* Magnitudes; each is used with both signs. */
+ static const uint32_t class32[] = {
+@@ -107,53 +95,73 @@ static float_status status(bool fz, int flags)
+     return s;
+ }
+ 
+-static void check32(const Op *op, uint32_t a, uint32_t b, bool fz)
++/* mode: FZ in bit 0, a target that rebiases overflowing results in bit 1. */
++static void check32(int i, uint32_t a, uint32_t b, int mode)
+ {
+-    float_status hs = status(fz, float_flag_inexact);
+-    float_status ss = status(fz, 0);
+-    uint32_t hard = float32_val(op->f32(make_float32(a), make_float32(b), &hs));
+-    uint32_t soft = float32_val(op->f32(make_float32(a), make_float32(b), &ss));
+-    int hf = get_float_exception_flags(&hs) & ~float_flag_inexact;
+-    int sf = get_float_exception_flags(&ss) & ~float_flag_inexact;
+-
+-    if (hard != soft || hf != sf) {
+-        g_error("f32 %s fz=%d %08x %08x: hard %08x flags %x, "
+-                "soft %08x flags %x", op->name, fz, a, b, hard, hf, soft, sf);
++    const Op *ref = (const Op *)softfloat_ref_ops() + i;
++    const Op *op = &softfloat_ops[i];
++
++    for (int pre = 0; pre <= float_flag_inexact; pre += float_flag_inexact) {
++        float_status hs = status(mode & 1, pre);
++        float_status ss = status(mode & 1, pre);
++        uint32_t hard, soft;
++        int hf, sf;
++
++        set_float_rebias_overflow(mode & 2, &hs);
++        set_float_rebias_overflow(mode & 2, &ss);
++        hard = float32_val(op->f32(make_float32(a), make_float32(b), &hs));
++        soft = float32_val(ref->f32(make_float32(a), make_float32(b), &ss));
++        hf = get_float_exception_flags(&hs);
++        sf = get_float_exception_flags(&ss);
++        if (hard != soft || hf != sf) {
++            g_error("f32 %s mode=%d flags before %x %08x %08x: hard %08x "
++                    "flags %x, soft %08x flags %x",
++                    op->name, mode, pre, a, b, hard, hf, soft, sf);
++        }
+     }
+ }
+ 
+-static void check64(const Op *op, uint64_t a, uint64_t b, bool fz)
++static void check64(int i, uint64_t a, uint64_t b, int mode)
+ {
+-    float_status hs = status(fz, float_flag_inexact);
+-    float_status ss = status(fz, 0);
+-    uint64_t hard = float64_val(op->f64(make_float64(a), make_float64(b), &hs));
+-    uint64_t soft = float64_val(op->f64(make_float64(a), make_float64(b), &ss));
+-    int hf = get_float_exception_flags(&hs) & ~float_flag_inexact;
+-    int sf = get_float_exception_flags(&ss) & ~float_flag_inexact;
+-
+-    if (hard != soft || hf != sf) {
+-        g_error("f64 %s fz=%d %016" PRIx64 " %016" PRIx64
+-                ": hard %016" PRIx64 " flags %x, soft %016" PRIx64 " flags %x",
+-                op->name, fz, a, b, hard, hf, soft, sf);
++    const Op *ref = (const Op *)softfloat_ref_ops() + i;
++    const Op *op = &softfloat_ops[i];
++
++    for (int pre = 0; pre <= float_flag_inexact; pre += float_flag_inexact) {
++        float_status hs = status(mode & 1, pre);
++        float_status ss = status(mode & 1, pre);
++        uint64_t hard, soft;
++        int hf, sf;
++
++        set_float_rebias_overflow(mode & 2, &hs);
++        set_float_rebias_overflow(mode & 2, &ss);
++        hard = float64_val(op->f64(make_float64(a), make_float64(b), &hs));
++        soft = float64_val(ref->f64(make_float64(a), make_float64(b), &ss));
++        hf = get_float_exception_flags(&hs);
++        sf = get_float_exception_flags(&ss);
++        if (hard != soft || hf != sf) {
++            g_error("f64 %s mode=%d flags before %x %016" PRIx64 " %016" PRIx64
++                    ": hard %016" PRIx64 " flags %x, soft %016" PRIx64
++                    " flags %x", op->name, mode, pre, a, b, hard, hf, soft, sf);
++        }
+     }
+ }
+ 
+ /* Every pair of classes, both signs of each operand. */
+ static void test_classes(gconstpointer data)
+ {
+-    const Op *op = data;
++    int op = GPOINTER_TO_INT(data);
+ 
+-    for (int fz = 0; fz < 2; fz++) {
++    for (int mode = 0; mode < 4; mode++) {
+         for (int i = 0; i < 2 * ARRAY_SIZE(class32); i++) {
+             for (int j = 0; j < 2 * ARRAY_SIZE(class32); j++) {
+                 check32(op, class32[i / 2] | (uint32_t)(i & 1) << 31,
+-                        class32[j / 2] | (uint32_t)(j & 1) << 31, fz);
++                        class32[j / 2] | (uint32_t)(j & 1) << 31, mode);
+             }
+         }
+         for (int i = 0; i < 2 * ARRAY_SIZE(class64); i++) {
+             for (int j = 0; j < 2 * ARRAY_SIZE(class64); j++) {
+                 check64(op, class64[i / 2] | (uint64_t)(i & 1) << 63,
+-                        class64[j / 2] | (uint64_t)(j & 1) << 63, fz);
++                        class64[j / 2] | (uint64_t)(j & 1) << 63, mode);
+             }
+         }
+     }
+@@ -162,7 +170,7 @@ static void test_classes(gconstpointer data)
+ /* A zero of either sign on either side of normals of every exponent. */
+ static void test_zero_normal(gconstpointer data)
+ {
+-    const Op *op = data;
++    int op = GPOINTER_TO_INT(data);
+ 
+     for (int i = 0; i < 1 << 20; i++) {
+         uint32_t z32 = (uint32_t)(i & 1) << 31;
+@@ -180,13 +188,100 @@ static void test_zero_normal(gconstpointer data)
+     }
+ }
+ 
++/* Six mantissa bits, an exponent near one: most results are exact. */
++static float random_short32(void)
++{
++    union { uint32_t u; float h; } x;
++    uint32_t r = random_normal32();
++
++    x.u = (r & 0x807e0000) | (uint32_t)(111 + rng() % 32) << 23;
++    return x.h;
++}
++
++static double random_short64(void)
++{
++    union { uint64_t u; double h; } x;
++    uint64_t r = random_normal64();
++
++    x.u = (r & 0x800fc00000000000ull) | (uint64_t)(1007 + rng() % 32) << 52;
++    return x.h;
++}
++
++static uint32_t bits32(float h)
++{
++    union { uint32_t u; float h; } x = { .h = h };
++
++    return x.u;
++}
++
++static uint64_t bits64(double h)
++{
++    union { uint64_t u; double h; } x = { .h = h };
++
++    return x.u;
++}
++
++/*
++ * Random normals are nearly always inexact and far apart, so: exponents near
++ * each other, short operands, exact quotients, squares and cancellations.
++ */
++static void random_pair(int kind, uint32_t *a32, uint32_t *b32,
++                        uint64_t *a64, uint64_t *b64)
++{
++    *a32 = random_normal32();
++    *b32 = random_normal32();
++    *a64 = random_normal64();
++    *b64 = random_normal64();
++    switch (kind) {
++    case 1: {
++        int e32 = (*a32 >> 23 & 0xff) + (int)(rng() % 53) - 26;
++        int e64 = (*a64 >> 52 & 0x7ff) + (int)(rng() % 111) - 55;
++
++        *b32 = (*b32 & 0x807fffff) | (uint32_t)MIN(MAX(e32, 1), 254) << 23;
++        *b64 = (*b64 & 0x800fffffffffffffull)
++               | (uint64_t)MIN(MAX(e64, 1), 2046) << 52;
++        break;
++    }
++    case 2:
++        *a32 = bits32(random_short32());
++        *b32 = bits32(random_short32());
++        *a64 = bits64(random_short64());
++        *b64 = bits64(random_short64());
++        break;
++    case 3: {
++        float y32 = random_short32();
++        double y64 = random_short64();
++
++        *a32 = bits32(random_short32() * y32);
++        *b32 = bits32(y32);
++        *a64 = bits64(random_short64() * y64);
++        *b64 = bits64(y64);
++        break;
++    }
++    case 4: {
++        float x32 = random_short32();
++        double x64 = random_short64();
++
++        *a32 = bits32(x32 * x32);
++        *b32 = bits32(-(x32 * x32));
++        *a64 = bits64(x64 * x64);
++        *b64 = bits64(-(x64 * x64));
++        break;
++    }
++    }
++}
++
+ static void test_random(gconstpointer data)
+ {
+-    const Op *op = data;
++    int op = GPOINTER_TO_INT(data);
+ 
+     for (int i = 0; i < RANDOM_PAIRS; i++) {
+-        check32(op, random_normal32(), random_normal32(), i & 1);
+-        check64(op, random_normal64(), random_normal64(), i & 1);
++        uint32_t a32, b32;
++        uint64_t a64, b64;
++
++        random_pair(i % 5, &a32, &b32, &a64, &b64);
++        check32(op, a32, b32, i / 5 & 1);
++        check64(op, a64, b64, i / 5 & 1);
+     }
+ }
+ 
+@@ -345,17 +440,18 @@ static void test_vec_random(gconstpointer data)
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+-    for (int i = 0; i < ARRAY_SIZE(ops); i++) {
++    for (int i = 0; i < ARRAY_SIZE(softfloat_ops); i++) {
++        const char *name = softfloat_ops[i].name;
+         g_autofree char *classes = g_strdup_printf("/softfloat-hard/%s/classes",
+-                                                   ops[i].name);
++                                                   name);
+         g_autofree char *zero = g_strdup_printf("/softfloat-hard/%s/zero-normal",
+-                                                ops[i].name);
++                                                name);
+         g_autofree char *random = g_strdup_printf("/softfloat-hard/%s/random",
+-                                                  ops[i].name);
++                                                  name);
+ 
+-        g_test_add_data_func(classes, &ops[i], test_classes);
+-        g_test_add_data_func(zero, &ops[i], test_zero_normal);
+-        g_test_add_data_func(random, &ops[i], test_random);
++        g_test_add_data_func(classes, GINT_TO_POINTER(i), test_classes);
++        g_test_add_data_func(zero, GINT_TO_POINTER(i), test_zero_normal);
++        g_test_add_data_func(random, GINT_TO_POINTER(i), test_random);
+     }
+     for (int i = 0; i < ARRAY_SIZE(vec_ops); i++) {
+         g_autofree char *one = g_strdup_printf("/softfloat-hard/%s/one-lane",

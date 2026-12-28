@@ -30,8 +30,8 @@ pub const POOL: &str = "out/pool";
 pub const MAIN_ID: &str = "repo";
 /// The land worktree's id (`land::LAND_WT`): the one build dir published as a base.
 pub const LAND_ID: &str = "land";
-/// Bases `out prune` keeps: the newest, plus the one a child may still be copying from.
-pub const KEEP_BASES: usize = 2;
+/// Bases `out prune` keeps: the newest. An older one stays while a ram dir's record names it; a copy of a base holds the bases lock ([`make`]).
+pub const KEEP_BASES: usize = 1;
 /// Complete arch parts `out prune` keeps per arch: the newest, plus every part a ram dir's record names (out.rs `part`).
 pub const KEEP_PARTS: usize = 1;
 /// In an arch part's subtree (`<arch>/`): its record, `commit=`, `arch=`, `base=`; written before the rename, so a complete part has it.
@@ -62,7 +62,7 @@ pub enum Out {
         #[arg(long, conflicts_with = "run")]
         json: bool,
     },
-    /// Deletes the build dirs and run dirs whose checkout is gone, every base but the newest two, and each live checkout's kept gate logs past the newest runs per bucket (red_logs.rs) (dry run unless --execute).
+    /// Deletes the build dirs and run dirs whose checkout is gone, every base but the newest, and each live checkout's kept gate logs past the newest runs per bucket (red_logs.rs) (dry run unless --execute).
     ///
     /// A dir a build or another process holds is skipped with a line saying so. With --tasks: instead, the task dirs `out/<task>/` whose worktree, unmerged branch and processes are gone (out_tasks.rs: classes keep / live / orphan / unknown; only orphans are removed). With --units: instead, the cargo units and incremental sessions no build used for --older-than days, and the incremental dirs no kept unit owns, in every build dir plus a real `repo/target`, which no build dir owns; use is what each recorded build wrote (`<tree>/.atl-unit-use.json`), a unit with no entry is judged by its fingerprint dir's mtime.
     Prune {
@@ -239,6 +239,8 @@ fn make(root: &Path, restore: bool) -> Result<(String, PathBuf)> {
     }
     let parent = dir.parent().context("build dir has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // held over the copy: prune must not delete the picked base under it
+    let _bases = crate::delta::bases_lock(&ws)?;
     let pick = pick_base(root, &ws)?;
     let line = match pick.as_ref() {
         Some(c) => {
@@ -3306,7 +3308,7 @@ mod tests {
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
-    /// Old bases holding read-only dirs: 4 bases and a publish temp = 2 past the keep + 1 temp. A removal that fails (base/ unwritable) is counted as failed, not removed; once writable all 3 go and the newest 2 stay.
+    /// Old bases holding read-only dirs: 4 bases and a publish temp = 3 past the keep + 1 temp. A removal that fails (base/ unwritable) is counted as failed, not removed; once writable all 4 go and the newest stays.
     #[test]
     fn prune_removes_read_only_trees_and_counts_only_removals() {
         use std::os::unix::fs::PermissionsExt;
@@ -3326,20 +3328,20 @@ mod tests {
             failed,
             ..Pruned::default()
         };
-        assert_eq!(prune_dirs(&ws, &live, false).expect("dry run"), want(3, 0));
+        assert_eq!(prune_dirs(&ws, &live, false).expect("dry run"), want(4, 0));
         mode(&base, 0o555);
         let held = prune_dirs(&ws, &live, true);
         mode(&base, 0o755);
         let held = held.expect("prune");
-        assert_eq!(held, want(0, 3));
+        assert_eq!(held, want(0, 4));
         assert!(
             held.line(true).contains("0 old base(s)")
-                && held.line(true).contains("FAILED to remove 3"),
+                && held.line(true).contains("FAILED to remove 4"),
             "{}",
             held.line(true)
         );
-        assert_eq!(prune_dirs(&ws, &live, true).expect("prune"), want(3, 0));
-        assert_eq!(trees.iter().filter(|t| t.exists()).count(), 2);
+        assert_eq!(prune_dirs(&ws, &live, true).expect("prune"), want(4, 0));
+        assert_eq!(trees.iter().filter(|t| t.exists()).count(), 1);
         remove_tree(&ws).expect("cleanup");
     }
 
@@ -3708,7 +3710,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_lists_dirs_of_gone_checkouts_and_bases_beyond_the_newest_two() {
+    fn prune_lists_dirs_of_gone_checkouts_and_bases_beyond_the_newest() {
         let ws = scratch("orphans");
         for id in ["repo", "live", "gone", ".x.tmp-1"] {
             std::fs::create_dir_all(dir_of(&ws, id)).expect("dir");
@@ -3727,7 +3729,7 @@ mod tests {
         let (dirs, old, pinned) = orphans(&ws, &live).expect("orphans");
         let ids: Vec<&str> = dirs.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec![".x.tmp-1", "gone"]);
-        assert_eq!(old, vec![base_of(&ws, "c1")]);
+        assert_eq!(old, vec![base_of(&ws, "c2"), base_of(&ws, "c1")]);
         assert!(pinned.is_empty());
         assert_eq!(bases(&ws).expect("bases"), vec!["c3", "c2", "c1"]);
         // a live ram dir over c1 keeps it; a gone checkout's ram dir pins nothing
@@ -3742,7 +3744,7 @@ mod tests {
         )
         .expect("record");
         let (_, old, pinned) = orphans(&ws, &live).expect("orphans");
-        assert!(old.is_empty(), "{old:?}");
+        assert_eq!(old, vec![base_of(&ws, "c2")]);
         assert_eq!(pinned, BTreeSet::from(["c1".to_owned()]));
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
@@ -3797,7 +3799,7 @@ mod tests {
         let live = BTreeSet::from(["live".to_owned()]);
         let (dirs, old, pinned) = orphans(&ws, &live).expect("orphans");
         assert!(dirs.is_empty(), "{dirs:?}");
-        assert_eq!(old, vec![base_of(&ws, "c1")]);
+        assert_eq!(old, vec![base_of(&ws, "c2"), base_of(&ws, "c1")]);
         assert!(pinned.is_empty(), "{pinned:?}");
         let lines = released_pins(&ws, &live, &pinned, &old).expect("released");
         let want = "base/c1: not pinned by ws/live: its ram delta is lost (no upper in ";
@@ -3821,7 +3823,7 @@ mod tests {
         let ws = lost_pin_ws("intact-pin", &store);
         let live = BTreeSet::from(["live".to_owned()]);
         let (_, old, pinned) = orphans(&ws, &live).expect("orphans");
-        assert!(old.is_empty(), "{old:?}");
+        assert_eq!(old, vec![base_of(&ws, "c2")]);
         assert_eq!(pinned, BTreeSet::from(["c1".to_owned()]));
         let lines = released_pins(&ws, &live, &pinned, &old).expect("released");
         assert!(lines.is_empty(), "{lines:?}");
@@ -3844,7 +3846,7 @@ mod tests {
         let ws = lost_pin_ws("disk-pin", &store);
         let live = BTreeSet::from(["live".to_owned()]);
         let (_, old, pinned) = orphans(&ws, &live).expect("orphans");
-        assert!(old.is_empty(), "{old:?}");
+        assert_eq!(old, vec![base_of(&ws, "c2")]);
         assert_eq!(pinned, BTreeSet::from(["c1".to_owned()]));
         std::fs::remove_dir_all(&ws).expect("cleanup");
         std::fs::remove_dir_all(&store).expect("cleanup");
