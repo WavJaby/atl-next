@@ -62,9 +62,9 @@ const REFUSED_BREAKS: [(Option<&str>, char, &str); 6] = [
 const REFUSED_TIMEOUT_SECS: u32 = 60;
 /// tests/refused.rs at its refusal cap.
 const REFUSED_LOOP: &str = "refusal cap reached";
-const GATES: [char; 24] = [
+const GATES: [char; 25] = [
     'B', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 's', 't',
-    'u', 'v', 'w', 'x', 'y',
+    'u', 'v', 'w', 'x', 'y', 'H',
 ];
 /// Thunk slots in the fixture's pool, as the NB pool is sized (atl-native-bridge build.rs: stub rows + fixed bindings + JNI slots, rounded to a power of two; 3860 + 6 + 256 > 4096). Gate (l) uses the last slot, 8191.
 const POOL_SLOTS: u32 = 8192;
@@ -1445,6 +1445,7 @@ fn engine_words(staticlib: &Path, out: &Path, name: &str, exports: &[&str]) -> R
     let mut extra = vec![
         "-Wl,-u,atl_engine".to_owned(),
         "-Wl,-u,atl_svc_hook".to_owned(),
+        "-Wl,-u,atl_svc_direct".to_owned(),
         format!("-Wl,--version-script={}", map.display()),
         staticlib.display().to_string(),
     ];

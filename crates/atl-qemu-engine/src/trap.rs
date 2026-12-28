@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! P1's hook (patches/qemu 0001 aarch64, 0005 arm): QEMU's `cpu_loop` calls `atl_svc_hook(env, imm)` on every `svc`; this strong definition replaces the patch's weak default.
+//! aarch64 [`CALL`] and binding thunks do not raise an exception: [`atl_svc_direct`] makes the translator call the same hook from inside the block (helper `atl_svc`), so the guest goes on without leaving translated code.
 //! Answer: 0 handled (resume at pc, already past the svc), 1 leave this `cpu_loop` (a guest call returned), <0 not ours (QEMU's syscall path).
 //! Immediates, aarch64 (imm16): Linux ignores the svc immediate and bionic uses `svc #0`, so nonzero values in the 0x7a1x range are ours, and so is any immediate with bit 15 ([`BIND`]: a binding thunk, id = the low 15 bits). The guest fixture (xtask-harness/testdata/qemu-spike/fixture.c) repeats them.
 //! Immediates, arm (Thumb imm8 / Arm imm24, patch 0005 reads the insn): the trap's low byte, 0x10..0x14, which fits the 8 bits of a Thumb svc. EABI Linux takes the syscall number from r7 in both modes and bionic writes `svc #0`; an Arm nonzero imm24 is an OABI number only in 0x900000..0x9fffff. Binding thunks are Arm-mode `svc #(BIND | id)`, bit 15 as on aarch64 (bridgegen arm.rs). Fixture: fixture_arm.c.
@@ -90,6 +91,17 @@ pub unsafe extern "C" fn atl_svc_hook(env: *mut c_void, imm: u32) -> c_int {
     }
 }
 
+/// Whether `imm` is a binding thunk's.
+fn is_bind(imm: u32) -> bool {
+    imm & BIND_TEST != 0 && imm <= BIND_IMM_MAX
+}
+
+/// Read by QEMU's A64 translator (the arm one has no direct call): the traps that call the host, whose [`atl_svc_hook`] answers 0 or 1 only. [`RET`] leaves the loop anyway and the rest run once per thread or in a gate: they stay exceptions.
+#[unsafe(no_mangle)]
+pub extern "C" fn atl_svc_direct(imm: u32) -> bool {
+    imm == CALL || is_bind(imm)
+}
+
 fn dispatch(g: Guest, imm: u32) -> c_int {
     let on_trap = lib().on_trap;
     match imm {
@@ -104,7 +116,7 @@ fn dispatch(g: Guest, imm: u32) -> c_int {
             crate::signal::register_thread();
             HANDLED
         }
-        _ if imm & BIND_TEST != 0 && imm <= BIND_IMM_MAX => host_trap(
+        _ if is_bind(imm) => host_trap(
             g,
             Trap::Bind {
                 id: imm & !BIND,
