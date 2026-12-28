@@ -118,7 +118,7 @@ pub struct Process {
     pub app: Option<String>,
     /// PSS bytes.
     pub ram: u64,
-    /// The fdinfo texts of its DRM fds.
+    /// The fdinfo texts of its DRM fds, found in `/proc/<pid>/fdinfo` (not `fd`: an app is not dumpable, so its fd dir is unreadable).
     pub drm: Vec<String>,
 }
 

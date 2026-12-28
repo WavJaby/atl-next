@@ -30,11 +30,22 @@ pub(super) const PEER: &str = "com.example.atloverlay.peer";
 /// The watch cap: the peer's start (install, launch: ~10 s on WSL), its readings, the clear chord.
 pub(super) const WINDOW_MS: u64 = 60_000;
 
-/// One scope of a usage line: cores in use (`cpu=`; None while the rate waits for a second sample), RAM in MiB (`ram=`).
+/// One scope of a usage line: cores in use (`cpu=`; None while the rate waits for a second sample), RAM in MiB (`ram=`), GPU (`gpu=`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Scope {
     cpu: Option<f64>,
     ram: i64,
+    gpu: GpuUse,
+}
+
+/// The `gpu=` token (composer overlay.rs `scope_log`): the busiest engine's percent of its capacity, or why there is none.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GpuUse {
+    Percent(f64),
+    Waiting,
+    NoFd,
+    NoEngines,
+    Refused,
 }
 
 /// One usage line: the `app`, `atld` and `all` scopes.
@@ -63,9 +74,9 @@ fn reading(line: &str) -> Option<Reading> {
     })
 }
 
-/// `<name> cpu=<cores|-> ram=<MiB>`; `-` is a rate still waiting for its second sample, a malformed number is None.
+/// `<name> cpu=<cores|-> ram=<MiB> gpu=<percent|-|nofd|noengines|refused>`; `-` is a rate still waiting for its second sample, a malformed number is None.
 fn scope(part: &str) -> Option<Scope> {
-    let (mut cpu, mut ram) = (None, None);
+    let (mut cpu, mut ram, mut gpu) = (None, None, None);
     for token in part.split_whitespace() {
         if let Some(v) = token.strip_prefix("cpu=") {
             cpu = Some(match v {
@@ -74,11 +85,20 @@ fn scope(part: &str) -> Option<Scope> {
             });
         } else if let Some(v) = token.strip_prefix("ram=") {
             ram = v.parse::<i64>().ok();
+        } else if let Some(v) = token.strip_prefix("gpu=") {
+            gpu = Some(match v {
+                "-" => GpuUse::Waiting,
+                "nofd" => GpuUse::NoFd,
+                "noengines" => GpuUse::NoEngines,
+                "refused" => GpuUse::Refused,
+                _ => GpuUse::Percent(v.parse::<f64>().ok()?),
+            });
         }
     }
     Some(Scope {
         cpu: cpu?,
         ram: ram?,
+        gpu: gpu?,
     })
 }
 
@@ -88,6 +108,7 @@ fn below(a: Option<f64>, b: Option<f64>) -> bool {
 }
 
 /// Every reading has `all` at least `app` and `atld`, in CPU and in RAM (the scopes are nested: `all` is atld's cgroup subtree); at least one reading has a CPU rate.
+/// The app's GPU: at least one rate, unless every reading says `nofd` (a host without DRM fdinfo, WSL's /dev/dxg).
 fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
     if rs.is_empty() {
         return Err("no `overlay usage` line in the app log".to_owned());
@@ -106,8 +127,22 @@ fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
     if !rs.iter().flatten().any(|r| r.all.cpu.is_some()) {
         return Err("no usage line has a CPU rate yet".to_owned());
     }
+    let app_gpu: Vec<GpuUse> = rs.iter().flatten().map(|r| r.app.gpu).collect();
+    let no_fd = app_gpu.iter().all(|g| *g == GpuUse::NoFd);
+    let rated = app_gpu
+        .iter()
+        .filter(|g| matches!(g, GpuUse::Percent(_)))
+        .count();
+    if !no_fd && rated == 0 {
+        return Err("no usage line has an app GPU rate yet (the host reads DRM fdinfo)".to_owned());
+    }
+    let gpu = if no_fd {
+        "no DRM fdinfo on this host".to_owned()
+    } else {
+        format!("rate in {rated} readings")
+    };
     Ok(format!(
-        "{} readings: all >= app and atld, CPU and RAM",
+        "{} readings: all >= app and atld, CPU and RAM; app GPU {gpu}",
         rs.len()
     ))
 }
@@ -306,11 +341,44 @@ mod tests {
         assert!(v[0].1.is_err(), "{:?}", v[0].1);
     }
 
-    /// One usage line: app and atld fixed, `all` RAM as given.
-    fn usage(app_ram: i64, all_ram: i64) -> String {
+    /// One usage line: app and atld fixed, `all` RAM as given; no DRM fdinfo (`nofd`) unless `app_gpu` says.
+    fn usage_with(app_gpu: &str, app_ram: i64, all_ram: i64) -> String {
         format!(
-            "diag: overlay usage app cpu=0.010 ram={app_ram} | atld cpu=0.020 ram=50 | all cpu=0.500 ram={all_ram}\n"
+            "diag: overlay usage app cpu=0.010 ram={app_ram} gpu={app_gpu} | atld cpu=0.020 ram=50 gpu=nofd | all cpu=0.500 ram={all_ram} gpu=nofd\n"
         )
+    }
+
+    fn usage(app_ram: i64, all_ram: i64) -> String {
+        usage_with("nofd", app_ram, all_ram)
+    }
+
+    /// The app's GPU token decides: a rate passes; `noengines` on a host that reads DRM fdinfo fails; `nofd` everywhere passes (WSL).
+    #[test]
+    fn app_gpu_rate_is_required_where_fdinfo_is_read() {
+        let v = checks(&format!(
+            "{}{}",
+            usage_with("12.500", 100, 200),
+            usage(101, 310)
+        ));
+        assert!(v[1].1.is_ok(), "{:?}", v[1].1);
+        let v = checks(&format!(
+            "{}{}",
+            usage_with("noengines", 100, 200),
+            usage_with("-", 101, 310)
+        ));
+        assert!(v[1].1.is_err(), "{:?}", v[1].1);
+        let v = checks(&format!(
+            "{}{}",
+            usage_with("-", 100, 200),
+            usage_with("8.000", 101, 310)
+        ));
+        assert!(v[1].1.is_ok(), "{:?}", v[1].1);
+    }
+
+    #[test]
+    fn a_malformed_gpu_token_fails_the_scopes_check() {
+        let v = checks(&format!("{}{}", usage_with("x", 100, 200), usage(101, 310)));
+        assert!(v[1].1.is_err(), "{:?}", v[1].1);
     }
 
     #[test]
@@ -328,7 +396,7 @@ mod tests {
     #[test]
     fn unreadable_usage_line_fails_the_scopes_check() {
         let v = checks(&format!(
-            "{}diag: overlay usage app cpu=x ram=100 | atld cpu=0.020 ram=50 | all cpu=0.500 ram=200\n",
+            "{}diag: overlay usage app cpu=x ram=100 gpu=nofd | atld cpu=0.020 ram=50 gpu=nofd | all cpu=0.500 ram=200 gpu=nofd\n",
             usage(100, 200)
         ));
         assert!(v[1].1.is_err(), "{:?}", v[1].1);
@@ -337,8 +405,8 @@ mod tests {
     #[test]
     fn waiting_rate_is_not_a_failure() {
         let v = checks(&format!(
-            "diag: overlay usage app cpu=- ram=100 | atld cpu=- ram=50 | all cpu=- ram=200\n{}",
-            usage(100, 310)
+            "diag: overlay usage app cpu=- ram=100 gpu=- | atld cpu=- ram=50 gpu=nofd | all cpu=- ram=200 gpu=nofd\n{}",
+            usage_with("3.000", 100, 310)
         ));
         assert!(v[1].1.is_ok(), "{:?}", v[1].1);
     }
