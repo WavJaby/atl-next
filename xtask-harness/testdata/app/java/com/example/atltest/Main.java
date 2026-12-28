@@ -3726,7 +3726,7 @@ public class Main extends Activity {
     }
 
     /**
-     * The features line (app.rs FEATURES): "landscape=<bool> touchscreen=<bool> aep=<bool> gl-aep=<bool|threw ...> listed=<bool> gles=<hex> config=<hex>": hasSystemFeature for an always-present,
+     * The features line (app.rs FEATURES): "landscape=<bool> touchscreen=<bool> aep=<bool> gl-aep=<bool|threw ...> listed=<bool> gles=<hex> config=<hex> wifi=<bool> cameras=<n>": hasSystemFeature for an always-present,
      * an absent and a probed feature; what this process's own ES 3 context lists (gl-aep); whether getSystemAvailableFeatures holds the always-present one, its GL ES entry (the one without a name)
      * and the configuration's reqGlEsVersion; else what it threw.
      */
@@ -3755,7 +3755,8 @@ public class Main extends Activity {
                     + " aep=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_OPENGLES_EXTENSION_PACK)
                     + " gl-aep=" + glAep + " listed=" + listed + " gles=0x" + Integer.toHexString(gles)
                     + " config=0x" + Integer.toHexString(am.getDeviceConfigurationInfo().reqGlEsVersion)
-                    + " wifi=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI);
+                    + " wifi=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI)
+                    + " cameras=" + android.hardware.Camera.getNumberOfCameras();
         } catch (Throwable t) {
             return "threw " + t;
         }
