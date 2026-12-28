@@ -11,22 +11,32 @@ flush and per-thread regions work as before, and there is no second
 allocator. The search data ends where the header begins, its length is
 kept in the header.
 
-The header is now as far from its code as the region is large. The
-x86_64 and riscv64 hosts reach it with 32-bit pc-relative addressing.
-The aarch64 (LDR literal in goto_tb) and loongarch64 (pcaddu2i) hosts
-assume it is near and are not adapted.
+The header is now as far from its code as the region is large (up to
+1 GiB by default). Reach each host needs to the header:
+- x86_64: +-2 GiB, rel32 (unchanged).
+- riscv64: +-2 GiB, auipc + ld in the far path (unchanged).
+- aarch64: +-4 GiB, ADRP + LDR for the indirect form (was LDR literal,
+  +-1 MiB); the direct B form is unchanged.
+- loongarch64: +-2 GiB, pcaddu12i + ld.d (was pcaddu2i, +-2 MiB).
+- ppc64: +-2 GiB on ISA 3.00 (addpcis), wider elsewhere (unchanged).
+- sparc64, tci: any, the offset is materialised or the pointer is in
+  the op stream (unchanged).
+- s390x: no header reference, its patched BRCL targets code (unchanged).
+- arm32, mips64: no backend in this tree.
 
 Upstream-Status: Pending
-Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change its layout.
+Patch-Reason: TB layout is inside the translator; no launcher or loader can change it.
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
-SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
  accel/tcg/translate-all.c        | 16 +++++++++-------
  include/exec/translation-block.h |  7 ++++++-
  include/tcg/tcg.h                |  5 +++++
+ tcg/aarch64/tcg-target.c.inc     | 33 +++++++++++++++++++++++---------
+ tcg/loongarch64/tcg-target.c.inc | 28 +++++++++++++++++++--------
  tcg/region.c                     |  4 ++++
- tcg/tcg.c                        | 21 +++++++++++----------
- 5 files changed, 35 insertions(+), 18 deletions(-)
+ tcg/tcg.c                        | 21 ++++++++++----------
+ 7 files changed, 79 insertions(+), 35 deletions(-)
 
 diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
 index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..2f61e7265a25498340254858fabddbe0f92c89b4 100644
@@ -126,6 +136,135 @@ index fc564a1c12724ab29442942cca1e21a5c1792927..256a0267d7a59f9c7f3d0936fde00ac6
  
      /* Threshold to flush the translated code buffer.  */
      void *code_gen_highwater;
+diff --git a/tcg/aarch64/tcg-target.c.inc b/tcg/aarch64/tcg-target.c.inc
+index 5c186156c0ed61784ff94547031c34a5435ac2a2..f112669c19e7d1ea3fcbc33daf0802589e0e1519 100644
+--- a/tcg/aarch64/tcg-target.c.inc
++++ b/tcg/aarch64/tcg-target.c.inc
+@@ -793,10 +793,15 @@ static void tcg_out_insn_movw(TCGContext *s, AArch64Insn insn, TCGType ext,
+     tcg_out32(s, insn | ext << 31 | shift << (21 - 4) | half << 5 | rd);
+ }
+ 
++static uint32_t encode_insn_pcrel(AArch64Insn insn, TCGReg rd, int64_t disp)
++{
++    return insn | (disp & 3) << 29 | (disp & 0x1ffffc) << (5 - 2) | rd;
++}
++
+ static void tcg_out_insn_pcrel(TCGContext *s, AArch64Insn insn,
+                               TCGReg rd, int64_t disp)
+ {
+-    tcg_out32(s, insn | (disp & 3) << 29 | (disp & 0x1ffffc) << (5 - 2) | rd);
++    tcg_out32(s, encode_insn_pcrel(insn, rd, disp));
+ }
+ 
+ static inline void tcg_out_insn_addsub_ext(TCGContext *s, AArch64Insn insn,
+@@ -2040,15 +2045,22 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+     /*
+-     * Direct branch, or indirect address load, will be patched
+-     * by tb_target_set_jmp_target.  Assert indirect load offset
+-     * in range early, regardless of direct branch distance.
++     * Word 0 is the only word tb_target_set_jmp_target rewrites:
++     * a direct B, or ADRP x16 to the page of the jmp_target_addr slot.
++     * Words 1 and 2 are fixed: LDR x16 from the slot, BR x16.
++     * The slot sits at the far end of the code region, so the page
++     * offset needs ADRP reach (+-4 GiB), not LDR literal (+-1 MiB).
+      */
+-    intptr_t i_off = tcg_pcrel_diff(s, (void *)get_jmp_target_addr(s, which));
+-    tcg_debug_assert(i_off == sextract64(i_off, 0, 21));
++    intptr_t pc = (intptr_t)tcg_splitwx_to_rx(s->code_ptr);
++    uintptr_t i_addr = get_jmp_target_addr(s, which);
++    intptr_t i_pages = (intptr_t)(i_addr >> 12) - (pc >> 12);
++
++    tcg_debug_assert(i_pages == sextract64(i_pages, 0, 21));
+ 
+     set_jmp_insn_offset(s, which);
+     tcg_out32(s, Ibranch_B);
++    tcg_out_insn_ldst_uimm(s, Ildst_imm_LDRX, TCG_REG_TMP0, TCG_REG_TMP0,
++                           (i_addr & 0xfff) >> 3);
+     tcg_out_insn(s, bcond_reg, BR, TCG_REG_TMP0);
+     set_jmp_reset_offset(s, which);
+     tcg_out_bti(s, BTI_J);
+@@ -2066,15 +2078,18 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+     ptrdiff_t d_offset = d_addr - jmp_rx;
+     tcg_insn_unit insn;
+ 
+-    /* Either directly branch, or indirect branch load. */
++    /*
++     * Either directly branch, or ADRP to the slot's page (word 0 of
++     * tcg_out_goto_tb; its LDR and BR follow).  Only word 0 is stored.
++     */
+     if (d_offset == sextract64(d_offset, 0, 28)) {
+         insn = deposit32(Ibranch_B, 0, 26, d_offset >> 2);
+     } else {
+         uintptr_t i_addr = (uintptr_t)&tb->jmp_target_addr[n];
+-        ptrdiff_t i_offset = i_addr - jmp_rx;
++        ptrdiff_t i_pages = (ptrdiff_t)((i_addr >> 12) - (jmp_rx >> 12));
+ 
+         /* Note that we asserted this in range in tcg_out_goto_tb. */
+-        insn = deposit32(Ildlit_LDR | TCG_REG_TMP0, 5, 19, i_offset >> 2);
++        insn = encode_insn_pcrel(Ipcrel_ADRP, TCG_REG_TMP0, i_pages);
+     }
+     qatomic_set((uint32_t *)jmp_rw, insn);
+     flush_idcache_range(jmp_rx, jmp_rw, 4);
+diff --git a/tcg/loongarch64/tcg-target.c.inc b/tcg/loongarch64/tcg-target.c.inc
+index 377cd9ec08da604f4b3f6ef311cbc24c84af327e..132b0aaefb23a5c211244512e52bcf5e45725da7 100644
+--- a/tcg/loongarch64/tcg-target.c.inc
++++ b/tcg/loongarch64/tcg-target.c.inc
+@@ -1322,19 +1322,25 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+     /*
+-     * Direct branch, or load indirect address, to be patched
+-     * by tb_target_set_jmp_target.  Check indirect load offset
+-     * in range early, regardless of direct branch distance,
+-     * via assert within tcg_out_opc_pcaddu2i.
++     * Word 0 is the only word tb_target_set_jmp_target rewrites:
++     * a direct B, or PCADDU12I to the slot's high part (+-2 GiB,
++     * not PCADDU2I's +-2 MiB: the slot sits at the far end of the
++     * code region).  Word 1 is fixed: LD.D from the slot with the
++     * low 12 bits, which LD.D sign-extends, so the split takes
++     * the low part signed and carries 1 into the high part.
+      */
+     uintptr_t i_addr = get_jmp_target_addr(s, which);
+     intptr_t i_disp = tcg_pcrel_diff(s, (void *)i_addr);
++    intptr_t lo = sextreg(i_disp, 0, 12);
++    intptr_t hi = (i_disp - lo) >> 12;
++
++    tcg_debug_assert(hi == sextreg(hi, 0, 20));
+ 
+     set_jmp_insn_offset(s, which);
+-    tcg_out_opc_pcaddu2i(s, TCG_REG_TMP0, i_disp >> 2);
++    tcg_out_opc_pcaddu12i(s, TCG_REG_TMP0, hi);
+ 
+     /* Finish the load and indirect branch. */
+-    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_TMP0, TCG_REG_TMP0, 0);
++    tcg_out_opc_ld_d(s, TCG_REG_TMP0, TCG_REG_TMP0, lo);
+     tcg_out_opc_jirl(s, TCG_REG_ZERO, TCG_REG_TMP0, 0);
+     set_jmp_reset_offset(s, which);
+ }
+@@ -1351,13 +1357,19 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+     ptrdiff_t d_disp = (ptrdiff_t)(d_addr - jmp_rx) >> 2;
+     tcg_insn_unit insn;
+ 
+-    /* Either directly branch, or load slot address for indirect branch. */
++    /*
++     * Either directly branch, or PCADDU12I to the slot's high part
++     * (word 0 of tcg_out_goto_tb; its LD.D follows).  Only word 0 is stored.
++     */
+     if (d_disp == sextreg(d_disp, 0, 26)) {
+         insn = encode_sd10k16_insn(OPC_B, d_disp);
+     } else {
+         uintptr_t i_addr = (uintptr_t)&tb->jmp_target_addr[n];
+         intptr_t i_disp = i_addr - jmp_rx;
+-        insn = encode_dsj20_insn(OPC_PCADDU2I, TCG_REG_TMP0, i_disp >> 2);
++        intptr_t lo = sextreg(i_disp, 0, 12);
++
++        insn = encode_dsj20_insn(OPC_PCADDU12I, TCG_REG_TMP0,
++                                 (i_disp - lo) >> 12);
+     }
+ 
+     qatomic_set((tcg_insn_unit *)jmp_rw, insn);
 diff --git a/tcg/region.c b/tcg/region.c
 index 1145f35085cf045d54ca8e2c54ebf00e6e96ad17..e6a833e89d037f238c839ca0d1a0ef818be3262e 100644
 --- a/tcg/region.c
