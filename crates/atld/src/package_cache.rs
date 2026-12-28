@@ -26,12 +26,22 @@ struct Stat {
     file: Option<(u64, i64)>,
 }
 
-/// Everything below `root` (or `root` itself, a file), in path order. A dir is entered once, so a link cycle ends.
-fn tree(root: &Path) -> Result<Vec<Stat>> {
+/// The package dir's top-level `oat/` (AOSP `oat/<isa>/`): compiled files, written by install and idle compile. The parse does not read them, so they stay out of [`Key`].
+const COMPILED_DIR: &str = "oat";
+
+/// Everything below `root` (or `root` itself, a file), in path order, minus the top-level entries named in `skip`. A dir is entered once, so a link cycle ends.
+fn tree(root: &Path, skip: &[&str]) -> Result<Vec<Stat>> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut todo = vec![root.to_owned()];
     while let Some(path) = todo.pop() {
+        if path.parent() == Some(root)
+            && path
+                .file_name()
+                .is_some_and(|n| skip.iter().any(|s| n == *s))
+        {
+            continue;
+        }
         let rel = path.strip_prefix(root)?.to_string_lossy().into_owned();
         let m = match std::fs::metadata(&path) {
             Ok(m) => m,
@@ -88,7 +98,7 @@ pub fn runtime_inputs(
     }
     for (at, host) in trees.into_iter().collect::<BTreeSet<_>>() {
         eat(&at.to_string_lossy());
-        for s in tree(&host)? {
+        for s in tree(&host, &[])? {
             eat(&s.path);
             eat(&format!("{:?}", s.file));
         }
@@ -115,7 +125,7 @@ impl Key {
             dir: dir.to_owned(),
             args,
             runtime: runtime.to_owned(),
-            files: tree(host_dir)?,
+            files: tree(host_dir, &[COMPILED_DIR])?,
         })
     }
 
@@ -421,6 +431,31 @@ mod tests {
         std::fs::remove_dir(f.root.join("pkg/lib/x86_64")).unwrap();
         assert!(!f.start(None).0, "removed library dir");
         assert!(f.start(None).0);
+    }
+
+    /// `oat/` beside the APK is compiled output, not an input of the parse: adding, rewriting and removing it serves the entry.
+    #[test]
+    fn compiled_files_do_not_cause_a_parse() {
+        let f = Fixture::new("oat");
+        f.start(None);
+        let isa = f.root.join("pkg/oat/x86_64");
+        std::fs::create_dir_all(&isa).unwrap();
+        std::fs::write(isa.join("base.odex"), b"code").unwrap();
+        std::fs::write(isa.join("base.vdex"), b"vdex").unwrap();
+        assert!(f.start(None).0, "added");
+        std::fs::write(isa.join("base.odex"), b"longer code").unwrap();
+        assert!(f.start(None).0, "rewritten");
+        std::fs::remove_dir_all(f.root.join("pkg/oat")).unwrap();
+        assert!(f.start(None).0, "removed");
+    }
+
+    /// Only the top level is skipped: a nested `oat` dir is still an input.
+    #[test]
+    fn a_nested_oat_dir_is_still_parsed() {
+        let f = Fixture::new("nested-oat");
+        f.start(None);
+        std::fs::create_dir_all(f.root.join("pkg/lib/x86_64/oat")).unwrap();
+        assert!(!f.start(None).0);
     }
 
     #[test]
