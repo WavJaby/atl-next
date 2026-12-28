@@ -221,6 +221,73 @@ fn with_target(cargo: &[String], triple: &str) -> Result<Vec<String>> {
     Ok(args)
 }
 
+/// The `crates/` packages holding `arch`-only code: a `src/` file of the package (tracked or new, non-ignored) names `target_arch = "<arch>"`.
+/// Found by scan, so no crate list is written; a package with that code in `tests/` only is not named (the step checks lib + bins).
+pub fn arch_crates(root: &Path, arch: &str) -> Result<Vec<String>> {
+    let tree = crate::spdx::Tree::load(root)?;
+    let texts =
+        tree.texts(|p| p.starts_with("crates/") && p.contains("/src/") && p.ends_with(".rs"))?;
+    let named: Vec<&str> = texts
+        .iter()
+        .filter(|(_, text)| names_arch(text, arch))
+        .map(|(file, _)| *file)
+        .collect();
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        packages: Vec<Manifest>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: String,
+        manifest_path: PathBuf,
+    }
+    let json = crate::packages::workspace_metadata(root)?;
+    let meta: Metadata = serde_json::from_str(&json).context("parsing cargo metadata")?;
+    let packages: Vec<(String, String)> = meta
+        .packages
+        .into_iter()
+        .filter_map(|p| {
+            let dir = p
+                .manifest_path
+                .parent()?
+                .strip_prefix(root)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            dir.starts_with("crates/").then_some((p.name, dir))
+        })
+        .collect();
+    Ok(owners(&named, &packages))
+}
+
+/// Whether `text` holds `target_arch = "<arch>"` (a `cfg` or `cfg!` predicate, spacing free).
+fn names_arch(text: &str, arch: &str) -> bool {
+    text.match_indices("target_arch").any(|(at, _)| {
+        text[at + "target_arch".len()..]
+            .trim_start()
+            .strip_prefix('=')
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('"'))
+            .and_then(|rest| rest.strip_prefix(arch))
+            .is_some_and(|rest| rest.starts_with('"'))
+    })
+}
+
+/// The package owning each file: the one whose dir is the file's longest prefix; sorted, once each.
+fn owners(files: &[&str], packages: &[(String, String)]) -> Vec<String> {
+    let mut named = std::collections::BTreeSet::new();
+    for file in files {
+        let owner = packages
+            .iter()
+            .filter(|(_, dir)| file.starts_with(&format!("{dir}/")))
+            .max_by_key(|(_, dir)| dir.len());
+        if let Some((name, _)) = owner {
+            named.insert(name.clone());
+        }
+    }
+    named.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -232,6 +299,48 @@ mod tests {
         assert_eq!(
             env_key("riscv64gc-unknown-linux-gnu", "LINKER"),
             "CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER"
+        );
+    }
+
+    #[test]
+    fn arch_cfg_names_the_arch_only() {
+        assert!(names_arch(r#"#[cfg(target_arch = "riscv64")]"#, "riscv64"));
+        assert!(names_arch(
+            r#"if cfg!(target_arch="riscv64") {}"#,
+            "riscv64"
+        ));
+        assert!(names_arch(
+            r#"any(target_arch = "x86_64", target_arch = "riscv64")"#,
+            "riscv64"
+        ));
+        assert!(!names_arch(
+            r#"#[cfg(target_arch = "riscv64gc")]"#,
+            "riscv64"
+        ));
+        assert!(!names_arch("`target_arch` of the host", "riscv64"));
+        assert!(!names_arch(
+            r#"cfg(not(target_arch = "x86_64"))"#,
+            "riscv64"
+        ));
+    }
+
+    #[test]
+    fn a_file_belongs_to_its_longest_package_dir() {
+        let packages = [
+            ("atl-native".to_owned(), "crates/atl-native".to_owned()),
+            (
+                "atl-native-bridge".to_owned(),
+                "crates/atl-native-bridge".to_owned(),
+            ),
+        ];
+        let files = [
+            "crates/atl-native-bridge/src/engine/dispatch/riscv64.rs",
+            "crates/atl-native/src/lib.rs",
+            "xtask/src/lib.rs",
+        ];
+        assert_eq!(
+            owners(&files, &packages),
+            ["atl-native", "atl-native-bridge"]
         );
     }
 

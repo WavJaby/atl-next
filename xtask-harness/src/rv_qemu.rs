@@ -13,6 +13,7 @@
 //! 5. engine: the translator's code generator for this host (testdata/rv-qemu/tcg_neon.c, an arm64 guest program, under the host's `qemu-aarch64`: the PIC build whose objects the engine `.so` links): NEON results equal scalar ones. QEMU takes its vector path only where V is probed, so the V models are the ones that exercise it; the log control is check 2's (V instructions exactly with V).
 //! 6. misaligned (testdata/rv-qemu/tcg_misaligned.c under the same `qemu-aarch64`, once as it is and once with slow_unaligned.c preloaded, which makes hwprobe rate misaligned access slow): loads, stores and page-boundary faults match a byte-wise reference in both, and the generated code tests addresses for alignment only when rated slow.
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
+//! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -164,6 +165,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &[&fx.join("tcg_misaligned.c")],
         &work.join("tcg_misaligned"),
     )?;
+    let vreg = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_vreg.c")], &work.join("tcg_vreg"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -227,6 +230,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 "misaligned",
                 run.misaligned(model, &engine, &misaligned, &slow_unaligned, &work)?,
             );
+            check("vreg-reach", run.vreg_reach(model, &engine, &vreg, &work)?);
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -562,6 +566,24 @@ impl Runner {
         Ok(misaligned_result(&runs))
     }
 
+    fn vreg_reach(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+        work: &Path,
+    ) -> Result<Result<String, String>> {
+        let log = work.join(format!("vreg-{}.asm", model.cpu.replace([',', '='], "-")));
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine)
+            .args(["-cpu", "cortex-a76", "-d", "out_asm", "-D"])
+            .arg(&log)
+            .arg(guest);
+        let output = self.output(cmd, "the vreg-reach check")?;
+        let asm = std::fs::read_to_string(&log).unwrap_or_default();
+        Ok(vreg_result(&output, &asm))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -714,6 +736,62 @@ fn misaligned_result(runs: &[(bool, String, usize)]) -> Result<String, String> {
     Ok(format!(
         "{}; alignment tests {fast} rated fast, {slow} rated slow",
         verdict.trim_end()
+    ))
+}
+
+/// Check 8: the fixture's results are right, and the host code of the guest instructions in the range it printed reaches env by immediate offset only.
+/// A QEMU `out_asm` log heads each guest instruction's host code with `-- guest addr 0x<pc>`; a block's slow paths follow `-- tb slow paths`.
+/// An offset past 12 bits shows as `add` of env (s0) and a register holding the offset built by `lui`.
+fn vreg_result(output: &Output, asm: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let range = text.lines().find_map(|l| {
+        let (begin, end) = l.strip_prefix("range 0x")?.split_once(" 0x")?;
+        Some(u64::from_str_radix(begin, 16).ok()?..u64::from_str_radix(end, 16).ok()?)
+    });
+    let (Some(range), true) = (range, output.status.success() && text.contains("vreg ok")) else {
+        return Err(format!("the fixture failed: {}", text.trim_end()));
+    };
+    let mut inside = false;
+    let mut seen = BTreeSet::new();
+    let (mut direct, mut far) = (0usize, Vec::new());
+    for line in asm.lines() {
+        if let Some(header) = line.trim_start().strip_prefix("-- ") {
+            let pc = header
+                .strip_prefix("guest addr 0x")
+                .and_then(|h| h.split_whitespace().next())
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            inside = pc.is_some_and(|pc| range.contains(&pc));
+            seen.extend(pc.filter(|pc| range.contains(pc)));
+        } else if inside {
+            // address, encoding, mnemonic, operands
+            let mut words = line.split_whitespace().skip(2);
+            let (mnemonic, operands) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            if operands.ends_with("(s0)") {
+                direct += 1;
+            }
+            if mnemonic == "add" && operands.split(',').skip(1).any(|r| r == "s0") {
+                far.push(line.trim().to_owned());
+            }
+        }
+    }
+    let insns = (range.end - range.start) / 4;
+    if seen.len() as u64 != insns {
+        return Err(format!(
+            "the log holds {} of the loop's {insns} guest instructions",
+            seen.len()
+        ));
+    }
+    if direct == 0 {
+        return Err("no access off env in the loop's host code: the log was not read".to_owned());
+    }
+    if let Some(first) = far.first() {
+        return Err(format!(
+            "{} env offsets built in a register, first: {first}",
+            far.len()
+        ));
+    }
+    Ok(format!(
+        "{insns} guest instructions, {direct} accesses by immediate offset off env, none built in a register"
     ))
 }
 
@@ -881,6 +959,22 @@ mod tests {
         assert!(misaligned_result(&[(true, ok.clone(), 0), (true, ok.clone(), 9)]).is_ok());
         assert!(misaligned_result(&[(true, ok.clone(), 3), (true, ok.clone(), 3)]).is_err());
         assert!(misaligned_result(&[(true, ok.clone(), 0), (false, bad, 9)]).is_err());
+    }
+
+    /// `out_asm` lines in the shape QEMU prints for a riscv64 host.
+    #[test]
+    fn vreg_needs_every_instruction_and_no_built_offset() {
+        let ran = out("range 0x400 0x408\nvreg ok\n", ExitStatus::default());
+        let log = |second: &str| {
+            format!(
+                "OUT: [size=64]\n  -- guest addr 0x0000000000000400 + tb prologue\n0x7f00:  2a04b603          ld              a2,672(s0)\n  -- guest addr 0x0000000000000404\n0x7f04:  {second}\n  -- tb slow paths + alignment\n0x7f08:  9fa2              add             t6,t6,s0\n"
+            )
+        };
+        assert!(vreg_result(&ran, &log("28c43823          sd              a2,656(s0)")).is_ok());
+        let far = vreg_result(&ran, &log("9fa2              add             t6,t6,s0"));
+        assert!(far.unwrap_err().contains("built in a register"));
+        let short = vreg_result(&ran, "  -- guest addr 0x0000000000000400\n");
+        assert!(short.unwrap_err().contains("1 of the loop's 2"));
     }
 
     #[test]

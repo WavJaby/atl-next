@@ -408,7 +408,7 @@ pub fn aidl_crates(
 }
 
 /// `cargo metadata --no-deps` of checkout `root`.
-fn workspace_metadata(root: &Path) -> Result<String> {
+pub(crate) fn workspace_metadata(root: &Path) -> Result<String> {
     let mut cmd = crate::cargo_command();
     cmd.current_dir(root)
         .args(["metadata", "--no-deps", "--format-version", "1", "--locked"]);
