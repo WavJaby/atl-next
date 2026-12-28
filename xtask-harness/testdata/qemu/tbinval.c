@@ -366,7 +366,8 @@ static void xpage_other_thread(void) {
         pthread_join(t, NULL);
         CHECK(ok && dropped, "loop started, exec dropped");
         CHECK(faulted, "the running loop faulted within the limit");
-        CHECK(l.at == (uintptr_t)(a + pg), "the loop's fault address");
+        // B is two blocks, split after its cbnz: a thread caught in the first one faults on entry to the second
+        CHECK(l.at == (uintptr_t)(a + pg) || l.at == (uintptr_t)(a + pg + 8), "the loop's fault address");
         munmap(a, 2 * pg);
     }
 }
@@ -638,6 +639,84 @@ static void lookup_invalidated_rounds(void) {
     for (int i = 0; i < 8 && !failed; i++) lookup_invalidated();
 }
 
+// ---- chained jumps to a block far away in the translator's own code memory: a host with a short direct jump needs more than one insn there, and patches them while other threads run the site ----
+
+enum { FAR_SITES = 128, FAR_PAGES = 4, FAR_FILL = 1 << 14, FAR_THREADS = 6, FAR_MS = 1500 };
+
+// site i, 64 bytes: `cbnz w0, target i; mov w0, #0; ret`, so that it is translated without its target
+// target i: `mov w0, #n; movk w0, #i, lsl #16; ret`, n is what the writer changes
+struct far {
+    char *sites, *targets;
+    volatile uint32_t seq[FAR_SITES];
+    volatile uint32_t go, stop, wrong, stale, calls;
+};
+
+typedef uint32_t (*far_t)(uint32_t);
+static char *far_site(struct far *f, int i) { return f->sites + 64 * i; }
+static uint32_t *far_target(struct far *f, int i) { return (uint32_t *)(f->targets + pg * (i % FAR_PAGES) + 64 * (i / FAR_PAGES)); }
+
+static void *far_reader(void *p) {
+    struct far *f = p;
+    uint32_t calls = 0;
+    while (!f->go) {
+    }
+    while (!f->stop) {
+        for (int i = 0; i < FAR_SITES; i++, calls++) {
+            uint32_t s = __atomic_load_n(&f->seq[i], __ATOMIC_ACQUIRE);
+            uint32_t r = ((far_t)far_site(f, i))(1);
+            if (r >> 16 != (uint32_t)i) __atomic_store_n(&f->wrong, 1, __ATOMIC_RELAXED);
+            if ((r & 0xffff) < s) __atomic_store_n(&f->stale, 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_fetch_add(&f->calls, calls, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+// sites, then FAR_FILL other blocks (at least 128 bytes of code memory each: 2 MB), then the targets: every first link is a far one, made while all threads run the sites. Each rewrite unlinks a page of targets, and the next calls link the sites to the new blocks
+static void far_links(void) {
+    uint32_t(*fill)[2] = map(NULL, FAR_FILL * sizeof *fill, PROT_READ | PROT_WRITE);
+    static struct far f;
+    memset(&f, 0, sizeof f);
+    f.sites = map(NULL, pg * 2 + FAR_PAGES * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+    CHECK(fill && f.sites, "map");
+    f.targets = f.sites + 2 * pg;
+    for (int i = 0; i < FAR_SITES; i++) {
+        uint32_t *t = far_target(&f, i);
+        long d = (char *)t - far_site(&f, i);
+        uint32_t w[3] = {0x35000000u | ((uint32_t)(d >> 2) & 0x7ffffu) << 5, mov_w0(0), RET};
+        uint32_t v[3] = {mov_w0(0), 0x72a00000u | (uint32_t)i << 5, RET};
+        emit(far_site(&f, i), w, 3);
+        emit(t, v, 3);
+    }
+    pthread_t t[FAR_THREADS];
+    // before the first site: the first thread start may drop every block
+    for (int i = 0; i < FAR_THREADS; i++) CHECK(!pthread_create(&t[i], NULL, far_reader, &f), "thread");
+    for (int i = 0; i < FAR_SITES; i++) CHECK(((far_t)far_site(&f, i))(0) == 0, "a site without its target");
+    for (uint32_t i = 0; i < FAR_FILL; i++) {
+        fill[i][0] = mov_w0(i);
+        fill[i][1] = RET;
+    }
+    CHECK(!mprotect(fill, FAR_FILL * sizeof *fill, PROT_READ | PROT_EXEC), "rx");
+    for (uint32_t i = 0; i < FAR_FILL; i++) CHECK(((fn_t)fill[i])() == (int)i, "fill");
+    f.go = 1;
+    int64_t end = now_ns() + FAR_MS * 1000000ll;
+    for (uint32_t n = 1; n < 65536 && !f.wrong && !f.stale && now_ns() < end; n++) {
+        int i = n % FAR_SITES;
+        uint32_t *at = far_target(&f, i);
+        __atomic_store_n(at, mov_w0(n), __ATOMIC_RELEASE);
+        __builtin___clear_cache((char *)at, (char *)at + 4);
+        __atomic_store_n(&f.seq[i], n, __ATOMIC_RELEASE);
+        if (n % 64 == 0) usleep(200);  // the readers link again and run the linked sites
+    }
+    f.stop = 1;
+    for (int i = 0; i < FAR_THREADS; i++) pthread_join(t[i], NULL);
+    CHECK(!f.wrong, "every site reached its own target");
+    CHECK(!f.stale, "no site reached an invalidated target");
+    CHECK(f.calls >= FAR_SITES * FAR_THREADS, "every thread ran the sites");
+    munmap(fill, FAR_FILL * sizeof *fill);
+    munmap(f.sites, pg * 2 + FAR_PAGES * pg);
+}
+
 static void xpage_removals(void) {
     for (int s = 0; s < SHAPES && !failed; s++) xpage_removal(s);
 }
@@ -665,6 +744,7 @@ static const struct {
     {"lookup-fpcr", lookup_fpcr},
     {"lookup-btype", lookup_btype},
     {"lookup-invalidated", lookup_invalidated_rounds},
+    {"far-links", far_links},
 };
 
 // no argument: every case in order (lookup-flush needs a process that has started no thread yet), up to the first failure; else the named one alone
