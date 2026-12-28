@@ -143,6 +143,8 @@ pub mod location;
 #[cfg(feature = "converter")]
 pub mod lock_settings;
 #[cfg(feature = "converter")]
+pub mod media_router;
+#[cfg(feature = "converter")]
 pub mod media_session;
 #[cfg(feature = "converter")]
 pub mod netstats;

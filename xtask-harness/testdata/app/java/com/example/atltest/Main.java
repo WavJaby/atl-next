@@ -1370,6 +1370,8 @@ public class Main extends Activity {
         Log.i("AtlTest", "netdeath: " + netDeath());
         Log.i("AtlTest", "sharedlibs: " + sharedLibraries());
         Log.i("AtlTest", "bigquery: " + bigQuery());
+        // first: MediaRouter keeps its singleton even when its construction threw, so a later caller sees success
+        Log.i("AtlTest", "media_router: " + mediaRouter());
         Log.i("AtlTest", "nullservices: " + nullServices());
         Log.i("AtlTest", "user: " + userProfile());
         Log.i("AtlTest", "zen: " + zen());
@@ -3724,6 +3726,21 @@ public class Main extends Activity {
         }
         return "dumpImprovements=" + android.provider.flags.Flags.dumpImprovements() + " storage=" + stored
                 + " accessor=" + (android.provider.flags.Flags.class.getClassLoader() == Main.class.getClassLoader() ? "app" : "boot");
+    }
+
+    /** A video player's use of the legacy router: the service constructs, a callback registers and the selected route is the built-in one. */
+    private String mediaRouter() {
+        try {
+            android.media.MediaRouter router = (android.media.MediaRouter) getSystemService(MEDIA_ROUTER_SERVICE);
+            android.media.MediaRouter.SimpleCallback callback = new android.media.MediaRouter.SimpleCallback() {};
+            router.addCallback(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO, callback, android.media.MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN);
+            android.media.MediaRouter.RouteInfo selected = router.getSelectedRoute(android.media.MediaRouter.ROUTE_TYPE_LIVE_AUDIO);
+            String line = "routes=" + router.getRouteCount() + " default=" + (selected == router.getDefaultRoute()) + " types=" + selected.getSupportedTypes();
+            router.removeCallback(callback);
+            return line;
+        } catch (Throwable t) {
+            return t.getClass().getName();
+        }
     }
 
     /** A player's use of MediaSession: state and metadata through a controller made from the token, transport controls and a media button back to the session, release. Callbacks arrive on their own thread, awaited 5 s each. */

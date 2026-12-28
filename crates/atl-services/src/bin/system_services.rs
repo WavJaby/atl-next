@@ -186,6 +186,8 @@ const INPUT: &str = "input";
 const INPUT_METHOD: &str = "input_method";
 /// ContentResolver.CONTENT_SERVICE_NAME (ContentResolver.java:3925).
 const CONTENT: &str = "content";
+/// Context.MEDIA_ROUTER_SERVICE.
+const MEDIA_ROUTER: &str = "media_router";
 /// Context.MEDIA_SESSION_SERVICE.
 const MEDIA_SESSION: &str = "media_session";
 /// Context.AUDIO_SERVICE.
@@ -746,6 +748,12 @@ fn main() -> Result<()> {
         binder::add_service(MEDIA_SESSION, media_sessions.binder())
             .context("addService media_session")?;
     }
+    let media_router =
+        atl_services::media_router::MediaRouter::new(Arc::clone(&permissions), Arc::clone(&table));
+    if !a.omit_service.iter().any(|s| s == MEDIA_ROUTER) {
+        binder::add_service(MEDIA_ROUTER, media_router.binder())
+            .context("addService media_router")?;
+    }
     binder::add_service(
         AUDIO,
         atl_services::audio::new_binder(
@@ -753,7 +761,10 @@ fn main() -> Result<()> {
             app_volumes,
             Arc::clone(&table),
             Arc::clone(&uid_views),
-            Arc::new(move |started| media_sessions.playback_changed(started)),
+            Arc::new(move |started| {
+                media_router.playback_changed(started);
+                media_sessions.playback_changed(started);
+            }),
         ),
     )
     .context("addService audio")?;
