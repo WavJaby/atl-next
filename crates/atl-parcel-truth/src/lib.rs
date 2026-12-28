@@ -55,9 +55,13 @@ use atl_parcelables::android::hardware::OverlayProperties;
 use atl_parcelables::android::hardware::display::WifiDisplayStatus;
 use atl_parcelables::android::location::provider::ProviderProperties;
 use atl_parcelables::android::location::{GnssCapabilities, LastLocationRequest};
+use atl_parcelables::android::media::session::{
+    MediaController_PlaybackInfo, MediaSession_QueueItem, MediaSession_Token, PlaybackState,
+};
 use atl_parcelables::android::media::{
     AudioAttributes, AudioDeviceAttributes, PlayerBase_PlayerIdCard, VolumeInfo,
 };
+use atl_parcelables::android::media::{MediaMetadata, Rating};
 use atl_parcelables::android::net::{
     LinkProperties, NetworkStats, NetworkStatsHistory, NetworkTemplate, ProxyInfo,
 };
@@ -68,6 +72,7 @@ use atl_parcelables::android::safetycenter::{
     SafetyCenterData, SafetyEvent, SafetySourceErrorDetails,
 };
 use atl_parcelables::android::util::MergedConfiguration;
+use atl_parcelables::android::view::KeyEvent;
 use atl_parcelables::android::view::inputmethod::{
     EditorInfo, ImeTracker_Token, InputBinding, SurroundingText,
 };
@@ -282,6 +287,7 @@ fn copy_class(
 ) -> Result<(), String> {
     match class {
         "android.os.Bundle" => copy_as::<Bundle>(src, dst),
+        "android.media.session.MediaSession$Token" => copy_as::<MediaSession_Token>(src, dst),
         "android.content.Intent" => copy_as::<Intent>(src, dst),
         "android.app.PendingIntent" => copy_as::<PendingIntent>(src, dst),
         "android.content.IntentSender" => copy_as::<IntentSender>(src, dst),
@@ -553,6 +559,19 @@ fn round_trip(class: &str, input: &[u8], mode: i32) -> Result<Vec<u8>, String> {
             round_trip_as::<AudioDeviceAttributes>(input, mode)
         }
         "android.media.VolumeInfo" => round_trip_as::<VolumeInfo>(input, mode),
+        "android.media.session.MediaSession$Token" => {
+            round_trip_as::<MediaSession_Token>(input, mode)
+        }
+        "android.media.session.MediaSession$QueueItem" => {
+            round_trip_as::<MediaSession_QueueItem>(input, mode)
+        }
+        "android.media.session.PlaybackState" => round_trip_as::<PlaybackState>(input, mode),
+        "android.media.session.MediaController$PlaybackInfo" => {
+            round_trip_as::<MediaController_PlaybackInfo>(input, mode)
+        }
+        "android.media.MediaMetadata" => round_trip_as::<MediaMetadata>(input, mode),
+        "android.media.Rating" => round_trip_as::<Rating>(input, mode),
+        "android.view.KeyEvent" => round_trip_as::<KeyEvent>(input, mode),
         "android.os.BatteryProperty" => round_trip_as::<BatteryProperty>(input, mode),
         "android.os.UserHandle" => round_trip_as::<UserHandle>(input, mode),
         "android.safetycenter.SafetyEvent" => round_trip_as::<SafetyEvent>(input, mode),
