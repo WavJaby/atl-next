@@ -117,7 +117,7 @@ index 884345afe56ed9bf026a2e772bc003f46213dee7..89703c5c16cfc90d467f202554bd7fb1
  
  DEF(mov_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_NOT_PRESENT)
 diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
-index 689d11788eb8bead97e8d519b34767f9737bd47e..cbd479c4459fe51f81a4f3b16d6420653b76d910 100644
+index e0dd22ab3103582670c71a01044d351e35abc845..ac03e0597798dda8e6640c56bbb9c32e26820c2e 100644
 --- a/include/tcg/tcg.h
 +++ b/include/tcg/tcg.h
 @@ -401,6 +401,7 @@ struct TCGContext {
@@ -128,7 +128,7 @@ index 689d11788eb8bead97e8d519b34767f9737bd47e..cbd479c4459fe51f81a4f3b16d642065
      struct TCGLabelPoolData *pool_labels;
  
      TCGLabel *exitreq_label;
-@@ -764,6 +765,14 @@ typedef struct TCGArgConstraint {
+@@ -773,6 +774,14 @@ typedef struct TCGArgConstraint {
  
  #define TCG_MAX_OP_ARGS 16
  
@@ -308,10 +308,10 @@ index 3cdeb5c3900b58e033d00c0b1030cb55582eaba7..2387073da0d475fc72de1912b6f50146
  /* vector instructions */
  #define TCG_TARGET_HAS_v64              (cpuinfo & CPUINFO_ZVE64X)
 diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
-index 6f8143fe6396faa3ac2b156cbf88036f97414e93..4ebc85f83b1b5eb14dad124444e3a65a4a3b7962 100644
+index 939c8254578fc8c591c391a664b7f993c011cafe..2319583be6981e3ebed04217a1a70d1159dc23f3 100644
 --- a/tcg/riscv64/tcg-target.c.inc
 +++ b/tcg/riscv64/tcg-target.c.inc
-@@ -221,6 +221,13 @@ typedef enum {
+@@ -223,6 +223,13 @@ typedef enum {
      OPC_SUBW = 0x4000003b,
  
      OPC_FENCE = 0x0000000f,
@@ -325,7 +325,7 @@ index 6f8143fe6396faa3ac2b156cbf88036f97414e93..4ebc85f83b1b5eb14dad124444e3a65a
      OPC_NOP   = OPC_ADDI,   /* nop = addi r0,r0,0 */
  
      /* Zba: Bit manipulation extension, address generation */
-@@ -1742,6 +1749,116 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
+@@ -1744,6 +1751,116 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
      return true;
  }
  
@@ -483,7 +483,7 @@ index 8758cd3b9906440d19a5ebc1580655039b1d2d7d..ec9f2986ccd6097db309f538fa425605
  
  void gen_set_label(TCGLabel *l)
 diff --git a/tcg/tcg.c b/tcg/tcg.c
-index 1ebd3ce7e6baff156d815832491f404208eb2a9a..030b261bcdfda07ce0fc01a808835f6ea293b004 100644
+index a337e41a600187386632385b6e33f8b04bb63739..c4fb19cfdd5dd1452b1b7e61f194508757aafdf3 100644
 --- a/tcg/tcg.c
 +++ b/tcg/tcg.c
 @@ -74,6 +74,11 @@ typedef struct TCGLabelQemuLdst TCGLabelQemuLdst;
@@ -618,7 +618,7 @@ index 1ebd3ce7e6baff156d815832491f404208eb2a9a..030b261bcdfda07ce0fc01a808835f6e
      case INDEX_op_qemu_ld2:
      case INDEX_op_qemu_st2:
          {
-@@ -6698,6 +6760,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+@@ -6758,6 +6820,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
      s->data_gen_ptr = NULL;
  
      QSIMPLEQ_INIT(&s->ldst_labels);
@@ -626,7 +626,7 @@ index 1ebd3ce7e6baff156d815832491f404208eb2a9a..030b261bcdfda07ce0fc01a808835f6e
      s->pool_labels = NULL;
  
      s->gen_insn_data =
-@@ -6803,6 +6866,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+@@ -6863,6 +6926,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
      if (i < 0) {
          return i;
      }
