@@ -1,0 +1,708 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 21:29:59 +0800
+Subject: [PATCH] tcg: inline f32 vector add, sub, mul, min and max on riscv64
+
+New op fp_host_vec beside fp_host: it loads the f32 lanes of two guest
+vectors from env into host float registers, operates, checks all lanes
+and the state temp with one branch and stores the result.  Nothing is
+written before the branch, so the unchanged gvec helper, out of line,
+sees the operands where the destination is one of them.
+
+A mul with a suspect lane is looked at again by one routine in the
+prologue, which keeps normal lanes and zeros of a zero operand: matrix
+math has such a lane in most vectors.
+
+The A64 translator uses it for FADD, FSUB, FMUL, FMUL by element, FMAX,
+FMIN, FMAXNM, FMINNM and the pairwise min and max, f32 only.
+
+Upstream-Status: Pending
+Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+ include/tcg/tcg-op-common.h    |  16 ++
+ include/tcg/tcg-opc.h          |   2 +
+ include/tcg/tcg.h              |   7 +
+ target/arm/tcg/translate-a64.c |  87 +++++++++--
+ tcg/optimize.c                 |   5 +
+ tcg/riscv64/tcg-target.c.inc   | 269 +++++++++++++++++++++++++++++++++
+ tcg/tcg-op.c                   |  17 +++
+ tcg/tcg.c                      |  22 ++-
+ 8 files changed, 412 insertions(+), 13 deletions(-)
+
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index 3e3230555e3efc5b7ddd7f7a4f3cc5da796ba2ff..6981c5c5c0b21d925a2f1067ae49ab184264cbb6 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -261,6 +261,22 @@ void tcg_gen_concat_i64_i128(TCGv_i128 ret, TCGv_i64 lo, TCGv_i64 hi);
+ void tcg_gen_fp_host(unsigned op, TCGTemp *ret, TCGTemp *a, TCGTemp *b,
+                      TCGv_i32 slow, const void *helper, intptr_t status_ofs);
+ 
++/*
++ * tcg_gen_fp_host_vec: f32 lanes of env + @dofs = @op of the lanes at @aofs
++ * and @bofs, on the host FPU, @helper(d, a, b, status, @desc) out of line
++ * @op: ADD, SUB, MUL, MAX, MIN, MAXNM or MINNM, with TCG_FP_LANES4,
++ *      BY_ELEM (@bofs: that one lane) and PAIRWISE (lane i of the result is
++ *      of lanes 2i and 2i+1 of a, the upper half of those of b)
++ * @slow, @status_ofs: as for tcg_gen_fp_host
++ *
++ * The destination is 16 bytes, the upper half cleared without LANES4.  The
++ * helper does the whole vector, and runs with no lane of it written.
++ * Only if tcg_op_supported(INDEX_op_fp_host, TCG_TYPE_I32, 0).
++ */
++void tcg_gen_fp_host_vec(unsigned op, TCGv_i32 slow, const void *helper,
++                         intptr_t dofs, intptr_t aofs, intptr_t bofs,
++                         intptr_t status_ofs, uint32_t desc);
++
+ /* 128 bit ops */
+ 
+ QEMU_ARG_NONNULL
+diff --git a/include/tcg/tcg-opc.h b/include/tcg/tcg-opc.h
+index 5ecea8fc1b50202d3b0bba9b64a5c567f1cfe0f4..e873c614807d96f1e6676b27a65bac8f5724e9e3 100644
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -139,6 +139,8 @@ DEF(qemu_st2, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT
+  * liveness_pass_1 keeps it with a dead output, for the exception flags.
+  */
+ DEF(fp_host, 1, 3, 3, TCG_OPF_CALL_CLOBBER | TCG_OPF_INT)
++/* The same over the f32 lanes of guest vectors in env: see tcg_gen_fp_host_vec. */
++DEF(fp_host_vec, 0, 1, 7, TCG_OPF_CALL_CLOBBER | TCG_OPF_INT)
+ 
+ /* Host vector support.  */
+ 
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 212d980fe100454af56d9f68bab759f0904abfe0..fc564a1c12724ab29442942cca1e21a5c1792927 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -787,12 +787,19 @@ typedef enum TCGFpHost {
+     TCG_FP_TO_INT,          /* f32 or (SRC64) f64 a to an integer */
+     TCG_FP_FROM_INT,        /* int64 a to f32 */
+     TCG_FP_CVT,             /* f32 a to f64, or (SRC64) f64 a to f32 */
++    TCG_FP_MAX,             /* f32, lane-wise only: see tcg_gen_fp_host_vec */
++    TCG_FP_MIN,
++    TCG_FP_MAXNM,           /* IEEE 754-2008 maxNum, as Arm FMAXNM */
++    TCG_FP_MINNM,
+     TCG_FP_KIND = 0xff,
+ 
+     TCG_FP_SRC64 = 0x100,
+     TCG_FP_DST64 = 0x200,       /* TO_INT: int64 result */
+     TCG_FP_UNSIGNED = 0x400,    /* TO_INT, FROM_INT */
+     TCG_FP_ROUND_SHIFT = 12,    /* TO_INT: TCGFpRound */
++    TCG_FP_LANES4 = 0x10000,    /* fp_host_vec: 4 lanes, else 2 */
++    TCG_FP_BY_ELEM = 0x20000,   /* fp_host_vec: one b for all lanes */
++    TCG_FP_PAIRWISE = 0x40000,  /* fp_host_vec: adjacent lanes of a, b */
+ } TCGFpHost;
+ 
+ /* The order of softfloat's FloatRoundMode, so that a helper can take it. */
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index f2a313c8cbf72a6166c5e443fdf8fb386c258af3..a02465444170ecd7713977bb2a875f50f0407a85 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -6544,6 +6544,27 @@ TRANS(CMHS_s, do_cmop_d, a, TCG_COND_GEU)
+ TRANS(CMEQ_s, do_cmop_d, a, TCG_COND_EQ)
+ TRANS(CMTST_s, do_cmop_d, a, TCG_COND_TSTNE)
+ 
++/*
++ * A vector op on f32 lanes: on the host FPU where it may stand in, with @helper
++ * (the function behind @fnormal[1]) on the whole vector out of line.
++ */
++static void gen_fp_host_vec(DisasContext *s, unsigned op, const void *helper,
++                            bool q, int rd, int rn, int rm, int data)
++{
++    tcg_gen_fp_host_vec(op | (q ? TCG_FP_LANES4 : 0), fp_host_slow(s), helper,
++                        vec_full_reg_offset(s, rd),
++                        vec_full_reg_offset(s, rn),
++                        vec_full_reg_offset(s, rm),
++                        offsetof(CPUARMState, vfp.fp_status[FPST_A64]),
++                        simd_desc(q ? 16 : 8, vec_full_reg_size(s), data));
++}
++
++/* The op writes 16 bytes of d: longer vectors keep the helper. */
++static bool fp_host_vec_ok(DisasContext *s, MemOp esz)
++{
++    return esz == MO_32 && vec_full_reg_size(s) == 16 && fp_host_ok(s);
++}
++
+ static bool do_fp3_vector_with_fpsttype(DisasContext *s, arg_qrrr_e *a,
+                                         int data,
+                                         gen_helper_gvec_3_ptr * const fns[3],
+@@ -6576,6 +6597,23 @@ static bool do_fp3_vector_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+     return do_fp3_vector(s, a, data, s->fpcr_ah ? fah : fnormal);
+ }
+ 
++static bool do_fp3_vector_host(DisasContext *s, arg_qrrr_e *a, unsigned op,
++                               const void *helper,
++                               gen_helper_gvec_3_ptr * const fnormal[3],
++                               gen_helper_gvec_3_ptr * const fah[3])
++{
++    int check;
++
++    if (!fp_host_vec_ok(s, a->esz)) {
++        return do_fp3_vector_2fn(s, a, 0, fnormal, fah);
++    }
++    check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    if (check > 0) {
++        gen_fp_host_vec(s, op, helper, a->q, a->rd, a->rn, a->rm, 0);
++    }
++    return check >= 0;
++}
++
+ static bool do_fp3_vector_ah_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+                                  gen_helper_gvec_3_ptr * const fnormal[3],
+                                  gen_helper_gvec_3_ptr * const fah[3])
+@@ -6589,14 +6627,16 @@ static gen_helper_gvec_3_ptr * const f_vector_fadd[3] = {
+     gen_helper_gvec_fadd_s,
+     gen_helper_gvec_fadd_d,
+ };
+-TRANS(FADD_v, do_fp3_vector, a, 0, f_vector_fadd)
++TRANS(FADD_v, do_fp3_vector_host, a, TCG_FP_ADD,
++      HELPER(gvec_fadd_s), f_vector_fadd, f_vector_fadd)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fsub[3] = {
+     gen_helper_gvec_fsub_h,
+     gen_helper_gvec_fsub_s,
+     gen_helper_gvec_fsub_d,
+ };
+-TRANS(FSUB_v, do_fp3_vector, a, 0, f_vector_fsub)
++TRANS(FSUB_v, do_fp3_vector_host, a, TCG_FP_SUB,
++      HELPER(gvec_fsub_s), f_vector_fsub, f_vector_fsub)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fdiv[3] = {
+     gen_helper_gvec_fdiv_h,
+@@ -6610,7 +6650,8 @@ static gen_helper_gvec_3_ptr * const f_vector_fmul[3] = {
+     gen_helper_gvec_fmul_s,
+     gen_helper_gvec_fmul_d,
+ };
+-TRANS(FMUL_v, do_fp3_vector, a, 0, f_vector_fmul)
++TRANS(FMUL_v, do_fp3_vector_host, a, TCG_FP_MUL,
++      HELPER(gvec_fmul_s), f_vector_fmul, f_vector_fmul)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmax[3] = {
+     gen_helper_gvec_fmax_h,
+@@ -6622,7 +6663,8 @@ static gen_helper_gvec_3_ptr * const f_vector_fmax_ah[3] = {
+     gen_helper_gvec_ah_fmax_s,
+     gen_helper_gvec_ah_fmax_d,
+ };
+-TRANS(FMAX_v, do_fp3_vector_2fn, a, 0, f_vector_fmax, f_vector_fmax_ah)
++TRANS(FMAX_v, do_fp3_vector_host, a, TCG_FP_MAX,
++      HELPER(gvec_fmax_s), f_vector_fmax, f_vector_fmax_ah)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmin[3] = {
+     gen_helper_gvec_fmin_h,
+@@ -6634,21 +6676,24 @@ static gen_helper_gvec_3_ptr * const f_vector_fmin_ah[3] = {
+     gen_helper_gvec_ah_fmin_s,
+     gen_helper_gvec_ah_fmin_d,
+ };
+-TRANS(FMIN_v, do_fp3_vector_2fn, a, 0, f_vector_fmin, f_vector_fmin_ah)
++TRANS(FMIN_v, do_fp3_vector_host, a, TCG_FP_MIN,
++      HELPER(gvec_fmin_s), f_vector_fmin, f_vector_fmin_ah)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmaxnm[3] = {
+     gen_helper_gvec_fmaxnum_h,
+     gen_helper_gvec_fmaxnum_s,
+     gen_helper_gvec_fmaxnum_d,
+ };
+-TRANS(FMAXNM_v, do_fp3_vector, a, 0, f_vector_fmaxnm)
++TRANS(FMAXNM_v, do_fp3_vector_host, a, TCG_FP_MAXNM,
++      HELPER(gvec_fmaxnum_s), f_vector_fmaxnm, f_vector_fmaxnm)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fminnm[3] = {
+     gen_helper_gvec_fminnum_h,
+     gen_helper_gvec_fminnum_s,
+     gen_helper_gvec_fminnum_d,
+ };
+-TRANS(FMINNM_v, do_fp3_vector, a, 0, f_vector_fminnm)
++TRANS(FMINNM_v, do_fp3_vector_host, a, TCG_FP_MINNM,
++      HELPER(gvec_fminnum_s), f_vector_fminnm, f_vector_fminnm)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmulx[3] = {
+     gen_helper_gvec_fmulx_h,
+@@ -6764,7 +6809,8 @@ static gen_helper_gvec_3_ptr * const f_vector_ah_fmaxp[3] = {
+     gen_helper_gvec_ah_fmaxp_s,
+     gen_helper_gvec_ah_fmaxp_d,
+ };
+-TRANS(FMAXP_v, do_fp3_vector_2fn, a, 0, f_vector_fmaxp, f_vector_ah_fmaxp)
++TRANS(FMAXP_v, do_fp3_vector_host, a, TCG_FP_MAX | TCG_FP_PAIRWISE,
++      HELPER(gvec_fmaxp_s), f_vector_fmaxp, f_vector_ah_fmaxp)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fminp[3] = {
+     gen_helper_gvec_fminp_h,
+@@ -6776,21 +6822,24 @@ static gen_helper_gvec_3_ptr * const f_vector_ah_fminp[3] = {
+     gen_helper_gvec_ah_fminp_s,
+     gen_helper_gvec_ah_fminp_d,
+ };
+-TRANS(FMINP_v, do_fp3_vector_2fn, a, 0, f_vector_fminp, f_vector_ah_fminp)
++TRANS(FMINP_v, do_fp3_vector_host, a, TCG_FP_MIN | TCG_FP_PAIRWISE,
++      HELPER(gvec_fminp_s), f_vector_fminp, f_vector_ah_fminp)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmaxnmp[3] = {
+     gen_helper_gvec_fmaxnump_h,
+     gen_helper_gvec_fmaxnump_s,
+     gen_helper_gvec_fmaxnump_d,
+ };
+-TRANS(FMAXNMP_v, do_fp3_vector, a, 0, f_vector_fmaxnmp)
++TRANS(FMAXNMP_v, do_fp3_vector_host, a, TCG_FP_MAXNM | TCG_FP_PAIRWISE,
++      HELPER(gvec_fmaxnump_s), f_vector_fmaxnmp, f_vector_fmaxnmp)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fminnmp[3] = {
+     gen_helper_gvec_fminnump_h,
+     gen_helper_gvec_fminnump_s,
+     gen_helper_gvec_fminnump_d,
+ };
+-TRANS(FMINNMP_v, do_fp3_vector, a, 0, f_vector_fminnmp)
++TRANS(FMINNMP_v, do_fp3_vector_host, a, TCG_FP_MINNM | TCG_FP_PAIRWISE,
++      HELPER(gvec_fminnump_s), f_vector_fminnmp, f_vector_fminnmp)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_famax[3] = {
+     gen_helper_gvec_famax_h,
+@@ -7581,7 +7630,21 @@ static gen_helper_gvec_3_ptr * const f_vector_idx_fmul[3] = {
+     gen_helper_gvec_fmul_idx_s,
+     gen_helper_gvec_fmul_idx_d,
+ };
+-TRANS(FMUL_vi, do_fp3_vector_idx, a, f_vector_idx_fmul)
++
++static bool trans_FMUL_vi(DisasContext *s, arg_qrrx_e *a)
++{
++    int check;
++
++    if (!fp_host_vec_ok(s, a->esz)) {
++        return do_fp3_vector_idx(s, a, f_vector_idx_fmul);
++    }
++    check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    if (check > 0) {
++        gen_fp_host_vec(s, TCG_FP_MUL | TCG_FP_BY_ELEM, HELPER(gvec_fmul_idx_s),
++                        a->q, a->rd, a->rn, a->rm, a->idx);
++    }
++    return check >= 0;
++}
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_idx_fmulx[3] = {
+     gen_helper_gvec_fmulx_idx_h,
+diff --git a/tcg/optimize.c b/tcg/optimize.c
+index a518707887693d7f6656801991c636d3c1663aca..fbde3b6ee52f78dbed361e0eade92e5fc6cb3002 100644
+--- a/tcg/optimize.c
++++ b/tcg/optimize.c
+@@ -3404,6 +3404,11 @@ void tcg_optimize(TCGContext *s)
+         case INDEX_op_xor_vec:
+             done = fold_xor(&ctx, op);
+             break;
++        case INDEX_op_fp_host_vec:
++            /* It writes 16 bytes of env, from the helper too. */
++            remove_mem_copy_in(&ctx, op->args[2], op->args[2] + 15);
++            done = finish_folding(&ctx, op);
++            break;
+         case INDEX_op_set_label:
+         case INDEX_op_br:
+         case INDEX_op_exit_tb:
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 566746766c7d815d34dfa180bcfc37cde75c9fd0..597b3889bf35d6fcc594753d675568d2a4a65696 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -240,6 +240,13 @@ typedef enum {
+     OPC_FCVT_S_INT = 0xd0000053,
+     OPC_FCVT_S_D = 0x40100053,
+     OPC_FCVT_D_S = 0x42000053,
++    OPC_FLW = 0x2007,
++    OPC_FSW = 0x2027,
++    OPC_FSGNJ_S = 0x20000053,
++    OPC_FSGNJX_S = 0x20002053,
++    OPC_FMIN_S = 0x28000053,
++    OPC_FMAX_S = 0x28001053,
++    OPC_FCLASS_S = 0xe0001053,
+     OPC_NOP   = OPC_ADDI,   /* nop = addi r0,r0,0 */
+ 
+     /* Zba: Bit manipulation extension, address generation */
+@@ -1920,6 +1927,7 @@ static void tgen_fp_host(TCGContext *s, unsigned op, TCGReg ret,
+         g_assert_not_reached();
+     }
+ 
++    l->vec = false;
+     l->op = op;
+     l->ret = ret;
+     l->helper = helper;
+@@ -1933,12 +1941,269 @@ static const TCGOutOpFpHost outop_fp_host = {
+     .out = tgen_fp_host,
+ };
+ 
++/*
++ * INDEX_op_fp_host_vec.  Lane i: a in f[FPV_A + i], b in f[FPV_B + i] (only
++ * f[FPV_B] by element), result in f[FPV_R + i]; FPV_T + 0..3 are scratch.
++ * All are caller-saved and TCG allocates none.  The registers stay as they are
++ * up to the slow path.  Nothing is written to env before the one branch of the
++ * fast path, so the helper sees the operands even where d is one of them.
++ */
++enum { FPV_A = 0, FPV_B = 4, FPV_R = 10, FPV_T = 28 };
++
++/* The routine that looks again at a mul with a suspect lane. */
++static const tcg_insn_unit *tcg_fp_recheck_mul;
++
++static void tcg_out_fp_move(TCGContext *s, int rd, int rs)
++{
++    tcg_out_opc_reg(s, OPC_FSGNJ_S, rd, rs, rs);
++}
++
++/*
++ * Keep each lane of a product that has a biased exponent of 2 to 254, or is
++ * the zero of a zero operand (exact): T0 = 0.  As the scalar mul, but out of
++ * line and one copy, as matrix math has a zero lane in most vectors.
++ */
++static void tcg_out_fp_recheck_mul(TCGContext *s)
++{
++    tcg_insn_unit *bad[4];
++    int i;
++
++    tcg_fp_recheck_mul = tcg_splitwx_to_rx(s->code_ptr);
++    for (i = 0; i < 4; i++) {
++        tcg_insn_unit *next;
++
++        tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_TMP0, FPV_R + i, 0);
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP0, TCG_REG_TMP0, 1);
++        tcg_out_opc_imm(s, OPC_SRLIW, TCG_REG_TMP1, TCG_REG_TMP0, 24);
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP1, TCG_REG_TMP1, -2);
++        tcg_out_opc_imm(s, OPC_SLTIU, TCG_REG_TMP1, TCG_REG_TMP1, 253);
++        next = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BNE, TCG_REG_TMP1, TCG_REG_ZERO, 0);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_TMP1, FPV_A + i, 0);
++        tcg_out_opc_reg(s, OPC_FMV_X_W, TCG_REG_TMP2, FPV_B + i, 0);
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP1, TCG_REG_TMP1, 1);
++        tcg_out_opc_imm(s, OPC_SLLIW, TCG_REG_TMP2, TCG_REG_TMP2, 1);
++        tcg_out_opc_reg(s, OPC_MUL, TCG_REG_TMP1, TCG_REG_TMP1, TCG_REG_TMP2);
++        tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, TCG_REG_TMP1);
++        bad[i] = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BNE, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++        tcg_debug_assert(reloc_bimm12(next, tcg_splitwx_to_rx(s->code_ptr)));
++    }
++    tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++    for (i = 0; i < 4; i++) {
++        bool ok = reloc_bimm12(bad[i], tcg_splitwx_to_rx(s->code_ptr));
++
++        tcg_debug_assert(ok);
++    }
++    tcg_out_opc_imm(s, OPC_JALR, TCG_REG_ZERO, TCG_REG_RA, 0);
++}
++
++/* A jump back into the TB from its slow paths, whatever its size. */
++static bool tcg_out_fp_jump(TCGContext *s, const tcg_insn_unit *target)
++{
++    tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
++    return reloc_jimm20(s->code_ptr - 1, target);
++}
++
++static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
++                             const void *helper, const TCGArg *ofs,
++                             intptr_t status_ofs, uint32_t desc)
++{
++    TCGLabelFp *l = tcg_malloc(sizeof(*l));
++    unsigned kind = op & TCG_FP_KIND;
++    bool elem = op & TCG_FP_BY_ELEM;
++    bool minmax = kind >= TCG_FP_MAX;
++    int i, n = op & TCG_FP_LANES4 ? 4 : 2;
++    intptr_t dofs = ofs[0], aofs = ofs[1], bofs = ofs[2];
++    RISCVInsn insn;
++
++    /* The V registers are within the 12-bit offset of env: see cpu.h. */
++    tcg_debug_assert(dofs + 15 < 2048 && aofs + 15 < 2048 && bofs + 15 < 2048);
++    /* The slow path calls C, which leaves any vtype. */
++    init_setting_vtype(s);
++
++    for (i = 0; i < n; i++) {
++        intptr_t a = aofs + 4 * i, b = bofs + 4 * i;
++
++        if (op & TCG_FP_PAIRWISE) {
++            a = (i < n / 2 ? aofs : bofs) + 8 * (i % (n / 2));
++            b = a + 4;
++        }
++        tcg_out_opc_imm(s, OPC_FLW, FPV_A + i, TCG_AREG0, a);
++        if (!elem) {
++            tcg_out_opc_imm(s, OPC_FLW, FPV_B + i, TCG_AREG0, b);
++        }
++    }
++    if (elem) {
++        tcg_out_opc_imm(s, OPC_FLW, FPV_B, TCG_AREG0,
++                        bofs + 4 * simd_data(desc));
++    }
++
++    switch (kind) {
++    case TCG_FP_ADD:
++        insn = OPC_FADD_S;
++        break;
++    case TCG_FP_SUB:
++        insn = OPC_FSUB_S;
++        break;
++    case TCG_FP_MUL:
++        insn = OPC_FMUL_S;
++        break;
++    case TCG_FP_MAX:
++    case TCG_FP_MAXNM:
++        insn = OPC_FMAX_S;
++        break;
++    case TCG_FP_MIN:
++    case TCG_FP_MINNM:
++        insn = OPC_FMIN_S;
++        break;
++    default:
++        g_assert_not_reached();
++    }
++    for (i = 0; i < n; i++) {
++        tcg_out_opc_reg(s, insn, FPV_R + i, FPV_A + i, FPV_B + (elem ? 0 : i));
++    }
++
++    /* One guard over all lanes: T0 nonzero if any lane needs the helper. */
++    if (minmax) {
++        /*
++         * RISC-V returns the other operand of a NaN.  A sum of all operands
++         * is a NaN if one of them is (or for infinities of both signs).
++         */
++        for (i = 0; i < n; i++) {
++            tcg_out_opc_reg(s, OPC_FADD_S, FPV_T + i, FPV_A + i, FPV_B + i);
++        }
++    } else if (kind == TCG_FP_MUL) {
++        for (i = 0; i < n; i++) {
++            tcg_out_opc_reg(s, OPC_FSGNJX_S, FPV_T + i, FPV_R + i, FPV_R + i);
++        }
++    }
++    if (minmax) {
++        if (n == 4) {
++            tcg_out_opc_reg(s, OPC_FADD_S, FPV_T, FPV_T, FPV_T + 1);
++            tcg_out_opc_reg(s, OPC_FADD_S, FPV_T + 2, FPV_T + 2, FPV_T + 3);
++            tcg_out_opc_reg(s, OPC_FADD_S, FPV_T, FPV_T, FPV_T + 2);
++        } else {
++            tcg_out_opc_reg(s, OPC_FADD_S, FPV_T, FPV_T, FPV_T + 1);
++        }
++        tcg_out_opc_reg(s, OPC_FEQ_S, TCG_REG_TMP0, FPV_T, FPV_T);
++        tcg_out_opc_imm(s, OPC_XORI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
++    } else {
++        /* inf and NaN, by fclass bits 0, 7, 8, 9 */
++        tcg_out_opc_reg(s, OPC_FCLASS_S, TCG_REG_TMP0, FPV_R, 0);
++        for (i = 1; i < n; i++) {
++            tcg_out_opc_reg(s, OPC_FCLASS_S, TCG_REG_TMP1, FPV_R + i, 0);
++            tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0,
++                            TCG_REG_TMP1);
++        }
++        tcg_out_opc_imm(s, OPC_ANDI, TCG_REG_TMP0, TCG_REG_TMP0, 0x381);
++    }
++    if (kind == TCG_FP_MUL) {
++        /* and no magnitude up to FLT_MIN, as tcg_out_fp_tiny_guard */
++        if (n == 4) {
++            tcg_out_opc_reg(s, OPC_FMIN_S, FPV_T, FPV_T, FPV_T + 1);
++            tcg_out_opc_reg(s, OPC_FMIN_S, FPV_T + 2, FPV_T + 2, FPV_T + 3);
++            tcg_out_opc_reg(s, OPC_FMIN_S, FPV_T, FPV_T, FPV_T + 2);
++        } else {
++            tcg_out_opc_reg(s, OPC_FMIN_S, FPV_T, FPV_T, FPV_T + 1);
++        }
++        tcg_out_opc_upper(s, OPC_LUI, TCG_REG_TMP1, 0x00800000);
++        tcg_out_opc_reg(s, OPC_FMV_W_X, FPV_T + 1, TCG_REG_TMP1, 0);
++        tcg_out_opc_reg(s, OPC_FLE_S, TCG_REG_TMP1, FPV_T, FPV_T + 1);
++        tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, TCG_REG_TMP1);
++    }
++    /* The state too: the host operations above have no effect on the guest. */
++    tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, slow);
++    /* Inverted over a jump: a long block stays in range of its slow paths. */
++    tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 8);
++    l->guard_ptr = s->code_ptr;
++    tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
++
++    l->store = tcg_splitwx_to_rx(s->code_ptr);
++    for (i = 0; i < n; i++) {
++        tcg_out_opc_store(s, OPC_FSW, TCG_AREG0, FPV_R + i, dofs + 4 * i);
++    }
++    if (n == 2) {
++        tcg_out_opc_store(s, OPC_SD, TCG_AREG0, TCG_REG_ZERO, dofs + 8);
++    }
++
++    l->vec = true;
++    l->op = op;
++    l->ret = slow;
++    l->helper = helper;
++    l->status_ofs = status_ofs;
++    l->desc = desc;
++    for (i = 0; i < 3; i++) {
++        l->ofs[i] = ofs[i];
++    }
++    l->raddr = tcg_splitwx_to_rx(s->code_ptr);
++    QSIMPLEQ_INSERT_TAIL(&s->fp_labels, l, next);
++}
++
++static const TCGOutOpFpHostVec outop_fp_host_vec = {
++    .base.static_constraint = C_O0_I1(r),
++    .out = tgen_fp_host_vec,
++};
++
++/* helper(d, a, b, status, desc) on the whole vector */
++static bool tcg_out_fp_vec_slow_path(TCGContext *s, TCGLabelFp *l)
++{
++    unsigned kind = l->op & TCG_FP_KIND;
++    tcg_insn_unit *state = NULL, *lanes = NULL;
++    int i;
++
++    if (!reloc_jimm20(l->guard_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
++        return false;
++    }
++    if (kind == TCG_FP_MUL) {
++        /* l->ret: the state.  Else some lane: look again. */
++        state = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BNE, l->ret, TCG_REG_ZERO, 0);
++        if (l->op & TCG_FP_BY_ELEM) {
++            for (i = 1; i < 4; i++) {
++                tcg_out_fp_move(s, FPV_B + i, FPV_B);
++            }
++        }
++        if (!(l->op & TCG_FP_LANES4)) {
++            /* The routine has four lanes: repeat the two. */
++            for (i = 0; i < 2; i++) {
++                tcg_out_fp_move(s, FPV_R + 2 + i, FPV_R + i);
++                tcg_out_fp_move(s, FPV_A + 2 + i, FPV_A + i);
++                tcg_out_fp_move(s, FPV_B + 2 + i, FPV_B + i);
++            }
++        }
++        tcg_out_call_int(s, tcg_fp_recheck_mul, false);
++        lanes = s->code_ptr;
++        tcg_out_opc_branch(s, OPC_BNE, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++        if (!tcg_out_fp_jump(s, l->store) ||
++            !reloc_bimm12(state, tcg_splitwx_to_rx(s->code_ptr)) ||
++            !reloc_bimm12(lanes, tcg_splitwx_to_rx(s->code_ptr))) {
++            return false;
++        }
++    }
++    for (i = 0; i < 3; i++) {
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_A0 + i, TCG_AREG0, l->ofs[i]);
++    }
++    if (l->status_ofs == sextreg(l->status_ofs, 0, 12)) {
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_A3, TCG_AREG0, l->status_ofs);
++    } else {
++        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_A3, l->status_ofs);
++        tcg_out_opc_reg(s, OPC_ADD, TCG_REG_A3, TCG_REG_A3, TCG_AREG0);
++    }
++    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_A4, l->desc);
++    tcg_out_call_int(s, l->helper, false);
++    return tcg_out_fp_jump(s, l->raddr);
++}
++
+ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+ {
+     unsigned kind = l->op & TCG_FP_KIND;
+     bool src64 = fp_host_src64(l->op);
+     TCGReg a1 = TCG_REG_A1, a2;
+ 
++    if (l->vec) {
++        return tcg_out_fp_vec_slow_path(s, l);
++    }
+     if (l->guard_ptr &&
+         !reloc_bimm12(l->guard_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
+         return false;
+@@ -3536,6 +3801,10 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ 
+     tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_SP, TCG_REG_SP, FRAME_SIZE);
+     tcg_out_opc_imm(s, OPC_JALR, TCG_REG_ZERO, TCG_REG_RA, 0);
++
++#if TCG_TARGET_HAS_fp_host
++    tcg_out_fp_recheck_mul(s);
++#endif
+ }
+ 
+ static void tcg_out_tb_start(TCGContext *s)
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 4d20d9e1be4d017b79a158736a7e850a6d1f8dbd..cbd5660124d0c06c1cf7cf6f18b60809de2dc73e 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -165,6 +165,23 @@ void tcg_gen_fp_host(unsigned op, TCGTemp *ret, TCGTemp *a, TCGTemp *b,
+     o->args[6] = status_ofs;
+ }
+ 
++void tcg_gen_fp_host_vec(unsigned op, TCGv_i32 slow, const void *helper,
++                         intptr_t dofs, intptr_t aofs, intptr_t bofs,
++                         intptr_t status_ofs, uint32_t desc)
++{
++    TCGOp *o = tcg_emit_op(INDEX_op_fp_host_vec, 8);
++
++    TCGOP_TYPE(o) = TCG_TYPE_I32;
++    o->args[0] = tcgv_i32_arg(slow);
++    o->args[1] = op;
++    o->args[2] = dofs;
++    o->args[3] = aofs;
++    o->args[4] = bofs;
++    o->args[5] = (uintptr_t)helper;
++    o->args[6] = status_ofs;
++    o->args[7] = desc;
++}
++
+ /* Generic ops.  */
+ 
+ void gen_set_label(TCGLabel *l)
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index a957ff2ac532c4be85f6c33bbe72a9b5beb1b780..59cfdb0d1f10f7130d872e201dbfca6d4ba793d9 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -39,6 +39,7 @@
+ #include "exec/tlb-common.h"
+ #include "tcg/startup.h"
+ #include "tcg/tcg-op-common.h"
++#include "tcg/tcg-gvec-desc.h"
+ 
+ #if UINTPTR_MAX == UINT32_MAX
+ # define ELF_CLASS  ELFCLASS32
+@@ -114,15 +115,19 @@ struct TCGLabelQemuLdst {
+     QSIMPLEQ_ENTRY(TCGLabelQemuLdst) next;
+ };
+ 
+-/* Slow path of an INDEX_op_fp_host. */
++/* Slow path of an INDEX_op_fp_host or fp_host_vec. */
+ struct TCGLabelFp {
+     unsigned op;
+     TCGReg ret;
++    bool vec;
++    intptr_t ofs[3];        /* vec: of d, a, b from env */
++    uint32_t desc;          /* vec */
+     const void *helper;
+     intptr_t status_ofs;
+     const tcg_insn_unit *raddr;   /* where the fast path goes on */
+     tcg_insn_unit *slow_ptr;      /* branch taken before the operation */
+     tcg_insn_unit *guard_ptr;     /* branch taken on its result */
++    const tcg_insn_unit *store;   /* vec: where an accepted result goes on */
+     QSIMPLEQ_ENTRY(TCGLabelFp) next;
+ };
+ 
+@@ -1107,6 +1112,13 @@ typedef struct TCGOutOpFpHost {
+                 TCGReg slow, const void *helper, intptr_t status_ofs);
+ } TCGOutOpFpHost;
+ 
++typedef struct TCGOutOpFpHostVec {
++    TCGOutOp base;
++    /* @ofs: of d, a, b from env */
++    void (*out)(TCGContext *s, unsigned op, TCGReg slow, const void *helper,
++                const TCGArg *ofs, intptr_t status_ofs, uint32_t desc);
++} TCGOutOpFpHostVec;
++
+ typedef struct TCGOutOpUnary {
+     TCGOutOp base;
+     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
+@@ -1233,6 +1245,7 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
+     OUTOP(INDEX_op_extu_i32_i64, TCGOutOpUnary, outop_extu_i32_i64),
+ #if TCG_TARGET_HAS_fp_host
+     OUTOP(INDEX_op_fp_host, TCGOutOpFpHost, outop_fp_host),
++    OUTOP(INDEX_op_fp_host_vec, TCGOutOpFpHostVec, outop_fp_host_vec),
+ #endif
+     OUTOP(INDEX_op_ld, TCGOutOpLoad, outop_ld),
+     OUTOP(INDEX_op_ld8s, TCGOutOpLoad, outop_ld8s),
+@@ -2436,6 +2449,7 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+         return true;
+ 
+     case INDEX_op_fp_host:
++    case INDEX_op_fp_host_vec:
+         return type == TCG_TYPE_I32 && TCG_TARGET_HAS_fp_host;
+ 
+     case INDEX_op_qemu_ld2:
+@@ -5849,6 +5863,12 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+                           new_args[2], new_args[3],
+                           (const void *)(uintptr_t)new_args[5], new_args[6]);
+         break;
++
++    case INDEX_op_fp_host_vec:
++        outop_fp_host_vec.out(s, new_args[1], new_args[0],
++                              (const void *)(uintptr_t)new_args[5],
++                              new_args + 2, new_args[6], new_args[7]);
++        break;
+ #endif
+ 
+     case INDEX_op_qemu_ld2:
