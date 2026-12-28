@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if !defined(__aarch64__)
@@ -717,6 +718,330 @@ static void far_links(void) {
     munmap(f.sites, pg * 2 + FAR_PAGES * pg);
 }
 
+// ---- returns: QEMU may predict one from the call that made it (accel/tcg/tb-jmp-cache.h, return stack; riscv64 hosts), so every way in which the block behind a call changes, or a `ret` goes elsewhere, before the return ----
+
+#define PUSH_LR 0xa9bf7bfdu  // stp x29, x30, [sp, #-16]!
+#define POP_LR 0xa8c17bfdu   // ldp x29, x30, [sp], #16
+#define BLR_X0 0xd63f0000u
+#define BR_X0 0xd61f0000u
+#define SUB_W0_W1_W0 0x4b000020u
+
+static uint32_t mov_w1(uint32_t n) { return mov_w0(n) | 1; }
+
+typedef int (*via_t)(int (*)(void));
+
+// the last insn of page a calls the function in x0, by `blr` or by `bl` to a `br`; the return goes to b, the next page, which holds the `n` words of `back`. Returns the entry
+static char *emit_caller(char *a, int bl, const uint32_t *back, int n) {
+    uint32_t tramp[1] = {BR_X0};
+    uint32_t w[3] = {PUSH_LR, NOP, bl ? bl_to(a - (a + pg - 4)) : BLR_X0};
+    emit(a, tramp, 1);
+    emit(a + pg - 12, w, 3);
+    emit(a + pg, back, n);
+    return a + pg - 12;
+}
+
+// what was in the caller's block already: drops its translation, not that of the block the return goes to
+static void touch_caller(char *a) {
+    uint32_t w[1] = {NOP};
+    emit(a + pg - 8, w, 1);
+}
+
+enum change { REWRITE, REMAP, NO_EXEC, UNMAP, CHANGES };
+static const char *const change_name[CHANGES] = {"rewritten", "remapped", "without exec", "unmapped"};
+static struct {
+    char *a;
+    enum change how;
+    int caller_first, other_thread, bad;
+    volatile uint32_t called, changed;
+} rt;
+
+static void change_return(void) {
+    char *b = rt.a + pg;
+    uint32_t back[3] = {mov_w0(32), POP_LR, RET};
+    if (rt.caller_first) touch_caller(rt.a);
+    if (rt.how == REMAP) rt.bad |= !map(b, pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+    if (rt.how == REWRITE || rt.how == REMAP) emit(b, back, 3);
+    if (rt.how == NO_EXEC) rt.bad |= mprotect(b, pg, PROT_READ);
+    if (rt.how == UNMAP) rt.bad |= munmap(b, pg);
+}
+
+static int cb_nothing(void) { return 0; }
+static int cb_change(void) {
+    if (!rt.other_thread) {
+        change_return();
+        return 0;
+    }
+    __atomic_store_n(&rt.called, 1, __ATOMIC_RELEASE);
+    rt.bad |= !wait_flag(&rt.changed);
+    return 0;
+}
+
+struct returner {
+    struct looper l;
+    int r;
+};
+static void *return_once(void *p) {
+    struct returner *t = p;
+    self = &t->l;
+    if (!sigsetjmp(loop_env, 1)) t->r = ((via_t)t->l.entry)(cb_change);
+    self = NULL;
+    return NULL;
+}
+
+// the block a call returns to changes while the call runs, made by the calling thread or another one, with the block of the call dropped before it or not
+static void ret_changed_one(int bl) {
+    char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+    CHECK(a, "map");
+    uint32_t back[3] = {mov_w0(31), POP_LR, RET};
+    rt.a = a;
+    rt.called = rt.changed = rt.bad = 0;
+    struct returner t = {.l = {.entry = emit_caller(a, bl, back, 3)}};
+    for (int i = 0; i < 100; i++) CHECK(((via_t)t.l.entry)(cb_nothing) == 31, "linked return");
+    if (rt.other_thread) {
+        pthread_t id;
+        CHECK(!pthread_create(&id, NULL, return_once, &t), "thread");
+        int called = wait_flag(&rt.called);
+        change_return();
+        __atomic_store_n(&rt.changed, 1, __ATOMIC_RELEASE);
+        pthread_join(id, NULL);
+        CHECK(called, "the other thread's call");
+    } else {
+        return_once(&t);
+    }
+    int faults = rt.how == NO_EXEC || rt.how == UNMAP;
+    if (rt.bad || (int)t.l.faulted != faults || (faults ? t.l.at != (uintptr_t)(a + pg) : t.r != 32)) {
+        printf("tbinval: FAIL return to a block %s: %s, by %s thread, caller %s: r=%d faulted=%u bad=%d (line %d)\n", change_name[rt.how], bl ? "bl" : "blr", rt.other_thread ? "another" : "the same",
+               rt.caller_first ? "dropped before" : "kept", t.r, t.l.faulted, rt.bad, __LINE__);
+        failed = 1;
+    }
+    munmap(a, 2 * pg);
+}
+
+static void ret_changed(void) {
+    for (int i = 0; i < 8 * CHANGES && !failed; i++) {
+        rt.how = i / 8;
+        rt.caller_first = i & 1;
+        rt.other_thread = i >> 1 & 1;
+        ret_changed_one(i >> 2 & 1);
+    }
+}
+
+enum { RACE_MS = 1500, RACE_THREADS_MAX = 64 };
+static struct {
+    via_t entry;
+    volatile uint32_t seq, stop, stale, calls;
+} rr;
+
+// what `seq` said during the call; some calls sleep, so that a rewrite falls into them
+static int cb_seq(void) {
+    static __thread uint32_t n;
+    if (++n % 16 == 0) usleep(20);
+    return (int)__atomic_load_n(&rr.seq, __ATOMIC_ACQUIRE);
+}
+
+static void *race_reader(void *p) {
+    uint32_t n = 0;
+    for (; !rr.stop; n++) {
+        if (rr.entry(cb_seq) < 0) __atomic_store_n(&rr.stale, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&rr.calls, n, __ATOMIC_RELAXED);
+    return p;
+}
+
+// more threads than cores call and return while one rewrites the block of the call, then the block behind it: no return enters code older than what the callee saw
+static void ret_race(void) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    int threads = cores * 2 < RACE_THREADS_MAX ? (int)cores * 2 : RACE_THREADS_MAX;
+    char *a = map(NULL, 2 * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+    CHECK(a, "map");
+    uint32_t back[4] = {mov_w1(0), SUB_W0_W1_W0, POP_LR, RET};
+    memset(&rr, 0, sizeof rr);
+    rr.entry = (via_t)emit_caller(a, 0, back, 4);
+    pthread_t t[RACE_THREADS_MAX];
+    for (int i = 0; i < threads; i++) CHECK(!pthread_create(&t[i], NULL, race_reader, NULL), "thread");
+    int64_t end = now_ns() + RACE_MS * 1000000ll;
+    uint32_t n = 1;
+    for (; n < 65536 && !rr.stale && now_ns() < end; n++) {
+        touch_caller(a);
+        __atomic_store_n((uint32_t *)(a + pg), mov_w1(n), __ATOMIC_RELEASE);
+        __builtin___clear_cache(a + pg, a + pg + 4);
+        __atomic_store_n(&rr.seq, n, __ATOMIC_RELEASE);
+        if (n % 4 == 0) usleep(100);  // the readers link again
+    }
+    rr.stop = 1;
+    for (int i = 0; i < threads; i++) pthread_join(t[i], NULL);
+    CHECK(!rr.stale, "no return entered an invalidated block");
+    CHECK(rr.calls > (uint32_t)threads && n > 16, "calls and rewrites took place");
+    munmap(a, 2 * pg);
+}
+
+// a callee that changes FPCR.AH: the block behind the call exists for both states
+static void ret_fpcr(void) {
+    char *p = map(NULL, pg, PROT_READ | PROT_WRITE);
+    CHECK(p, "map");
+    // p: stp; blr x0; fneg d0, d0; ldp; ret. p + 64: msr fpcr, x1; ret
+    uint32_t w[5] = {PUSH_LR, BLR_X0, FNEG_D0, POP_LR, RET}, set[2] = {0xd51b4401u, RET};
+    emit(p, w, 5);
+    emit(p + 64, set, 2);
+    CHECK(!mprotect(p, pg, PROT_READ | PROT_EXEC), "rx");
+    const uint64_t nan = 0x7ff8000000000000u, neg = 0xfff8000000000000u;
+    for (int i = 0; i < 1000; i++) {
+        // the state stays for four calls, so that the return is linked, then changes inside a call
+        uint64_t old, r, ah = i / 4 % 2 ? FPCR_AH : 0, before = i % 4 ? ah : ah ^ FPCR_AH;
+        __asm__ volatile(
+            "mrs %0, fpcr\n orr x9, %0, %5\n msr fpcr, x9\n"
+            "mov x0, %4\n orr x1, %0, %2\n fmov d0, %3\n blr %6\n fmov %1, d0\n msr fpcr, %0\n"
+            : "=&r"(old), "=&r"(r)
+            : "r"(ah), "r"(nan), "r"(p + 64), "r"(before), "r"(p)
+            : "x0", "x1", "x9", "x30", "d0", "memory");
+        CHECK(r == (ah ? nan : neg), "the block behind a call follows an FPCR.AH the callee set");
+    }
+    munmap(p, pg);
+}
+
+// a leaf that returns one insn late
+__asm__(".text\n.p2align 2\nret_late: add x30, x30, #4\n ret\n"
+        // co_switch(save, to): the callee-saved state goes to a new frame, its address to *save; continues at `to`
+        "co_switch: stp x29, x30, [sp, #-96]!\n stp x19, x20, [sp, #16]\n stp x21, x22, [sp, #32]\n stp x23, x24, [sp, #48]\n stp x25, x26, [sp, #64]\n stp x27, x28, [sp, #80]\n"
+        " mov x9, sp\n str x9, [x0]\n mov sp, x1\n"
+        " ldp x19, x20, [sp, #16]\n ldp x21, x22, [sp, #32]\n ldp x23, x24, [sp, #48]\n ldp x25, x26, [sp, #64]\n ldp x27, x28, [sp, #80]\n ldp x29, x30, [sp], #96\n ret\n");
+extern void co_switch(void **save, void *to);
+
+static void *co_main, *co_other;
+static volatile uint32_t co_sum;
+// one switch to the other stack after every call and before every return
+#define WALK(name, mul, save, to)                                             \
+    static __attribute__((noinline)) uint32_t name(int d) {                   \
+        uint32_t r = d ? name(d - 1) * mul + (uint32_t)d : 1;                  \
+        co_switch(save, *(to));                                               \
+        __asm__ volatile("" : "+r"(r));                                       \
+        return r;                                                             \
+    }
+WALK(walk_main, 31, &co_main, &co_other)
+WALK(walk_other, 37, &co_other, &co_main)
+static uint32_t walked(int d, uint32_t mul) {
+    uint32_t r = 1;
+    for (int i = 1; i <= d; i++) r = r * mul + (uint32_t)i;
+    return r;
+}
+
+enum { CO_DEPTH = 20 };
+static void co_entry(void) {
+    for (;;) co_sum = walk_other(CO_DEPTH);
+}
+
+static sigjmp_buf deep_env;
+static __attribute__((noinline)) int deep(int d) {
+    if (!d) siglongjmp(deep_env, 1);
+    int r = deep(d - 1);
+    __asm__ volatile("" : "+r"(r));
+    return r + 1;
+}
+static __attribute__((noinline)) uint32_t outer(int d) {
+    uint32_t r;
+    if (d) {
+        r = outer(d - 1) * 31 + (uint32_t)d;
+    } else {
+        if (!sigsetjmp(deep_env, 0)) deep(25);
+        r = 1;
+    }
+    __asm__ volatile("" : "+r"(r));
+    return r;
+}
+
+// returns that match no call or an older one: a changed x30, a longjmp over 25 frames, two stacks in turn
+static void ret_elsewhere(void) {
+    char *stack = map(NULL, 1 << 16, PROT_READ | PROT_WRITE);
+    CHECK(stack, "map");
+    void **frame = (void **)(stack + (1 << 16) - 96);
+    frame[1] = (void *)co_entry;
+    co_other = frame;
+    for (int i = 0; i < 300; i++) {
+        uint32_t r;
+        __asm__ volatile("mov %w0, #1\n bl ret_late\n mov %w0, #2\n" : "=&r"(r) : : "x30");
+        CHECK(r == 1, "a leaf that moves its return address on");
+        CHECK(outer(10) == walked(10, 31), "returns after a longjmp");
+        CHECK(walk_main(CO_DEPTH) == walked(CO_DEPTH, 31), "returns on the first of two stacks");
+        CHECK(!co_sum || co_sum == walked(CO_DEPTH, 37), "returns on the second of two stacks");
+    }
+    CHECK(co_sum, "the second stack ran");
+    munmap(stack, 1 << 16);
+}
+
+// recursion from two call sites, far deeper than any return stack
+static __attribute__((noinline)) uint32_t rec(int d) {
+    uint32_t r;
+    if (!d) return 1;
+    if (d & 1) {
+        r = rec(d - 1) * 3;
+        __asm__ volatile("" : "+r"(r));
+    } else {
+        r = rec(d - 1) + 7;
+        __asm__ volatile("" : "+r"(r));
+    }
+    return r + 1;
+}
+static void ret_deep(void) {
+    static const int depth[] = {31, 32, 33, 40, 64, 100, 50000};
+    for (size_t i = 0; i < sizeof depth / sizeof *depth; i++) {
+        uint32_t want = 1;
+        for (int d = 1; d <= depth[i]; d++) want = (d & 1 ? want * 3 : want + 7) + 1;
+        for (int k = 0; k < 20; k++) CHECK(rec(depth[i]) == want, "deep recursion");
+    }
+}
+
+enum { FLUSH_DEPTH = 16 };
+static uint32_t (*flush_fill)[9];
+static void *flush_bad;
+static int cb_flush(void) {
+    pthread_t t;
+    flush_bad = pthread_create(&t, NULL, many_blocks, flush_fill) ? flush_fill : NULL;
+    if (!flush_bad) pthread_join(t, &flush_bad);
+    return 0;
+}
+
+// lookup_flush with calls outstanding: FLUSH_DEPTH blocks are waited for by returns when all blocks are dropped and their memory gets others
+static void ret_flush_child(void) {
+    uint32_t(*f)[8] = map(NULL, pg, PROT_READ | PROT_WRITE);
+    flush_fill = map(NULL, MANY * sizeof *flush_fill, PROT_READ | PROT_WRITE);
+    CHECK(f && flush_fill, "map");
+    for (uint32_t i = 0; i < MANY; i++) {
+        uint32_t n = i % 8;
+        for (uint32_t k = 0; k < n; k++) flush_fill[i][k] = NOP;
+        flush_fill[i][n] = mov_w0(65535);
+        flush_fill[i][n + 1] = RET;
+    }
+    // f[k]: stp; bl f[k + 1], the last one blr x0; add w0, w0, #k + 1; ldp; ret
+    for (int k = 0; k < FLUSH_DEPTH; k++) {
+        uint32_t w[5] = {PUSH_LR, k == FLUSH_DEPTH - 1 ? BLR_X0 : bl_to(28), 0x11000000u | (uint32_t)(k + 1) << 10, POP_LR, RET};
+        emit(f[k], w, 5);
+    }
+    CHECK(!mprotect(f, pg, PROT_READ | PROT_EXEC), "rx");
+    CHECK(!mprotect(flush_fill, MANY * sizeof *flush_fill, PROT_READ | PROT_EXEC), "rx");
+    const int want = FLUSH_DEPTH * (FLUSH_DEPTH + 1) / 2;
+    for (int i = 0; i < 100; i++) CHECK(((via_t)f[0])(cb_nothing) == want, "nested calls");
+    int r = ((via_t)f[0])(cb_flush);
+    CHECK(!flush_bad, "the other thread's blocks");
+    CHECK(r == want, "returns after the flush");
+}
+
+// in a child: it needs a process that has started no thread, and so does lookup-flush
+static void ret_flush(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) {
+        signal(SIGSEGV, SIG_DFL);
+        alarm(60);
+        ret_flush_child();
+        fflush(stdout);
+        _exit(failed);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
+    CHECK(st == 0, "the child's returns after the flush");
+}
+
 static void xpage_removals(void) {
     for (int s = 0; s < SHAPES && !failed; s++) xpage_removal(s);
 }
@@ -729,6 +1054,7 @@ static const struct {
     const char *name;
     void (*run)(void);
 } cases[] = {
+    {"ret-flush", ret_flush},
     {"lookup-flush", lookup_flush},
     {"exec-removal", exec_removal},
     {"never-exec", never_exec},
@@ -745,9 +1071,14 @@ static const struct {
     {"lookup-btype", lookup_btype},
     {"lookup-invalidated", lookup_invalidated_rounds},
     {"far-links", far_links},
+    {"ret-changed", ret_changed},
+    {"ret-race", ret_race},
+    {"ret-fpcr", ret_fpcr},
+    {"ret-elsewhere", ret_elsewhere},
+    {"ret-deep", ret_deep},
 };
 
-// no argument: every case in order (lookup-flush needs a process that has started no thread yet), up to the first failure; else the named one alone
+// no argument: every case in order (ret-flush and lookup-flush need a process that has started no thread yet), up to the first failure; else the named one alone
 int main(int argc, char **argv) {
     pg = sysconf(_SC_PAGESIZE);
     struct sigaction sa;

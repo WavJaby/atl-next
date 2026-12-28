@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: WavJaby <WavJaby@gmail.com>
-Date: Mon, 28 Dec 2026 20:28:40 +0800
+Date: Mon, 28 Dec 2026 20:44:11 +0800
 Subject: [PATCH] tcg: return stack, riscv64 host and A64 guest
 
 A guest call pushes its return pc and the host address of its TB's second
@@ -31,13 +31,13 @@ SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
  include/tcg/tcg-op-common.h      | 16 ++++++++
  include/tcg/tcg-opc.h            |  2 +
  target/arm/tcg/hflags.c          | 15 ++++++-
- target/arm/tcg/translate-a64.c   | 39 +++++++++++++++++++
+ target/arm/tcg/translate-a64.c   | 41 +++++++++++++++++++
  target/arm/tcg/translate.h       |  4 ++
  tcg/riscv64/tcg-target.c.inc     | 13 +++++++
  tcg/riscv64/tcg-target.h         |  1 +
  tcg/tcg-op.c                     | 13 +++++++
  tcg/tcg.c                        | 45 +++++++++++++++++++++
- 18 files changed, 323 insertions(+), 5 deletions(-)
+ 18 files changed, 325 insertions(+), 5 deletions(-)
 
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
 index 4e6c8269d8fd1b6eee3e7b26d552b5a604cb99df..10e4b6b7dea2048754861de2511e710e74f2a9e1 100644
@@ -298,7 +298,7 @@ index 5a7a638b087f066764242b81ec6813d3b0b383f0..c86c413d95dbd4d48e91d0b96f77154e
  
      /*
 diff --git a/include/exec/translator.h b/include/exec/translator.h
-index 4e6e424e7cfc194626307f970502ecb1ad9ab902..a4c9b6b4d7855cbee6d227ae80ad5860d5d526dc 100644
+index 4e6e424e7cfc194626307f970502ecb1ad9ab902..a3bb8fa5d1a0f5ac8cb07308d813c546f54447c9 100644
 --- a/include/exec/translator.h
 +++ b/include/exec/translator.h
 @@ -164,6 +164,35 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
@@ -320,7 +320,7 @@ index 4e6e424e7cfc194626307f970502ecb1ad9ab902..a4c9b6b4d7855cbee6d227ae80ad5860
 + * @pc: the return address
 + *
 + * Emit the push of a call.  The caller ends the TB with the returned label,
-+ * goto_tb(1) and an exit to @pc.
++ * goto_tb(1) and exit_tb.  The pc in the cpu state is @pc there.
 + */
 +TCGLabel *translator_push_ret(TCGv_i64 pc);
 +
@@ -432,10 +432,10 @@ index c0b47f484e65fd1e79fbe9b5117f0184e914fa87..fa5b441e8a4ad6181bf219a2ab0396e5
  
  static void assert_hflags_rebuild_correctly(CPUARMState *env)
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3647a5efb 100644
+index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..75a0cbb6e508b17026a5d8d2502cb45091af896f 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
-@@ -582,6 +582,36 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+@@ -582,6 +582,38 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
      }
  }
  
@@ -457,14 +457,16 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
 +    }
 +}
 +
-+/* After the last op of a TB that ends with a call. */
++/*
++ * After the last op of a TB that ends with a call.  Only translator_pop_ret
++ * leads here, and it compared the pc in env with that of the call.
++ */
 +static void gen_ret_landing(DisasContext *s)
 +{
 +    if (s->ret_landing) {
 +        gen_set_label(s->ret_landing);
 +        s->ret_landing = NULL;
 +        tcg_gen_goto_tb(1);
-+        tcg_gen_movi_i64(cpu_pc, s->pc_curr + 4);
 +        tcg_gen_exit_tb(s->base.tb, 1);
 +    }
 +}
@@ -472,7 +474,7 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
  /*
   * Register access functions
   *
-@@ -1747,9 +1777,11 @@ static bool trans_BL(DisasContext *s, arg_i *a)
+@@ -1747,9 +1779,11 @@ static bool trans_BL(DisasContext *s, arg_i *a)
          gen_add_gcs_record(s, link);
      }
      tcg_gen_mov_i64(cpu_reg(s, 30), link);
@@ -484,7 +486,7 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
      return true;
  }
  
-@@ -1938,6 +1970,7 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
+@@ -1938,6 +1972,7 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
      }
      gen_a64_set_pc(s, cpu_reg(s, a->rn));
      tcg_gen_mov_i64(cpu_reg(s, 30), link);
@@ -492,7 +494,7 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
  
      set_btype_for_blr(s);
      s->base.is_jmp = DISAS_JUMP;
-@@ -1953,6 +1986,7 @@ static bool trans_RET(DisasContext *s, arg_r *a)
+@@ -1953,6 +1988,7 @@ static bool trans_RET(DisasContext *s, arg_r *a)
      } else {
          gen_a64_set_pc(s, target);
      }
@@ -500,7 +502,7 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
      s->base.is_jmp = DISAS_JUMP;
      return true;
  }
-@@ -2031,6 +2065,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
+@@ -2031,6 +2067,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
      } else {
          gen_a64_set_pc(s, dst);
      }
@@ -508,7 +510,7 @@ index 37d9b5f672be2e5ef8be2c00042aedd7cb197264..26c8e79926f780b4c318633865120be3
      s->base.is_jmp = DISAS_JUMP;
      return true;
  }
-@@ -11356,7 +11391,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+@@ -11356,7 +11393,11 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
              tcg_gen_lookup_and_goto_ptr();
              break;
          case DISAS_JUMP:
