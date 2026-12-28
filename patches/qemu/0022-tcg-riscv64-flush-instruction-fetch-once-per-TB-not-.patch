@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 05:44:32 +0800
+Subject: [PATCH] tcg/riscv64: flush instruction fetch once per TB, not per
+ link
+
+riscv_flush_icache interrupts every hart that runs the process: 3.5us with
+four threads on a HiFive P550, against 0.5us for the calling thread alone.
+It ran about three times per translated TB: for its code, for the first
+reset of each exit, and for each link and unlink.  Decide per write:
+
+- New code needs it, before the TB is published.
+- The first reset does not: the generator now writes the final insns, so
+  the flush of the code covers them.
+- Linking does not.  A stale fetch runs the "reset" jump, which is still
+  correct.  A hart that fetches the new jump has run FENCE.I after the
+  target's code was written, because the target was flushed on all harts
+  before it was published and so before it could be linked.  For a hart
+  that did not run the process at that time the kernel marks the flush as
+  pending and does it before the process runs there, so a thread that
+  migrates finds the same guarantee on its new hart.  Any mix of old and
+  new insns of the two-insn far form is correct by its construction.
+- Unlinking does: the stale jump leads into a TB that must not run.  One
+  flush per invalidated TB covers all jumps patched on its behalf.
+
+Without a flush a hart may keep a stale "reset" jump for as long as it stays
+cached, and leave the TB by the slow path every time.  tb_add_jump sees
+this, a thread that arrives by an exit already linked, and flushes for that
+thread alone.  If it has migrated in between, the next arrival repeats it on
+the new hart.
+
+Backends opt in with TCG_TARGET_DEFERRED_JMP_FLUSH; others are unchanged.
+
+Upstream-Status: Pending
+Patch-Reason: when a patched jump becomes visible is decided inside TCG; no launcher, loader or environment setting reaches it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+ accel/tcg/cpu-exec.c         | 11 +++++++++++
+ accel/tcg/tb-maint.c         | 31 +++++++++++++++++++++----------
+ include/tcg/tcg.h            |  9 +++++++++
+ tcg/riscv64/tcg-target.c.inc | 35 +++++++++++++++++++++++++++++++++--
+ tcg/riscv64/tcg-target.h     |  1 +
+ 5 files changed, 75 insertions(+), 12 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 280538898a316109f87efa5b6eba76cc03e6c0cf..4e6c8269d8fd1b6eee3e7b26d552b5a604cb99df 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -646,6 +646,17 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     old = qatomic_cmpxchg(&tb->jmp_dest[n], (uintptr_t)NULL,
+                           (uintptr_t)tb_next);
+     if (old) {
++#ifdef TCG_TARGET_DEFERRED_JMP_FLUSH
++        /*
++         * Already linked, but this thread came by the unlinked path: it still
++         * fetches the old jump, and would for as long as that stays cached.
++         */
++        if (!(old & 1)) {
++            qemu_spin_unlock(&tb_next->jmp_lock);
++            tb_target_flush_jmps(true);
++            return;
++        }
++#endif
+         goto out_unlock_next;
+     }
+ 
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 7d9ae16e2698249c00d11877ed782e41da7d12a9..6870e015b049e4e59d55b356f8dfddfed107e14b 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -808,8 +808,8 @@ void queue_tb_flush(CPUState *cs)
+     }
+ }
+ 
+-/* remove @orig from its @n_orig-th jump list */
+-static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
++/* remove @orig from its @n_orig-th jump list; true if a jump was patched */
++static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+ {
+     uintptr_t ptr, ptr_locked;
+     TranslationBlock *dest;
+@@ -821,7 +821,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+     ptr = qatomic_or_fetch(&orig->jmp_dest[n_orig], 1);
+     dest = (TranslationBlock *)(ptr & ~1);
+     if (dest == NULL) {
+-        return;
++        return false;
+     }
+ 
+     qemu_spin_lock(&dest->jmp_lock);
+@@ -838,7 +838,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+          * because we set the LSB above.
+          */
+         g_assert(ptr_locked == 1 && dest->cflags & CF_INVALID);
+-        return;
++        return false;
+     }
+     /*
+      * We first acquired the lock, and since the destination pointer matches,
+@@ -858,7 +858,7 @@ static inline void tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+             *pprev = tb->jmp_list_next[n];
+             /* no need to set orig->jmp_dest[n]; setting the LSB was enough */
+             qemu_spin_unlock(&dest->jmp_lock);
+-            return;
++            return dest == orig;
+         }
+         pprev = &tb->jmp_list_next[n];
+     }
+@@ -874,9 +874,10 @@ void tb_reset_jump(TranslationBlock *tb, int n)
+     tb_set_jmp_target(tb, n, addr);
+ }
+ 
+-/* remove any jumps to the TB */
+-static inline void tb_jmp_unlink(TranslationBlock *dest)
++/* remove any jumps to the TB; true if there were any */
++static inline bool tb_jmp_unlink(TranslationBlock *dest)
+ {
++    bool any = false;
+     TranslationBlock *tb;
+     int n;
+ 
+@@ -884,12 +885,14 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
+ 
+     TB_FOR_EACH_JMP(dest, tb, n) {
+         tb_reset_jump(tb, n);
++        any = true;
+         qatomic_and(&tb->jmp_dest[n], (uintptr_t)NULL | 1);
+         /* No need to clear the list entry; setting the dest ptr is enough */
+     }
+     dest->jmp_list_head = (uintptr_t)NULL;
+ 
+     qemu_spin_unlock(&dest->jmp_lock);
++    return any;
+ }
+ 
+ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+@@ -926,6 +929,7 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+     uint32_t h;
+     tb_page_addr_t phys_pc;
+     uint32_t orig_cflags = tb_cflags(tb);
++    bool patched;
+ 
+     assert_memory_lock();
+     qemu_thread_jit_write();
+@@ -950,11 +954,18 @@ static void do_tb_phys_invalidate(TranslationBlock *tb, bool rm_from_page_list)
+         tb_jmp_cache_inval_tb(tb);
+ 
+         /* suppress this TB from the two jump lists */
+-        tb_remove_from_jmp_list(tb, 0);
+-        tb_remove_from_jmp_list(tb, 1);
++        patched = tb_remove_from_jmp_list(tb, 0);
++        patched |= tb_remove_from_jmp_list(tb, 1);
+ 
+         /* suppress any remaining jumps to this TB */
+-        tb_jmp_unlink(tb);
++        patched |= tb_jmp_unlink(tb);
++
++#ifdef TCG_TARGET_DEFERRED_JMP_FLUSH
++        /* No thread may still enter this TB once we return. */
++        if (patched) {
++            tb_target_flush_jmps(false);
++        }
++#endif
+ 
+         qatomic_set(&tb_ctx.tb_phys_invalidate_count,
+                     tb_ctx.tb_phys_invalidate_count + 1);
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 689d11788eb8bead97e8d519b34767f9737bd47e..e0dd22ab3103582670c71a01044d351e35abc845 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -745,6 +745,15 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start);
+ void tb_target_set_jmp_target(const TranslationBlock *, int,
+                               uintptr_t, uintptr_t);
+ 
++#ifdef TCG_TARGET_DEFERRED_JMP_FLUSH
++/*
++ * tb_target_set_jmp_target does not make the patched jump visible to
++ * instruction fetch; a thread may go on running what was there before.
++ * tb_target_flush_jmps does, for every thread, or for the caller only.
++ */
++void tb_target_flush_jmps(bool this_thread_only);
++#endif
++
+ void tcg_set_frame(TCGContext *s, TCGReg reg, intptr_t start, intptr_t size);
+ 
+ #define TCG_CT_CONST      1  /* any constant of register size */
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index eb39781d924e8ebdee7cb445290e11e5bf663dfc..939c8254578fc8c591c391a664b7f993c011cafe 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -27,6 +27,8 @@
+  * THE SOFTWARE.
+  */
+ 
++#include <sys/cachectl.h>
++
+ /* Used for function call generation. */
+ #define TCG_REG_CALL_STACK              TCG_REG_SP
+ #define TCG_TARGET_STACK_ALIGN          16
+@@ -2056,8 +2058,13 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+     tcg_debug_assert(tcg_ptr_byte_diff(s->code_ptr, far) == GOTO_TB_FAR_SIZE);
+     set_jmp_reset_offset(s, which);
+ 
+-    /* site[0] is set by tb_reset_jump before the TB is first used. */
++    /*
++     * Both must be final before tcg_gen_code flushes the TB: the first
++     * tb_reset_jump stores the same insn again and does not flush.
++     */
+     site = s->code_buf + s->gen_tb->jmp_insn_offset[which] / sizeof(*site);
++    ok = reloc_jimm20(&site[0], tcg_splitwx_to_rx(s->code_ptr));
++    tcg_debug_assert(ok);
+     ok = reloc_jimm20(&site[1], tcg_splitwx_to_rx(s->code_ptr));
+     tcg_debug_assert(ok);
+ }
+@@ -2097,7 +2104,31 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+         }
+     }
+     qatomic_set(&site[0], insn);
+-    flush_idcache_range(jmp_rx, jmp_rw, 8);
++}
++
++/*
++ * FENCE.I makes a hart fetch every store it can already see; without one it
++ * may run the old insn for as long as it likes.  riscv_flush_icache runs it
++ * on every hart where the process runs, and before the process next runs on
++ * any other hart, so a thread that migrates is covered as well.
++ *
++ * Linking needs none.  Before, the site was "reset", and that remains
++ * correct code.  A hart that does fetch the new jump fetched it after the
++ * store, and the store came after the target TB was flushed on all harts:
++ * the hart has run FENCE.I since the target's code was written, so it
++ * fetches that code.  See above for the mixes of site[0] and site[1].
++ * What is lost is speed on a hart that keeps the old insn: tb_add_jump
++ * finds the jump already linked and flushes for the calling thread alone.
++ * That thread may have moved to another hart; then it comes back here.
++ *
++ * Unlinking does: the old insn leads into a TB that must not run any more.
++ */
++void tb_target_flush_jmps(bool this_thread_only)
++{
++    /* The kernel ignores the range; flag 1 is SYS_RISCV_FLUSH_ICACHE_LOCAL. */
++    int ret = __riscv_flush_icache(NULL, NULL, this_thread_only ? 1 : 0);
++
++    g_assert(ret == 0);
+ }
+ 
+ 
+diff --git a/tcg/riscv64/tcg-target.h b/tcg/riscv64/tcg-target.h
+index 6dc77d944ba3cec0c6ca374786f82101159c2ece..a11fd6e38b9d1619f6ab707fad5227268791d02c 100644
+--- a/tcg/riscv64/tcg-target.h
++++ b/tcg/riscv64/tcg-target.h
+@@ -27,6 +27,7 @@
+ 
+ #define TCG_TARGET_INSN_UNIT_SIZE 4
+ #define TCG_TARGET_NB_REGS 64
++#define TCG_TARGET_DEFERRED_JMP_FLUSH 1
+ #define MAX_CODE_GEN_BUFFER_SIZE  ((size_t)-1)
+ 
+ typedef enum {
