@@ -9,6 +9,7 @@
 //! untag (aarch64): `xtask-harness/testdata/qemu/untag.c` at `-B 0`: tagged pointers work, and a fault at an address with bit 55 set shows the guest the address and registers of the exact 3-insn untag (patch `user-mode data untag in 2 insns`).
 //! vlen (aarch64): `xtask-harness/testdata/qemu/vlen.c` under CPU models that list vector lengths above the 128-bit register file (`max`, `a64fx`): both give SVE and SME length 16, and `sme128=off`, which would leave only longer streaming lengths, is refused (patch `V registers within 12-bit reach`).
 //! fpcall: `xtask-harness/testdata/qemu/fpcall.c`: scalar float instructions keep the guest registers and NZCV that translated code holds in host registers across the helper call, and read none from env (patch `scalar float helpers neither read nor write TCG globals`).
+//! fpsr: `xtask-harness/testdata/qemu/fpsr.c`: exact operations leave IXC as the guest wrote it, inexact ones set it, scalar and lanes (patch `use the host FPU with inexact clear`).
 //! a64int (aarch64): computed values of the integer, load/store and cryptographic instructions against a model of the Arm ARM, and its coverage of `a64.decode` (qemu_a64int.rs).
 //! tcg smoke: the `TCG` programs of the arch's `qemu_target`, each by its meson test `<target>-linux-user-<name>` (QEMU's `tests/tcg/<target>/meson.build`), with that test's pass criterion (exit status, plus the `.ref` diff where it has one); a skipped test is a failure.
 //! Output: `<out>/qemu/<target>-linux-user/gate/`, one meson log per tcg program.
@@ -47,6 +48,9 @@ const VLEN_MODELS: [(&str, &str); 2] = [
 /// Scalar float instructions against registers and flags held across the helper call; arm64 and arm.
 const FPCALL_SRC: &str = "xtask-harness/testdata/qemu/fpcall.c";
 const FPCALL_OK: &str = "fpcall: ok\n";
+/// The guest's inexact flag, written 1 or 0, after exact and inexact operations; arm64 and arm.
+const FPSR_SRC: &str = "xtask-harness/testdata/qemu/fpsr.c";
+const FPSR_OK: &str = "fpsr: ok\n";
 /// The stat family on descriptors of /proc files; the expected output is the native build's.
 const PROCSTAT_SRC: &str = "xtask-harness/testdata/qemu/procstat.c";
 /// Its stdout for `target`: the printf of hello.c (which prints the compiler's arch macro), with sum(1..=100) = 5050 (Gauss's formula, not the program's output).
@@ -146,14 +150,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, fpcall, tbinval, madvise, procmaps, procstat, untag, vlen and a64int where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen and a64int where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 3 + 7 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 4 + 7 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
     if let Err(e) = guest_program(root, &b, &exe, &[], &gate, FPCALL_SRC, "fpcall", FPCALL_OK) {
         fails.push(Failure::step("fpcall", format!("{e:#}")));
+    }
+    if let Err(e) = guest_program(root, &b, &exe, &[], &gate, FPSR_SRC, "fpsr", FPSR_OK) {
+        fails.push(Failure::step("fpsr", format!("{e:#}")));
     }
     if aarch64 {
         if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
