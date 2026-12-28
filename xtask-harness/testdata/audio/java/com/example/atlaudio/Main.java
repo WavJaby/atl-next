@@ -250,6 +250,14 @@ public class Main extends Activity {
      * extras and AudioManager's reading; a silent track keeps the stream up; setStreamVolume(STREAM_MUSIC, index) is the app-side write. After the host's mute and unmute, the app mutes
      * (adjustStreamVolume ADJUST_MUTE) and APP_MUTE_MS later unmutes, the app-side mute the gate reads on the node.
      */
+    private boolean isHttpRun() {
+        try (InputStream in = getAssets().open(MEDIA_ASSET)) {
+            return "http".equals(new String(in.readAllBytes(), StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private boolean hasAsset(String name) {
         try (InputStream in = getAssets().open(name)) {
             return true;
@@ -424,7 +432,7 @@ public class Main extends Activity {
         super.onCreate(state);
         AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         if (hasAsset(MEDIA_ASSET)) {
-            new Thread(new MediaRun(this)).start();
+            new Thread(isHttpRun() ? new MediaHttpRun(this) : new MediaRun(this)).start();
             return;
         }
         int volume = volumeIndex();

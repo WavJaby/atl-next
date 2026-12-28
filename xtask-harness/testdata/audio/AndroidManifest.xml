@@ -15,7 +15,10 @@
     </queries>
 
     <!-- class names are absolute: the ducker copy renames the package, not the classes -->
-    <application android:label="ATL audio test">
+    <!-- the media-http run (MediaHttpRun.java): its own HTTP server on 127.0.0.1, cleartext -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application android:label="ATL audio test" android:usesCleartextTraffic="true">
         <receiver android:name="com.example.atlaudio.Main$Ducker" android:exported="true" />
         <activity android:name="com.example.atlaudio.Main" android:exported="true">
             <intent-filter>
