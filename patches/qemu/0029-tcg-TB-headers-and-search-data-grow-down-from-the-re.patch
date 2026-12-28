@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Tue, 29 Dec 2026 02:47:35 +0800
+Subject: [PATCH] tcg: TB headers and search data grow down from the region end
+
+Translated blocks were interleaved with their struct TranslationBlock in
+front and their search data behind, so under half of a fetched line or
+page was code. Each region is now filled from both ends: code upward,
+header and search data downward, full when the two meet. Region sizes,
+flush and per-thread regions work as before, and there is no second
+allocator. The search data ends where the header begins, its length is
+kept in the header.
+
+The header is now as far from its code as the region is large. The
+x86_64 and riscv64 hosts reach it with 32-bit pc-relative addressing.
+The aarch64 (LDR literal in goto_tb) and loongarch64 (pcaddu2i) hosts
+assume it is near and are not adapted.
+
+Upstream-Status: Pending
+Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change its layout.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+ accel/tcg/translate-all.c        | 16 +++++++++-------
+ include/exec/translation-block.h |  7 ++++++-
+ include/tcg/tcg.h                |  5 +++++
+ tcg/region.c                     |  4 ++++
+ tcg/tcg.c                        | 21 +++++++++++----------
+ 5 files changed, 35 insertions(+), 18 deletions(-)
+
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..2f61e7265a25498340254858fabddbe0f92c89b4 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -137,7 +137,7 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
+                                    uint64_t *data)
+ {
+     uintptr_t iter_pc = (uintptr_t)tb->tc.ptr;
+-    const uint8_t *p = tb->tc.ptr + tb->tc.size;
++    const uint8_t *p = (const uint8_t *)tb - tb->search_size;
+     int i, j, num_insns = tb->icount;
+ 
+     host_pc -= GETPC_ADJ;
+@@ -387,6 +387,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     }
+     tcg_ctx->gen_tb = NULL;
+ 
++    /* Encode behind the code, then move it below the header. */
+     search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
+     if (unlikely(search_size < 0)) {
+         trace_tb_gen_code_buffer_overflow("encode_search");
+@@ -394,6 +395,10 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+         goto buffer_overflow;
+     }
+     tb->tc.size = gen_code_size;
++    tb->search_size = search_size;
++    memmove((uint8_t *)tb - search_size,
++            (uint8_t *)gen_code_buf + gen_code_size, search_size);
++    qatomic_set(&tcg_ctx->code_gen_tbdata, (uint8_t *)tb - search_size);
+ 
+     /*
+      * For CF_PCREL, attribute all executions of the generated code
+@@ -475,8 +480,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     }
+ 
+     qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
+-        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
+-                 CODE_GEN_ALIGN));
++        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size, TB_CODE_ALIGN));
+ 
+     /* init jump list */
+     qemu_spin_init(&tb->jmp_lock);
+@@ -529,10 +533,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+ 
+     /* if the TB already exists, discard what we just translated */
+     if (unlikely(existing_tb != tb)) {
+-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+-
+-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
+-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
++        qatomic_set(&tcg_ctx->code_gen_ptr, gen_code_buf);
++        qatomic_set(&tcg_ctx->code_gen_tbdata, tb + 1);
+         tcg_tb_remove(tb);
+         return existing_tb;
+     }
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index c86c413d95dbd4d48e91d0b96f77154efb1d1b57..eb4c1912557972750cc6cc980fc6e4823f46b6e8 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -132,6 +132,8 @@ struct TranslationBlock {
+      * run it after this one was invalidated.
+      */
+     bool ret_landing;
++    /* Bytes of search data, which ends where this header begins. */
++    uint32_t search_size;
+     uintptr_t jmp_target_addr[2]; /* target address */
+ 
+     /*
+@@ -156,9 +158,12 @@ struct TranslationBlock {
+     uintptr_t jmp_dest[2];
+ };
+ 
+-/* The alignment given to TranslationBlock during allocation. */
++/* The alignment of code_gen_buffer. */
+ #define CODE_GEN_ALIGN  16
+ 
++/* The alignment of each TB's first instruction. */
++#define TB_CODE_ALIGN   64
++
+ /* Hide the qatomic_read to make code a little easier on the eyes */
+ static inline uint32_t tb_cflags(const TranslationBlock *tb)
+ {
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index fc564a1c12724ab29442942cca1e21a5c1792927..256a0267d7a59f9c7f3d0936fde00ac6d22019ff 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -392,6 +392,11 @@ struct TCGContext {
+     size_t code_gen_buffer_size;
+     void *code_gen_ptr;
+     void *data_gen_ptr;
++    /*
++     * Bottom of the region's TB headers and search data, which grow down
++     * from its end toward code_gen_ptr: translated code stays dense.
++     */
++    void *code_gen_tbdata;
+ 
+     /* Threshold to flush the translated code buffer.  */
+     void *code_gen_highwater;
+diff --git a/tcg/region.c b/tcg/region.c
+index 1145f35085cf045d54ca8e2c54ebf00e6e96ad17..e6a833e89d037f238c839ca0d1a0ef818be3262e 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -353,6 +353,7 @@ static void tcg_region_assign(TCGContext *s, size_t curr_region)
+ 
+     s->code_gen_buffer = start;
+     s->code_gen_ptr = start;
++    s->code_gen_tbdata = end;
+     s->code_gen_buffer_size = end - start;
+     s->code_gen_highwater = end - TCG_HIGHWATER;
+ }
+@@ -418,6 +419,7 @@ void tcg_region_thread_initial_alloc(TCGContext *s)
+     if (!ok) {
+         s->code_gen_buffer = NULL;
+         s->code_gen_ptr = NULL;
++        s->code_gen_tbdata = NULL;
+         s->code_gen_buffer_size = 0;
+         s->code_gen_highwater = NULL;
+     }
+@@ -903,6 +905,8 @@ size_t tcg_code_size(void)
+         size_t size;
+ 
+         size = qatomic_read(&s->code_gen_ptr) - s->code_gen_buffer;
++        size += s->code_gen_buffer + s->code_gen_buffer_size
++                - qatomic_read(&s->code_gen_tbdata);
+         g_assert(size <= s->code_gen_buffer_size);
+         total += size;
+     }
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 59cfdb0d1f10f7130d872e201dbfca6d4ba793d9..779bcd7cf5aec9b070c0bed9e23ef5749ba84cab 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1901,22 +1901,23 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
+  */
+ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+ {
+-    uintptr_t align = qemu_icache_linesize;
+-    TranslationBlock *tb;
+-    void *next;
+-
+     while (1) {
+-        tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
++        uint8_t *code, *tb;
+ 
+         /*
+          * Note that code_gen_ptr can be NULL after vCPU hotplug.
+          * See tcg_region_thread_initial_alloc.
+          */
+-        if (tb) {
+-            next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
+-            if (next <= s->code_gen_highwater) {
+-                qatomic_set(&s->code_gen_ptr, next);
+-                return tb;
++        if (s->code_gen_ptr) {
++            code = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, TB_CODE_ALIGN);
++            tb = (void *)ROUND_DOWN((uintptr_t)s->code_gen_tbdata
++                                    - sizeof(TranslationBlock),
++                                    __alignof__(TranslationBlock));
++            if (code + TCG_HIGHWATER <= tb) {
++                s->code_gen_highwater = tb - TCG_HIGHWATER;
++                qatomic_set(&s->code_gen_tbdata, tb);
++                qatomic_set(&s->code_gen_ptr, code);
++                return (TranslationBlock *)tb;
+             }
+         }
+         if (!tcg_region_alloc(s)) {
