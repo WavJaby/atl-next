@@ -177,6 +177,7 @@ static const double LIMIT[] = {0.0,          0.25,         0.49999997,   0.5,   
 static const uint32_t ODD32[] = {0x00000001, 0x007fffff, 0x7f800000, 0x7f800001, 0x7fa00000, 0x7fc00000, 0x7fc12345, 0x4f000000, 0x5f000000};
 static const uint64_t ODD64[] = {1, 0x000fffffffffffffull, 0x0010000000000000ull, 0x7ff0000000000000ull, 0x7ff0000000000001ull, 0x7ff4000000000000ull, 0x7ff8000000000000ull, 0x7ff8000012345678ull};
 static const uint64_t ODDINT[] = {0, 1, 3, 0x1000001, 0x1000003, 0x7fffffff, 0x80000000u, 0xffffffffu, 0x7fffffffffffffffull, 0x8000000000000000ull, 0x8000008000000001ull, ~0ull, ~0ull - 1};
+
 #define LEN(a) (sizeof a / sizeof *a)
 
 // The i'th edge operand of a kind, or 0 past the last.
@@ -260,6 +261,110 @@ static void convert_fixed_and_half(void) {
         bad++, printf("fixed point and half precision: %u %08x %u %04x, not 384 40000000 4 4200\n", i, f, h, hi);
 }
 
+// Vector f32 operations: each lane of a and b a source, the whole destination register compared; the destination is v2, a or b.
+struct vres {
+    uint32_t l[4];
+    uint64_t fpsr;
+};
+#define VRUN(prime, insn)                                                                              \
+    __asm__ volatile("msr fpsr, xzr\n ldr q0, [%1]\n ldr q1, [%2]\n movi v2.16b, #0x55\n"             \
+                     "fmov s3, #1.0\n fmov s4, #3.0\n msr fpcr, %4\n isb\n" prime insn                 \
+                     "\n mrs %0, fpsr\n msr fpcr, xzr\n isb\n str q7, [%3]\n"                          \
+                     : "=&r"(r.fpsr)                                                                   \
+                     : "r"(a), "r"(b), "r"(r.l), "r"(fpcr)                                             \
+                     : "v0", "v1", "v2", "v3", "v4", "v7", "memory")
+#define VOP1(name, insn, d)                                                              \
+    static struct vres name(const uint32_t *a, const uint32_t *b, uint64_t fpcr, int primed) { \
+        struct vres r;                                                                   \
+        if (primed)                                                                      \
+            VRUN("fdiv s3, s3, s4\n", insn "\n mov v7.16b, " d ".16b");                  \
+        else                                                                             \
+            VRUN("", insn "\n mov v7.16b, " d ".16b");                                   \
+        r.fpsr &= FLAGS;                                                                 \
+        return r;                                                                        \
+    }
+#define VOP(name, mnem, ar, src)                                  \
+    VOP1(name##_d, mnem " v2." ar ", v0." ar ", v1." src, "v2")   \
+    VOP1(name##_n, mnem " v0." ar ", v0." ar ", v1." src, "v0")   \
+    VOP1(name##_m, mnem " v1." ar ", v0." ar ", v1." src, "v1")
+#define VOPS_AR(q, ar)                                                                                          \
+    VOP(vadd##q, "fadd", ar, ar) VOP(vsub##q, "fsub", ar, ar) VOP(vmul##q, "fmul", ar, ar) VOP(vmule##q, "fmul", ar, "s[2]") \
+    VOP(vmax##q, "fmax", ar, ar) VOP(vmin##q, "fmin", ar, ar) VOP(vmaxnm##q, "fmaxnm", ar, ar) VOP(vminnm##q, "fminnm", ar, ar) \
+    VOP(vmaxp##q, "fmaxp", ar, ar) VOP(vminp##q, "fminp", ar, ar) VOP(vmaxnmp##q, "fmaxnmp", ar, ar) VOP(vminnmp##q, "fminnmp", ar, ar)
+VOPS_AR(4, "4s")
+VOPS_AR(2, "2s")
+
+typedef struct {
+    const char *name;
+    struct vres (*run[3])(const uint32_t *, const uint32_t *, uint64_t, int);
+} VOps;
+#define VE(f) {#f, {f##_d, f##_n, f##_m}}
+#define VE_AR(q) VE(vadd##q), VE(vsub##q), VE(vmul##q), VE(vmule##q), VE(vmax##q), VE(vmin##q), VE(vmaxnm##q), VE(vminnm##q), VE(vmaxp##q), VE(vminp##q), VE(vmaxnmp##q), VE(vminnmp##q)
+static const VOps VOPS[] = {VE_AR(4), VE_AR(2)};
+
+static void checkv(const VOps *o, unsigned dst, const uint32_t *a, const uint32_t *b, uint64_t fpcr) {
+    struct vres want = o->run[dst](a, b, fpcr, 0), got = o->run[dst](a, b, fpcr, 1);
+    if (!memcmp(got.l, want.l, sizeof got.l) && got.fpsr == (want.fpsr | IXC))
+        return;
+    if (bad++ < 8)
+        printf("%s dst %u a %08x %08x %08x %08x b %08x %08x %08x %08x fpcr %llx: %08x %08x %08x %08x flags %llx, helper %08x %08x %08x %08x flags %llx\n", o->name, dst, a[0], a[1], a[2], a[3],
+               b[0], b[1], b[2], b[3], (unsigned long long)fpcr, got.l[0], got.l[1], got.l[2], got.l[3], (unsigned long long)got.fpsr, want.l[0], want.l[1], want.l[2], want.l[3],
+               (unsigned long long)want.fpsr);
+}
+
+// Plain lanes: no sum, difference, product or extremum of them needs a special rule.
+static void plain_lanes(uint32_t *a, uint32_t *b) {
+    for (int i = 0; i < 4; i++) {
+        a[i] = 0x3f8ccccd + (uint32_t)(rnd() & 0x3fffff);
+        b[i] = 0x40200001 + (uint32_t)(rnd() & 0x3fffff);
+    }
+}
+
+// One special pair of operands among plain lanes, at each lane in the plain mode (by element, lane 2 of b reaches every lane), then random registers.
+static unsigned vectors(const uint64_t *mode, unsigned modes) {
+    unsigned n = 0;
+    uint32_t a[4], b[4];
+    for (unsigned o = 0; o < LEN(VOPS); o++) {
+        for (unsigned m = 0; m < modes; m++)
+            for (unsigned i = 0; i < N_EDGE * N_EDGE * 4; i++)
+                for (unsigned l = 0; l < (m ? 1 : 4); l++, n++) {
+                    unsigned lane = m ? (i + i / 7) & 3 : l;
+                    plain_lanes(a, b);
+                    a[lane] = EDGE[i / 4 / N_EDGE] | (i & 1) << 31;
+                    b[lane] = EDGE[i / 4 % N_EDGE] | (i & 2) << 30;
+                    checkv(&VOPS[o], (i / 3 + l) % 3, a, b, mode[m]);
+                }
+        for (unsigned i = 0; i < 4000; i++, n++) {
+            for (unsigned l = 0; l < 4; l++) {
+                a[l] = (uint32_t)rnd();
+                b[l] = i & 1 ? aim(strstr(VOPS[o].name, "mul") ? 0 : 2, a[l], (uint32_t)rnd()) : (uint32_t)rnd();
+                if ((i & 2) && l != (i >> 2 & 3)) // one wild lane among plain ones
+                    a[l] = 0x3fc00000 + (a[l] & 0xfffff), b[l] = 0x40400000 + (b[l] & 0xfffff);
+            }
+            checkv(&VOPS[o], i % 3, a, b, i & 4 ? mode[rnd() % modes] : 0);
+        }
+    }
+    return n;
+}
+
+// Around a vector op in one block: an FPSR clear, a destination nothing reads, and lanes of the destination read before and after.
+static void vectors_midblock(void) {
+    uint64_t f;
+    __asm__ volatile("dup v0.4s, %w1\n fmul v1.4s, v0.4s, v0.4s\n fmul v1.4s, v0.4s, v0.4s\n msr fpsr, xzr\n fmul v1.4s, v0.4s, v0.4s\n mrs %0, fpsr\n" : "=&r"(f) : "r"(0x3eaaaaab) : "v0", "v1");
+    if ((f & FLAGS) != IXC)
+        bad++, printf("inexact vector operation after a mid-block FPSR clear: flags %llx\n", (unsigned long long)f);
+    __asm__ volatile("msr fpsr, xzr\n dup v0.4s, %w1\n movi v1.4s, #0\n fmul v2.4s, v0.4s, v1.4s\n movi v2.4s, #0\n mrs %0, fpsr\n" : "=&r"(f) : "r"(0x7f800000) : "v0", "v1", "v2");
+    if ((f & FLAGS) != IOC)
+        bad++, printf("inf * 0 in an unread vector: flags %llx\n", (unsigned long long)f);
+    uint64_t before, after, high; // 64-bit reads: TCG keeps copies of these
+    __asm__ volatile("fmov s3, #1.0\n fmov s4, #3.0\n fdiv s3, s3, s4\n fmov v0.4s, #2.0\n movi v2.4s, #1\n fmov %0, d2\n mov %2, v2.d[1]\n fmul v2.2s, v0.2s, v0.2s\n fmov %1, d2\n mov %2, v2.d[1]\n"
+                     : "=&r"(before), "=&r"(after), "=&r"(high)
+                     :
+                     : "v0", "v2", "v3", "v4");
+    if (before != 0x100000001ull || after != 0x4080000040800000ull || high != 0)
+        bad++, printf("lanes read around a vector operation: %llx %llx %llx, not 100000001 4080000040800000 0\n", (unsigned long long)before, (unsigned long long)after, (unsigned long long)high);
+}
+
 static int plain(void) {
     uint32_t x = 0x3f8ccccd, out = 0; // 1.1
     (void)op_mul(x, x, 0, 1);         // sets inexact
@@ -276,6 +381,15 @@ static int plain(void) {
                          "fcvt d2, s0\n fcvt s3, d2\n fcvtps w6, d2\n fmov d2, xzr\n fcvt s3, d2\n fmov s0, #0.25\n fcvtzu w6, s0\n fcvtzu x6, d2\n mov %0, x6\n"
                          : "=r"(r) : "r"(b) : "v0", "v2", "v3", "x6", "cc");
         out += (uint32_t)r;
+    }
+    // vectors, zero lanes of a zero operand included
+    uint32_t a[4], b[4];
+    for (int i = 0; i < 1000; i++) {
+        plain_lanes(a, b);
+        if (i & 1)
+            a[i >> 1 & 3] = 0, b[i >> 3 & 3] = 0x80000000;
+        for (unsigned o = 0; o < LEN(VOPS); o++)
+            out += VOPS[o].run[i % 3](a, b, 0, 1).l[0];
     }
     printf("fp2 plain %08x\n", out);
     return 0;
@@ -296,6 +410,8 @@ int main(int argc, char **argv) {
         }
     }
     n += convert(MODE, LEN(MODE));
+    n += vectors(MODE, LEN(MODE));
+    vectors_midblock();
     convert_midblock();
     convert_fixed_and_half();
     uint64_t f = cleared_midblock();
