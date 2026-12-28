@@ -63,6 +63,9 @@ pub struct Args {
     /// The media run (MediaRun.java): MediaPlayer over an OGG and a WAV made here by ffmpeg (loop, pause, seek, stop, replay, gapless, several players, a SoundPool beside them); judged are the NuPlayerRenderer threads of each window.
     #[arg(long)]
     media: bool,
+    /// The media-http run (MediaHttpRun.java): MediaPlayer over URLs of a server the fixture starts on 127.0.0.1 (play, seek while streaming, release during prepare, 404, MP3) and over a MediaDataSource; each makes a NuPlayer thread call back into Java.
+    #[arg(long)]
+    media_http: bool,
 }
 
 /// The native tone library for the host arch (`silent`: TONE_SILENT), built into `dir`: the APK's `lib/<abi>/` entry.
@@ -244,6 +247,8 @@ fn policy_verdicts(app: &str) -> bool {
     ok
 }
 
+/// A release during prepare returns well inside the fixture's stall (MediaHttpRun STALL_MS = 2000).
+const RELEASE_LIMIT_MS: i64 = 1000;
 /// The fixture's dir.
 const FIXTURE: &str = "xtask-harness/testdata/audio";
 /// Main.onCreate's log tag and the line that ends the run.
@@ -673,15 +678,69 @@ fn unreachable_verdicts(app: &str, services: &str, wav: &Path) -> bool {
     ok
 }
 
-/// The media run's assets: its selector and one tone as OGG Vorbis and as PCM WAV.
-fn media_assets(dir: &Path) -> Result<()> {
+/// The media-http run (MediaHttpRun.java): what each case must report. A seek into the WAV while it streams must be answered and playback end; release must not wait out the stalled response and the app must outlive it; a URL that is no file (404) and an MP3 (no MP3 extractor or decoder yet) end in onError.
+fn media_http_verdicts(app: &str) -> bool {
+    for l in app.lines().filter(|l| l.contains("media-http: ")) {
+        println!("{l}");
+    }
+    let case = |name: &str| line_value(app, &format!("media-http: {name} "));
+    let mut ok = true;
+    let played = [("prepared", 1), ("completed", 1), ("error", 0)];
+    let failed = [("prepared", 0), ("error", 1)];
+    for (name, want) in [
+        ("ogg", &played[..]),
+        ("wav", &played[..]),
+        ("seek", &[("seeked", 1), ("completed", 1), ("error", 0)][..]),
+        ("release", &[("alive", 1)][..]),
+        ("404", &failed[..]),
+        ("mp3", &failed[..]),
+        ("datasource", &played[..]),
+    ] {
+        let line = case(name);
+        ok &= verdict(
+            &format!("media-http {name}"),
+            want.iter().all(|&(k, v)| field(line, k) == Some(v)),
+            &format!("want {want:?}, line: {}", line.unwrap_or("no line")),
+        );
+    }
+    let longest = field(case("release"), "longest_ms");
+    ok &= verdict(
+        "media-http release time",
+        longest.is_some_and(|ms| ms < RELEASE_LIMIT_MS),
+        &format!("longest release {longest:?} ms, want < {RELEASE_LIMIT_MS}"),
+    );
+    ok &= verdict(
+        "media-http done",
+        app.lines().any(|l| l.contains(DONE)),
+        "the app reached `done`",
+    );
+    ok
+}
+
+/// The media run's assets: its selector (`http`: the media-http run) and one tone as OGG Vorbis, PCM WAV and MP3.
+fn media_assets(dir: &Path, http: bool) -> Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join("media"), "")?;
-    for (name, seconds, codec) in [ ("tone.ogg", "1.5", "libvorbis"), ("short.ogg", "0.2", "libvorbis"), ("tone.wav", "6", "pcm_s16le")] {
+    fs::write(dir.join("media"), if http { "http" } else { "" })?;
+    for (name, seconds, codec) in [
+        ("tone.ogg", "1.5", "libvorbis"),
+        ("short.ogg", "0.2", "libvorbis"),
+        ("tone.wav", "6", "pcm_s16le"),
+        ("tone.mp3", "1.5", "libmp3lame"),
+    ] {
         host_art::exec(
             std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-                .arg(format!("sine=frequency=440:sample_rate=44100:duration={seconds}"))
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                ])
+                .arg(format!(
+                    "sine=frequency=440:sample_rate=44100:duration={seconds}"
+                ))
                 .args(["-ac", "2", "-c:a", codec])
                 .arg(dir.join(name)),
             "ffmpeg media fixture",
@@ -727,8 +786,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             crate::app_volume::WRITE_INDEX.to_string(),
         )?;
     }
-    if args.media {
-        media_assets(&assets)?;
+    if args.media || args.media_http {
+        media_assets(&assets, args.media_http)?;
     }
     let rt = if args.unreachable {
         rt.with_pipewire_remote(stale_socket(&work)?)
@@ -741,7 +800,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         &work.join("apk"),
         &[],
         Some(&native),
-        (args.volume || args.media).then_some(assets.as_path()),
+        (args.volume || args.media || args.media_http).then_some(assets.as_path()),
     )?;
     let m = manifest::read(&rt.apk.aapt2, &apk)?;
     println!("audio-app: built {} ({})", apk.display(), m.name);
@@ -841,6 +900,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             println!("{l}");
         }
         return Ok(ExitCode::SUCCESS);
+    }
+    if args.media_http {
+        let ok = media_http_verdicts(&app);
+        return Ok(if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
     if args.unreachable {
         let ok = unreachable_verdicts(&app, &services, &wav);

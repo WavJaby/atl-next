@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 08:27:53 +0800
+Subject: [PATCH] core/jni: attach the thread an in-process service calls Java
+ on
+
+Upstream-Status: Inappropriate [services served inside the app process]
+Patch-Reason: AOSP native services in the app process call the app's Java binders and MediaDataSource on their own looper threads, where a device crosses binder to an app binder thread; the launcher cannot set the thread flags of those loopers
+---
+SPDX-License-Identifier: Apache-2.0
+ core/jni/AndroidRuntime.cpp                   | 32 +++++++++++++++++++
+ core/jni/android_util_Binder.cpp              |  6 ++--
+ .../include/android_runtime/AndroidRuntime.h  |  7 ++++
+ media/jni/android_media_MediaDataSource.cpp   |  8 ++---
+ 4 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/core/jni/AndroidRuntime.cpp b/core/jni/AndroidRuntime.cpp
+index ed458854e17f23abfef6c05fbff6bc3bd2d9b38f..43a3e98e1e9c9f66e4d65688407cfcc7c09269eb 100644
+--- a/core/jni/AndroidRuntime.cpp
++++ b/core/jni/AndroidRuntime.cpp
+@@ -34,6 +34,8 @@
+ #include <cutils/properties.h>
+ #include <dirent.h>
+ #include <dlfcn.h>
++#include <pthread.h>
++#include <sys/prctl.h>
+ #include <nativehelper/JNIHelp.h>
+ #include <nativehelper/JniInvocation.h>
+ #include <server_configurable_flags/get_flags.h>
+@@ -1427,6 +1429,36 @@ extern "C" int AndroidRuntimeAttachInvokedVm(JNIEnv* env, char* argBlockStart,
+     return env;
+ }
+ 
++static void detachAtThreadExit(void* vm)
++{
++    static_cast<JavaVM*>(vm)->DetachCurrentThread();
++}
++
++/*static*/ JNIEnv* AndroidRuntime::getOrAttachJNIEnv()
++{
++    JNIEnv* env = getJNIEnv();
++    if (env != NULL) {
++        return env;
++    }
++
++    static const pthread_key_t key = [] {
++        pthread_key_t k;
++        LOG_ALWAYS_FATAL_IF(pthread_key_create(&k, detachAtThreadExit) != 0,
++                            "pthread_key_create failed");
++        return k;
++    }();
++
++    char name[16] = {};
++    prctl(PR_GET_NAME, name);
++    JavaVMAttachArgs args = {JNI_VERSION_1_4, name, NULL};
++    JavaVM* vm = getJavaVM();
++    if (vm->AttachCurrentThreadAsDaemon(&env, &args) != JNI_OK) {
++        return NULL;
++    }
++    pthread_setspecific(key, vm);
++    return env;
++}
++
+ /*
+  * Makes the current thread visible to the VM.
+  *
+diff --git a/core/jni/android_util_Binder.cpp b/core/jni/android_util_Binder.cpp
+index 36bda61c94a67b6a0d9e6c6f008d6e65d079062c..8bc399f82d6238f1f94119328ca0c96603809e4d 100644
+--- a/core/jni/android_util_Binder.cpp
++++ b/core/jni/android_util_Binder.cpp
+@@ -204,10 +204,10 @@ static JavaVM* jnienv_to_javavm(JNIEnv* env)
+     return env->GetJavaVM(&vm) >= 0 ? vm : NULL;
+ }
+ 
+-static JNIEnv* javavm_to_jnienv(JavaVM* vm)
++// A Java binder local to this process is called on whatever thread holds it
++static JNIEnv* javavm_to_jnienv(JavaVM*)
+ {
+-    JNIEnv* env;
+-    return vm->GetEnv((void **)&env, JNI_VERSION_1_4) >= 0 ? env : NULL;
++    return AndroidRuntime::getOrAttachJNIEnv();
+ }
+ 
+ static const char* GetErrorTypeName(JNIEnv* env, jthrowable error) {
+diff --git a/core/jni/include/android_runtime/AndroidRuntime.h b/core/jni/include/android_runtime/AndroidRuntime.h
+index 623d2c3fdc6492a6d00b27068211218b28462bbd..52eb616a363005018cc1c5d46e8e3e56ee8b993a 100644
+--- a/core/jni/include/android_runtime/AndroidRuntime.h
++++ b/core/jni/include/android_runtime/AndroidRuntime.h
+@@ -108,6 +108,13 @@ public:
+     /** return a pointer to the JNIEnv pointer for this thread */
+     static JNIEnv* getJNIEnv();
+ 
++    /**
++     * The JNIEnv for calling an app's Java object where AOSP would cross binder to it: a
++     * thread the VM does not know is attached as a daemon under its own name, and detached
++     * at thread exit. NULL if the VM refuses the attach.
++     */
++    static JNIEnv* getOrAttachJNIEnv();
++
+     /** return a new string corresponding to 'className' with all '.'s replaced by '/'s. */
+     static char* toSlashClassName(const char* className);
+ 
+diff --git a/media/jni/android_media_MediaDataSource.cpp b/media/jni/android_media_MediaDataSource.cpp
+index 0cb4b2dc52f00a5db6c5a05adf49b75d557c653d..0ae8d4521ea4c58157073bc3b4cd188f055016e4 100644
+--- a/media/jni/android_media_MediaDataSource.cpp
++++ b/media/jni/android_media_MediaDataSource.cpp
+@@ -58,7 +58,7 @@ JMediaDataSource::JMediaDataSource(JNIEnv* env, jobject source)
+ }
+ 
+ JMediaDataSource::~JMediaDataSource() {
+-    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    JNIEnv* env = AndroidRuntime::getOrAttachJNIEnv();
+     env->DeleteGlobalRef(mMediaDataSourceObj);
+     env->DeleteGlobalRef(mByteArrayObj);
+ }
+@@ -78,7 +78,7 @@ ssize_t JMediaDataSource::readAt(off64_t offset, size_t size) {
+         size = kBufferSize;
+     }
+ 
+-    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    JNIEnv* env = AndroidRuntime::getOrAttachJNIEnv();
+     jint numread = env->CallIntMethod(mMediaDataSourceObj, mReadMethod,
+             (jlong)offset, mByteArrayObj, (jint)0, (jint)size);
+     if (env->ExceptionCheck()) {
+@@ -121,7 +121,7 @@ status_t JMediaDataSource::getSize(off64_t* size) {
+         return OK;
+     }
+ 
+-    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    JNIEnv* env = AndroidRuntime::getOrAttachJNIEnv();
+     *size = env->CallLongMethod(mMediaDataSourceObj, mGetSizeMethod);
+     if (env->ExceptionCheck()) {
+         ALOGW("An exception occurred in getSize()");
+@@ -146,7 +146,7 @@ status_t JMediaDataSource::getSize(off64_t* size) {
+ void JMediaDataSource::close() {
+     Mutex::Autolock lock(mLock);
+ 
+-    JNIEnv* env = AndroidRuntime::getJNIEnv();
++    JNIEnv* env = AndroidRuntime::getOrAttachJNIEnv();
+     env->CallVoidMethod(mMediaDataSourceObj, mCloseMethod);
+     // The closed state is effectively the same as an error state.
+     mJavaObjStatus = UNKNOWN_ERROR;
