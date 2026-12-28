@@ -1518,7 +1518,10 @@ impl ActivityTasks {
 
     /// The window of `task` is shown or hidden (Machine::set_visible). Logged as `activity task <id> visible=<bool>` before the commands it causes.
     /// No caller yet: the composer's visibility report reaches it in window lifecycle S2.
-    #[expect(dead_code, reason = "S2 sends the composer's visibility report here")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "S2 sends the composer's visibility report here")
+    )]
     pub(crate) fn visibility(&self, task: TaskId, visible: bool) {
         let mut m = self.machine();
         log(format_args!(
@@ -2241,7 +2244,7 @@ impl IActivityTaskManager for ActivityTaskService {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use atl_aidl::aidl::android::app::IApplicationThread::BnApplicationThread;
@@ -2251,12 +2254,12 @@ mod tests {
     use super::*;
     use crate::tasks::TaskSize;
 
-    const PACKAGE: &str = "com.example.player";
+    pub(crate) const PACKAGE: &str = "com.example.player";
     const LAUNCHER: &str = "com.example.player.Main";
     const VIDEO: &str = "com.example.player.Video";
-    const UID: u32 = 10_123;
+    pub(crate) const UID: u32 = 10_123;
     /// the app process's pid: any value, the tests' app runs one process
-    const PID: i32 = 4242;
+    pub(crate) const PID: i32 = 4242;
     /// the request code of a startActivityForResult
     const REQUEST_CODE: i32 = 1131;
 
@@ -2282,7 +2285,7 @@ mod tests {
     }
 
     /// The app thread binder, and the list the services' transactions for it are kept in.
-    fn app_thread() -> (
+    pub(crate) fn app_thread() -> (
         Strong<dyn IApplicationThread>,
         Arc<Mutex<Vec<ClientTransaction>>>,
     ) {
@@ -2360,7 +2363,7 @@ mod tests {
         attach_launcher_with_task(atm, thread).1
     }
 
-    fn attach_launcher_with_task(
+    pub(crate) fn attach_launcher_with_task(
         atm: &ActivityTasks,
         thread: &Strong<dyn IApplicationThread>,
     ) -> (TaskId, SpIBinder) {

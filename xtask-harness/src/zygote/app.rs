@@ -143,6 +143,7 @@ impl Stage<'_> {
                 uid: req.uid,
                 nice_name: req.process_name.clone(),
                 background: req.background,
+                cgroup_parent: atl_platform_host::cgroup_scope::own_dir()?,
                 context: atl_sepolicy::domains::UNTRUSTED_APP.to_owned(),
                 mounts,
                 links: vec![],

@@ -44,7 +44,7 @@ use atl_android_paths::{
     PRODUCT, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT,
     SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
 };
-use atl_broker::control::{self, Request, Response, StagedName, StartRequest};
+use atl_broker::control::{self, ProcessGroup, Request, Response, StagedName, StartRequest};
 use atl_broker::installer_end::{self, InstallerEnd};
 use atl_broker::{
     AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
@@ -2231,6 +2231,8 @@ struct Host {
     boot: Vec<String>,
     /// What every app process and the shell's command see ([`app_view`]).
     app_view: Vec<Mount>,
+    /// Where each app process's cgroup leaf goes, and whether it takes a CPU weight.
+    cgroups: atl_platform_host::cgroup_scope::AppCgroups,
     /// The zygote every app process is forked from ([`start_zygote`]).
     zygote: Zygote,
     /// Its launcher's pidfd: readable once the zygote is gone, which ends the run (every app process was its child).
@@ -2748,6 +2750,7 @@ impl Host {
             uid: req.uid,
             nice_name: name.clone(),
             background: req.background,
+            cgroup_parent: self.cgroups.dir.clone(),
             context: self.app_context(req.uid, name, req.target_sdk, req.privileged)?,
             code_view: Some(code_view::shown(&self.root.data_root)),
             mounts,
@@ -2811,6 +2814,17 @@ impl Host {
         self.processes
             .controlled(pid, |a| a.process.pid)
             .with_context(|| format!("pid {pid} is not a live process the services started"))
+    }
+
+    /// The services' group change: the weight of the process's cgroup leaf, where `cpu` is on ([`atl_platform_host::cgroup_scope::enable_cpu`]).
+    fn set_process_group(&self, pid: i32, group: ProcessGroup) -> Result<()> {
+        if self.cgroups.cpu.is_err() {
+            return Ok(());
+        }
+        self.processes
+            .controlled(pid, |a| a.process.group.set_group(group))
+            .with_context(|| format!("pid {pid} is not a live process the services started"))??;
+        Ok(())
     }
 
     /// The run's use as the app of process `pid` sees it (usage.rs).
@@ -3238,6 +3252,9 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             Request::ProgramPid { pid } => host
                 .program_pid(pid)
                 .map(|pid| Response::ProgramPid { pid }),
+            Request::SetProcessGroup { pid, group } => {
+                host.set_process_group(pid, group).map(|()| Response::Noted)
+            }
             Request::Install { session } => host.install(session),
             Request::Inherit { session, package } => host.inherit(session, &package),
             Request::Commit {
@@ -3436,6 +3453,14 @@ fn run(a: &Args) -> Result<ExitCode> {
         atl_platform_host::cgroup_scope::Delegation::Scope(scope) => {
             log(format_args!("cgroup: moved into delegated scope {scope}"));
         }
+    }
+    let cgroups = atl_platform_host::cgroup_scope::enable_cpu()
+        .context("reading the app processes' cgroup")?;
+    match &cgroups.cpu {
+        Ok(()) => log(format_args!(
+            "cgroup: cpu weights on: an app process in the background weighs a ninth of one in front"
+        )),
+        Err(why) => log(format_args!("cgroup: cpu weights off: {why}")),
     }
     let root = std::path::absolute(&a.root)?;
     let data_root = atl_data_root::resolve(a.data_root.as_deref())?;
@@ -4399,6 +4424,7 @@ fn run(a: &Args) -> Result<ExitCode> {
     };
     let processes = Arc::new(Processes::default());
     let host = Arc::new(Host {
+        cgroups,
         seapp: load_seapp(&placed)?,
         app_env,
         app_devices,

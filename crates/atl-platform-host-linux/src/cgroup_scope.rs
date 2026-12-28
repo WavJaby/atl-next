@@ -4,8 +4,10 @@
 //! `Delegate=true` (`StartTransientUnit` with `PIDs`, as podman's rootless `RunUnderSystemdScope` does): no unit file, no root, no host config. Its children started later inherit the scope.
 //! The user manager is reached on the user bus at its fixed address `$XDG_RUNTIME_DIR/bus` (sd-bus `bus_set_address_user`, what `systemctl --user` falls back to), not `DBUS_SESSION_BUS_ADDRESS`: that may name another bus (a test's).
 //! Not systemd's private socket: its replies carry a well-known name as sender, which zbus refuses as a direct peer's. No user bus or manager: an error naming the address.
+//! [`enable_cpu`] then makes the subtree weigh its children: the process moves into a leaf `host` first, as `cpu` on a cgroup that holds processes leaves its children unjoinable (cgroup v2 no-internal-process rule).
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Variant};
@@ -18,6 +20,10 @@ const NO_UNIT_FOR_PID: &str = "org.freedesktop.systemd1.NoUnitForPID";
 /// How long the move may take: the manager answers with a job, and the job moves the pid.
 const MOVE_WAIT: Duration = Duration::from_secs(5);
 const MOVE_POLL: Duration = Duration::from_millis(5);
+/// The cgroup v2 mount.
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// The leaf this process and every child that is no app process run in once `cpu` is on.
+const HOST_LEAF: &str = "host";
 
 /// Where this process's cgroup subtree comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +45,62 @@ fn own_cgroup() -> io::Result<String> {
         .find_map(|l| l.strip_prefix("0::"))
         .map(str::to_owned)
         .ok_or_else(|| io::Error::other("/proc/self/cgroup: no cgroup v2 line"))
+}
+
+/// The cgroup the app processes' leaves go in, and whether those take CPU weights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppCgroups {
+    pub dir: PathBuf,
+    /// Err: why `cpu` is not on (the tier line's text); the leaves then weigh nothing.
+    pub cpu: Result<(), String>,
+}
+
+/// This process's cgroup v2 dir under the mount.
+pub fn own_dir() -> io::Result<PathBuf> {
+    Ok(Path::new(CGROUP_ROOT).join(own_cgroup()?.trim_start_matches('/')))
+}
+
+/// Turns `cpu` on for the children of this process's cgroup, after moving this process into the leaf [`HOST_LEAF`] of it. Call after [`ensure_delegated`], before any child: children stay where this process is.
+/// `cpu` not delegated, or another process in the cgroup: nothing is moved or written and `cpu` says why.
+pub fn enable_cpu() -> io::Result<AppCgroups> {
+    let dir = own_dir()?;
+    let cpu = enable_cpu_in(&dir, std::process::id()).map_err(|e| e.to_string());
+    Ok(AppCgroups { dir, cpu })
+}
+
+fn enable_cpu_in(dir: &Path, pid: u32) -> io::Result<()> {
+    let read = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .map_err(|e| err(&format!("{}", dir.join(name).display()), e))
+    };
+    let write = |path: PathBuf, text: &str| {
+        std::fs::write(&path, text).map_err(|e| err(&format!("{}", path.display()), e))
+    };
+    let controllers = read("cgroup.controllers")?;
+    if !controllers.split_whitespace().any(|c| c == "cpu") {
+        return Err(io::Error::other(format!(
+            "cpu is not delegated to {} (controllers: {})",
+            dir.display(),
+            controllers.trim()
+        )));
+    }
+    let own = pid.to_string();
+    let others: Vec<String> = read("cgroup.procs")?
+        .lines()
+        .filter(|l| *l != own)
+        .map(str::to_owned)
+        .collect();
+    if !others.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} holds other processes (pids {}): cpu cannot be enabled beside them",
+            dir.display(),
+            others.join(", ")
+        )));
+    }
+    let leaf = dir.join(HOST_LEAF);
+    std::fs::create_dir(&leaf).map_err(|e| err(&format!("{}", leaf.display()), e))?;
+    write(leaf.join("cgroup.procs"), &own)?;
+    write(dir.join("cgroup.subtree_control"), "+cpu")
 }
 
 /// The systemd interface carrying `Delegate` for a unit of this name's type; slices and the rest have none.
@@ -177,6 +239,52 @@ mod tests {
     fn a_pid_outside_the_user_manager_has_no_unit() {
         let bus = user_bus().expect("the user bus");
         assert_eq!(unit_of(&bus, 1).expect("GetUnitByPID of pid 1"), None);
+    }
+
+    /// A directory of plain files standing for a cgroup: what [`enable_cpu_in`] reads and leaves behind. Removed on drop.
+    struct Fake(PathBuf);
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cgroup(tag: &str, controllers: &str, procs: &str) -> Fake {
+        let dir = std::env::temp_dir().join(format!("atl-cgroup-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("fake cgroup");
+        std::fs::write(dir.join("cgroup.controllers"), controllers).expect("controllers");
+        std::fs::write(dir.join("cgroup.procs"), procs).expect("procs");
+        Fake(dir)
+    }
+
+    fn untouched(dir: &Path) -> bool {
+        !dir.join(HOST_LEAF).exists() && !dir.join("cgroup.subtree_control").exists()
+    }
+
+    #[test]
+    fn cpu_is_enabled_from_the_host_leaf() {
+        let dir = cgroup("on", "cpu memory pids\n", "42\n");
+        enable_cpu_in(&dir.0, 42).expect("enable");
+        let read = |f: &str| std::fs::read_to_string(dir.0.join(f)).expect(f);
+        assert_eq!(read("host/cgroup.procs"), "42");
+        assert_eq!(read("cgroup.subtree_control"), "+cpu");
+    }
+
+    #[test]
+    fn a_process_left_in_the_parent_refuses_and_writes_nothing() {
+        let dir = cgroup("trap", "cpu memory pids\n", "7\n42\n");
+        let e = enable_cpu_in(&dir.0, 42).expect_err("the trap").to_string();
+        assert!(e.contains("holds other processes (pids 7)"), "{e}");
+        assert!(untouched(&dir.0));
+    }
+
+    #[test]
+    fn without_the_cpu_controller_nothing_is_written() {
+        let dir = cgroup("nocpu", "cpuset memory pids\n", "42\n");
+        let e = enable_cpu_in(&dir.0, 42).expect_err("no cpu").to_string();
+        assert!(e.contains("cpu is not delegated"), "{e}");
+        assert!(untouched(&dir.0));
     }
 
     #[test]

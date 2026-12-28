@@ -8,7 +8,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 
 use atl_broker::control::{
-    self, AppSizes, Request, Response, SizedPackage, StagedName, StartRequest,
+    self, AppSizes, ProcessGroup, Request, Response, SizedPackage, StagedName, StartRequest,
 };
 
 pub trait ProcessControl: Send + Sync {
@@ -18,6 +18,8 @@ pub trait ProcessControl: Send + Sync {
     fn kill(&self, pid: i32) -> io::Result<()>;
     /// The pid a process this control started has in its own sandbox: what it reads as Process.myPid().
     fn program_pid(&self, pid: i32) -> io::Result<i32>;
+    /// `Process.setProcessGroup` for a process this control started: how its CPU time weighs against the others'.
+    fn set_process_group(&self, pid: i32, group: ProcessGroup) -> io::Result<()>;
     /// What is in use now (control `Use`); the host's idle clock follows it.
     fn in_use(&self, holder: Option<&str>) -> io::Result<()>;
 }
@@ -309,6 +311,16 @@ impl ProcessControl for ControlSocket {
             Response::ProgramPid { pid } => Ok(pid),
             Response::Error { message } => Err(io::Error::other(message)),
             other => Err(io::Error::other(format!("program pid answered {other:?}"))),
+        }
+    }
+
+    fn set_process_group(&self, pid: i32, group: ProcessGroup) -> io::Result<()> {
+        match self.call(&Request::SetProcessGroup { pid, group })? {
+            Response::Noted => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!(
+                "set process group answered {other:?}"
+            ))),
         }
     }
 
