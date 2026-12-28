@@ -182,6 +182,8 @@ fn owner(
     volume: Arc<AppVolume>,
     reports: Sender<Report>,
 ) {
+    // before the first connect: the threads libpipewire starts there (the thread loop, the data loop that runs the mixer) inherit this nice
+    atl_thread_tier::raise_current(atl_thread_tier::Tier::SoundOutput);
     let mut open: Option<(Output, Opened)> = None;
     let mut logged = Instant::now();
     let mut underruns_seen = 0;

@@ -71,6 +71,7 @@ fn plan(case: &str) -> Plan {
         keep_caps: 0,
         proc: true,
         nice: false,
+        birth_nice: None,
         landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,

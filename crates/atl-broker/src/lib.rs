@@ -343,6 +343,8 @@ fn binderd_plan(
     stage: &Path,
     landlock: atl_specialize::Landlock,
 ) -> io::Result<atl_specialize::Plan> {
+    // every frame's transactions cross binderd: the frame chain's tier, for the process's life (one daemon serves every app)
+    let birth_nice = atl_thread_tier::Tier::FrameChain.nice_for(atl_thread_tier::granted());
     Ok(atl_specialize::Plan {
         uid: BINDERD_ID,
         id_map: atl_specialize::IdMap::Single,
@@ -365,7 +367,8 @@ fn binderd_plan(
         nested_userns: false,
         keep_caps: 0,
         proc: false,
-        nice: false,
+        nice: birth_nice.is_some(),
+        birth_nice,
         landlock,
         seccomp: Some(seccomp::filter(Profile::BinderDaemon, true)?),
         cwd: None,
@@ -456,6 +459,7 @@ fn plan_of(
         keep_caps: 0,
         proc: true,
         nice,
+        birth_nice: None,
         landlock,
         seccomp: Some(seccomp),
         cwd: spawn.cwd.clone(),
@@ -1960,7 +1964,9 @@ mod tests {
                 && p.landlock == atl_specialize::Landlock::Required
                 && p.seccomp.is_some()
         );
-        assert!(!p.net && !p.nested_userns && !p.proc && !p.nice && p.keep_caps == 0);
+        assert!(!p.net && !p.nested_userns && !p.proc && p.keep_caps == 0);
+        // the soft limit is raised only to give binderd its birth nice
+        assert_eq!(p.nice, p.birth_nice.is_some());
         assert!(
             p.cwd.is_none()
                 && p.tmpfs.is_empty()

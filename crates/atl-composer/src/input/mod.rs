@@ -338,6 +338,11 @@ impl<K: PartialEq + Clone, C> TaskWindows<K, C> {
         self.active.filter(|&a| (a == task) != active)
     }
 
+    /// Whether a Task's toplevel is the active one.
+    pub fn in_front(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// `task`'s desktop toplevel became active (`true`) or not.
     pub fn set_active(&mut self, task: i32, active: bool) {
         if active {
@@ -703,6 +708,8 @@ mod publish {
                 publish_keys(state, old, &cancels);
             }
             state.windows.borrow_mut().set_active(task, active);
+            // the app is in front while a window of it is the desktop's active one
+            atl_thread_tier::set_front(state.windows.borrow().in_front());
             publish_focus(state);
             return;
         }

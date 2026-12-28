@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 06:17:08 +0800
+Subject: [PATCH] libutils: clamp a thread priority to the host RLIMIT_NICE
+ floor
+
+Android grants apps RLIMIT_NICE 40; a Linux desktop grants less (30 is
+usual). The audio threads ask for -16 and -19, which fail or are
+answered without effect there, so they run at 0.
+
+Upstream-Status: Inappropriate [Android always grants RLIMIT_NICE 40]
+Patch-Reason: the request is made inside libutils; a launcher cannot rewrite it and seccomp cannot rewrite arguments
+---
+SPDX-License-Identifier: Apache-2.0
+ libutils/Threads.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/libutils/Threads.cpp b/libutils/Threads.cpp
+index 111d46af9e2d93225d8ba5c47bc21d34bfc52a11..4b0a63558e7c40012934bea3b94d9fbe6b33a2ed 100644
+--- a/libutils/Threads.cpp
++++ b/libutils/Threads.cpp
+@@ -63,6 +63,17 @@ using namespace android;
+ typedef int (*android_pthread_entry)(void*);
+ 
+ #if defined(__ANDROID__)
++// Android grants every app RLIMIT_NICE 40, so any nice may be asked for. A Linux host may grant
++// less: a request below what the kernel allows (20 - soft limit) gets that floor instead of
++// nothing. Only where the floor is below 0; read per negative request, as a forked child's limit
++// may be raised after its parent asked.
++static int clampToNiceLimit(int prio) {
++    struct rlimit limit;
++    if (prio >= 0 || getrlimit(RLIMIT_NICE, &limit) != 0 || limit.rlim_cur >= 40) return prio;
++    const int floor = 20 - static_cast<int>(limit.rlim_cur);
++    return (floor < 0 && prio < floor) ? floor : prio;
++}
++
+ struct thread_data_t {
+     thread_func_t   entryFunction;
+     void*           userData;
+@@ -77,7 +88,7 @@ struct thread_data_t {
+         int prio = t->priority;
+         char * name = t->threadName;
+         delete t;
+-        setpriority(PRIO_PROCESS, 0, prio);
++        setpriority(PRIO_PROCESS, 0, clampToNiceLimit(prio));
+ 
+         if (name) {
+             androidSetThreadName(name);
+@@ -314,7 +325,7 @@ int androidSetThreadPriority(pid_t tid, int pri)
+ {
+     int rc = 0;
+ 
+-    if (setpriority(PRIO_PROCESS, tid, pri) < 0) {
++    if (setpriority(PRIO_PROCESS, tid, clampToNiceLimit(pri)) < 0) {
+         rc = INVALID_OPERATION;
+     } else {
+         errno = 0;

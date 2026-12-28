@@ -161,6 +161,7 @@ dependencies = [
  "atl-service-view",
  "atl-services-types",
  "atl-sigaction-hook",
+ "atl-thread-tier",
  "rustix",
  "tracing",
  "tracing-subscriber",
@@ -189,6 +190,7 @@ dependencies = [
  "atl-platform-ui",
  "atl-service-view",
  "atl-services-wire",
+ "atl-thread-tier",
  "rustix",
  "tracing",
 ]
@@ -256,6 +258,7 @@ dependencies = [
  "atl-binderd",
  "atl-diag",
  "atl-specialize",
+ "atl-thread-tier",
  "libc",
  "object",
  "rustix",
@@ -298,6 +301,7 @@ dependencies = [
  "atl-service-view",
  "atl-services-types",
  "atl-services-wire",
+ "atl-thread-tier",
  "rustix",
  "tracing",
 ]
@@ -905,6 +909,13 @@ dependencies = [
  "atl-data-root",
  "sha2",
  "zip",
+]
+
+[[package]]
+name = "atl-thread-tier"
+version = "0.0.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

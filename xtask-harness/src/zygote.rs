@@ -174,6 +174,7 @@ fn plan(uid: u32, work: &Path, build: &[PathBuf]) -> Result<Plan> {
         files: vec![],
         net: false,
         nice: true,
+        birth_nice: None,
         seccomp: Some(
             atl_broker::seccomp_filter(atl_broker::Profile::App, false)
                 .context("app seccomp program")?,
@@ -332,6 +333,7 @@ fn zygote_plan(work: &Path, stage: &Path) -> Result<Plan> {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
+        birth_nice: None,
         landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,

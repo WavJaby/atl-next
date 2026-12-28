@@ -20,7 +20,9 @@ use binder::binder_impl::{Binder, BorrowedParcel, IBinderInternal, TransactionCo
 use binder::{Interface, SpIBinder, StatusCode, Strong, declare_binder_interface};
 
 use atl_compositor::model::CompositorConfig;
-use atl_platform_ui::{LooperPoster, PhysSize, PlatformUi, Scale, Ui, WindowAttributes};
+use atl_platform_ui::{
+    DisplayInvoker, LooperPoster, PhysSize, PlatformUi, Scale, Ui, WindowAttributes,
+};
 
 use crate::host::{Composer, ComposerConfig, Presenter, VmHost};
 use crate::input::{self, InputSender, Message};
@@ -218,6 +220,10 @@ fn shared_parts(
     toolkit: Arc<PlatformUi>,
 ) -> Result<Arc<Process>, String> {
     let outbox: Arc<dyn LooperPoster> = Arc::new(Outbox::spawn(host)?);
+    // the display thread composes and hands over every frame: on the frame chain from the attach
+    toolkit
+        .invoker()
+        .invoke(Box::new(atl_thread_tier::join_frame_chain));
     let input_method = atl_ime::new_binder(Arc::new(toolkit.invoker()), Arc::clone(&outbox));
     Ok(Arc::new(Process {
         composer: Arc::clone(composer),

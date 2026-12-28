@@ -244,6 +244,7 @@ fn zygote_plan(spawn: &Spawn, root: &[RootEntry], stage: &Path) -> Plan {
         keep_caps: u64::MAX,
         proc: true,
         nice: false,
+        birth_nice: None,
         landlock: atl_specialize::Landlock::Off,
         seccomp: None,
         cwd: None,

@@ -32,7 +32,7 @@ uses = ["bionic", "android-paths", "layout"]
 # atl-specialize: the sandbox builder: in-process for a zygote child after fork, and the `atl-sandbox` exec-time launcher (outer, pid-1 init, program; joined to an app's namespaces for its web process) for every other process; also the plan channel's message form (exported: android-runtime's zygote natives run it)
 crates = ["atl-broker", "atl-sandbox-probe", "atl-flatpak-spawn", "atl-specialize"]
 exports = ["atl-broker", "atl-specialize"]
-uses = ["binder", "android-paths", "diag"]
+uses = ["binder", "android-paths", "diag", "thread-tier"]
 
 # the Android filesystem layout inside the sandbox: the only home of Android path literals (xtask check source rule android-paths)
 [android-paths]
@@ -72,7 +72,12 @@ uses = ["data-root", "apk-sig"]
 # the app process's entry: JNI invocation of the converter's ART, liblog's logger, bionic's property and target-SDK API, all resolved at run time by name in libatl_bionic.so (no link to atl-bionic: one copy of its state); the process's SurfaceFlinger (composer), started in app mode; UI mode's GTK session (platform-ui), attached before Java; the installer's output frames (services-types); native-bridge: the executables' `sigaction` interposer, whose hook the bridge registers (atl-sigaction-hook); looper: the main thread's Looper and the platform's liveness poster on it
 [launcher]
 crates = ["atl-app-launcher"]
-uses = ["generators", "android-paths", "composer", "gralloc", "platform-ui", "service-view", "audioflinger", "codec-store", "resource-manager", "media-player", "media-extractors", "services-types", "native-bridge", "platform-types", "looper"]
+uses = ["generators", "android-paths", "composer", "gralloc", "platform-ui", "service-view", "audioflinger", "codec-store", "resource-manager", "media-player", "media-extractors", "services-types", "native-bridge", "platform-types", "looper", "thread-tier"]
+
+# the one call that raises ATL's own threads above what an app asked for: the sound output path and the front app's frame chain (a leaf)
+[thread-tier]
+crates = ["atl-thread-tier"]
+exports = ["atl-thread-tier"]
 
 # libandroid's ALooper API for the process's own code and the one `post` executor over it (display-thread plan D2): closures from any thread run on one Looper's thread inside its poll; the launcher's main Looper now, the WebView's Looper next (display-thread S2)
 [looper]
@@ -114,7 +119,7 @@ uses = ["service-view", "generators"]
 [audioflinger]
 crates = ["atl-audioflinger"]
 exports = ["atl-audioflinger"]
-uses = ["service-view", "services-wire", "generators", "audio-bridge", "platform-ui", "aidl"]
+uses = ["service-view", "services-wire", "generators", "audio-bridge", "platform-ui", "aidl", "thread-tier"]
 
 # AOSP's server side of a track (ServerProxy over the mapped control block and buffer) and its mixer (AudioMixerBase), through cxx (wrap/mix.cpp): the boundary crate for atl-audioflinger's data plane (audio A2); libaudioclient and libaudioprocessing_base from the converter
 [audio-bridge]
@@ -126,7 +131,7 @@ uses = ["generators"]
 [composer]
 crates = ["atl-composer"]
 exports = ["atl-composer"]
-uses = ["aidl", "compositor", "libgui-parcel", "ime", "libinput", "platform-ui", "scene-buffer", "services-wire", "services-types", "generators", "android-paths", "service-view", "gralloc", "diag", "platform-types", "looper", "egl-host"]
+uses = ["aidl", "compositor", "libgui-parcel", "ime", "libinput", "platform-ui", "scene-buffer", "services-wire", "services-types", "generators", "android-paths", "service-view", "gralloc", "diag", "platform-types", "looper", "egl-host", "thread-tier"]
 
 # framework natives (libandroid_runtime) ATL implements itself instead of building their AOSP sources; broker: the zygote child's sandbox builder and plan channel (atl-specialize); generators: jni.h's layout (build)
 [android-runtime]

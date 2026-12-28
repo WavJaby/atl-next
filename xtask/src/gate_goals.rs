@@ -347,6 +347,7 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("binder", binder),
     ("broadcast", runtime),
     ("provider", runtime),
+    ("priority", app),
     // row signature (system_scan.rs signature_arm): the platform-role fixture and the testkey control; row setup-wizard: GL for Provision's window
     ("system-scan", || {
         runtime_gralloc().with(Goals::host(&["AtlPlatformFixture", "AtlSigningFixture"]))
@@ -436,6 +437,10 @@ pub const GATES: &[(&str, GoalsOf)] = &[
 /// Native-goal names without a row in the runtime gate matrix, with the reason for each.
 pub const OUTSIDE_CHECK_ROWS: &[(&str, &str)] = &[
     ("audio-app", "No reason recorded: candidate for check."),
+    (
+        "priority",
+        "A half-minute run whose --load part loads every CPU and counts timing.",
+    ),
     ("binder", "No reason recorded: candidate for check."),
     (
         "cts",
