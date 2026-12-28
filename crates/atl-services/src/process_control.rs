@@ -365,6 +365,7 @@ mod tests {
             args: vec!["seq=3".into()],
             instruction_set: "x86_64".into(),
             rights: vec![],
+            background: false,
         }
     }
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Thread tiers ATL sets on its own threads, above what an app asked for: the sound output path, then the front app's frame chain.
 //! Possible as far as the host's RLIMIT_NICE hard limit H allows: nice n needs H >= 20 - n (kernel `can_nice`), so H >= 30 gives both tiers, H 21-29 part of them, H <= 20 neither. Never an error: a thread that cannot be raised runs as it was.
-//! A thread is raised only from a nice in (tier, 0]: an app's own background value wins, and a thread already higher stays.
+//! A thread is raised only from a nice in (tier, birth], birth = the nice its process started at ([`record_birth_nice`], else 0): an app's own value above that wins, and a thread already higher stays.
+//! In a process born in the background a thread the app put at that same value looks inherited, and is raised.
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rustix::process::{Pid, getpriority_process, setpriority_process};
@@ -59,10 +61,24 @@ pub fn describe(h: u64) -> String {
     )
 }
 
+static BIRTH_NICE: AtomicI32 = AtomicI32::new(0);
+
+/// Takes the calling thread's nice as the one this process was born at. Call once, before any thread of it has changed its priority.
+pub fn record_birth_nice() {
+    if let Ok(nice) = getpriority_process(None) {
+        BIRTH_NICE.store(nice, Ordering::Relaxed);
+    }
+}
+
+/// Whether a thread at `was`, in a process born at `birth`, goes to `nice`: above `birth` the value is the app's own.
+fn raisable(nice: i32, was: i32, birth: i32) -> bool {
+    nice < was && was <= birth
+}
+
 /// Raises `tid` (None: the calling thread) to `nice`; the nice it had, if it moved.
 fn raise(tid: Option<Pid>, nice: i32) -> Option<i32> {
     let was = getpriority_process(tid).ok()?;
-    if nice >= was || was > 0 {
+    if !raisable(nice, was, BIRTH_NICE.load(Ordering::Relaxed)) {
         return None;
     }
     setpriority_process(tid, nice).ok()?;
@@ -179,6 +195,16 @@ mod tests {
         assert!(
             describe(0).starts_with("thread tiers: granted=0 sound=as-asked frame=as-asked (games")
         );
+    }
+
+    /// What is inherited from the birth value is raised, an app's value above it is not, nor a thread already higher.
+    #[test]
+    fn the_birth_nice_is_not_the_apps_choice() {
+        assert!(raisable(-8, 0, 0));
+        assert!(raisable(-10, 10, 10));
+        assert!(!raisable(-8, 10, 0));
+        assert!(!raisable(-8, 19, 10));
+        assert!(!raisable(-8, -10, 10));
     }
 
     /// An app's own background nice is left alone. Raising a nice (10) needs no grant.

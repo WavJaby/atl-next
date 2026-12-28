@@ -64,6 +64,8 @@ pub struct StartRequest {
     pub instruction_set: String,
     /// What the package's install-time grants give the sandbox ([`crate::rights_of`]): ProcessList's gids, which PackageManager derives from the grants.
     pub rights: Vec<crate::Right>,
+    /// Started for no activity and no instrumentation: not the foreground app.
+    pub background: bool,
 }
 
 /// One message on the wire: a request or a reply, with the id of the call it belongs to. The body's fields sit beside `id`: `{"id":5,"op":"kill","pid":5}`.
@@ -689,6 +691,7 @@ mod tests {
             args: vec!["seq=1".into()],
             instruction_set: "x86_64".into(),
             rights: vec![crate::Right::Net],
+            background: false,
         }
     }
 

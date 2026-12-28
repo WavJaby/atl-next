@@ -142,6 +142,7 @@ impl Stage<'_> {
                 code_view: None,
                 uid: req.uid,
                 nice_name: req.process_name.clone(),
+                background: req.background,
                 context: atl_sepolicy::domains::UNTRUSTED_APP.to_owned(),
                 mounts,
                 links: vec![],

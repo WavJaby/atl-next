@@ -13,7 +13,7 @@
 //! Break `--break-webview-engine`: the run's library dir lacks the engine module, the fixture's WebView cannot be made, the readback must fail. Break `--esc-back --break-esc-back`: esc-back must fail.
 //! Break `--break-webview-sound`: atld finds no pulse server, `share-sound` grants nothing, sound must fail.
 //! Web-process confinement (prefork plan D2-6): every web process under atld, probed while the page is up, cannot make a user namespace (web-process-cannot-unshare-user) and sees only lo
-//! (web-process-has-loopback-only). Break `--break-web-confinement`: atld runs its web processes loose (nested user namespaces, the app's network), both must fail.
+//! (web-process-has-loopback-only), and runs at the background nice (web-process-born-background). Break `--break-web-confinement`: atld runs its web processes loose (nested user namespaces, the app's network), both must fail.
 //! Renderer (drive_renderer; renderer-shared, renderer-isolation, renderer-gone): AOSP runs an app's WebViews in one renderer process. One web process with seven views on two sites, at most
 //! one (WebKit's kept one) once all are destroyed; a JavaScript interface and a JavaScript switch stay their view's own; a killed process is told to every view (onRenderProcessGone), a new load starts another.
 //! Popup (drive_popup; create-window, create-script-gesture): a real click on the opener's anchor (`target=_blank rel=noopener`) creates one popup with gesture true; the child is attached before its transport is sent, gets the UA and one bridge marker (none on the opener), and its solid target, sampled after adoption, is tapped through its bridge. A window.open from evaluateJavascript reports gesture false.
@@ -407,6 +407,10 @@ pub fn checks(
         (
             "web-process-has-loopback-only",
             confinement(liveness, loopback_only),
+        ),
+        (
+            "web-process-born-background",
+            confinement(liveness, born_background),
         ),
     ];
     let mut timed = vec![ping_timed(
@@ -1105,6 +1109,8 @@ pub struct WebProcess {
     pub userns: Result<String, String>,
     /// The interfaces of its network namespace (`/proc/<pid>/net/dev`).
     pub net: Result<Vec<String>, String>,
+    /// Its main thread's nice.
+    pub nice: Result<i32, String>,
 }
 
 /// Every [`WEB_COMM`] process under `atld`.
@@ -1130,6 +1136,10 @@ fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
             pid,
             userns: userns_probe(pid),
             net: interfaces(pid),
+            nice: rustix::process::getpriority_process(rustix::process::Pid::from_raw(
+                pid.cast_signed(),
+            ))
+            .map_err(|e| format!("getpriority: {e}")),
         })
         .collect()
 }
@@ -1418,6 +1428,16 @@ fn cannot_unshare_user(w: &WebProcess) -> Result<String, String> {
     w.userns.clone()
 }
 
+/// A web process is never the foreground app's own: born at the background nice (atl-broker plan_of).
+fn born_background(w: &WebProcess) -> Result<String, String> {
+    let want = atl_broker::THREAD_PRIORITY_BACKGROUND;
+    match &w.nice {
+        Ok(n) if *n == want => Ok(format!("nice {n}")),
+        Ok(n) => Err(format!("nice {n}, want {want}")),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 fn loopback_only(w: &WebProcess) -> Result<String, String> {
     match &w.net {
         Ok(n) if n == &["lo"] => Ok("interfaces: lo".to_owned()),
@@ -1521,6 +1541,7 @@ mod tests {
             pid: 7,
             userns,
             net: Ok(net.iter().map(|s| (*s).to_owned()).collect()),
+            nice: Ok(if net.len() == 1 { 10 } else { 0 }),
         };
         let live = |w: Option<Vec<WebProcess>>| {
             Ok(Liveness {
@@ -1531,9 +1552,11 @@ mod tests {
         let ok = live(Some(vec![web(Ok("refused".into()), &["lo"])]));
         assert!(confinement(&ok, cannot_unshare_user).is_ok());
         assert!(confinement(&ok, loopback_only).is_ok());
+        assert!(confinement(&ok, born_background).is_ok());
         let loose = live(Some(vec![web(Err("made one".into()), &["lo", "eth0"])]));
         assert!(confinement(&loose, cannot_unshare_user).is_err());
         assert!(confinement(&loose, loopback_only).is_err());
+        assert!(confinement(&loose, born_background).is_err());
         assert!(confinement(&live(Some(vec![])), loopback_only).is_err());
         assert!(confinement(&live(None), cannot_unshare_user).is_err());
     }

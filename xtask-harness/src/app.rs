@@ -811,7 +811,7 @@ const EXT_LIST_FILE: &str = "public.libraries-atltest.txt";
 const EXT_LIST_TEXT: &str = "libatlext.atltest.so\n";
 /// Main.features' line (platform-fidelity row 4): `landscape=<b> touchscreen=<b> aep=<b> gl-aep=<b> listed=<b> gles=<hex> config=<hex>` ([`features_why`]).
 const FEATURES: &str = "AtlTest: features: ";
-/// Main.priority's line: `start=<n> background=<r>/<nice> restore=<r>/<nice> foreground=<r>/<nice>`, r = `ok` or the throwable's simple name ([`priority_why`]).
+/// Main.priority's line: `start=<n> lowest=<r>/<nice> background=<r>/<nice> restore=<r>/<nice> foreground=<r>/<nice>`, r = `ok` or the throwable's simple name ([`priority_why`]).
 const PRIORITY: &str = "AtlTest: priority: ";
 /// Main.signatures' line: the fixture's signer as GET_SIGNATURES and GET_SIGNING_CERTIFICATES return it and checkSignatures against itself ([`signatures_want`]).
 const SIGNATURES: &str = "AtlTest: signatures: ";
@@ -2011,8 +2011,9 @@ fn connectivity_want(wifi: bool) -> String {
 fn signatures_want(cert: &str) -> String {
     format!("signatures=1 sig0={cert} signers=1 signer0={cert} history=false check=0")
 }
-/// Main.priority's requests in order (android.os.Process THREAD_PRIORITY_BACKGROUND 10, the start value, THREAD_PRIORITY_FOREGROUND -2); None = the start value.
-const PRIORITY_ASKS: [(&str, Option<i32>); 3] = [
+/// Main.priority's requests in order (android.os.Process THREAD_PRIORITY_LOWEST 19, BACKGROUND 10, the start value, THREAD_PRIORITY_FOREGROUND -2); None = the start value.
+const PRIORITY_ASKS: [(&str, Option<i32>); 4] = [
+    ("lowest", Some(19)),
     ("background", Some(10)),
     ("restore", None),
     ("foreground", Some(-2)),
@@ -2063,9 +2064,9 @@ fn features_why(line: Option<&str>, wifi: bool) -> Option<String> {
     }
 }
 
-/// Why the priority line is wrong for a host whose app tiers apply nice >= `floor` (atl-broker NiceTiers), else None.
-/// Every request must succeed, as on Android; Process.getThreadPriority then reads the kernel's value: the request when it is at or above the floor, the previous nice when it was answered without effect.
-fn priority_why(line: Option<&str>, floor: i32) -> Option<String> {
+/// Why the priority line is wrong for a host whose app tiers are `tiers` (atl-broker NiceTiers), else None.
+/// Every request must succeed, as on Android; Process.getThreadPriority then reads the kernel's value: the request when the tiers apply it, the previous nice when it was answered without effect.
+fn priority_why(line: Option<&str>, tiers: atl_broker::NiceTiers) -> Option<String> {
     let Some(line) = line else {
         return Some("no priority line".into());
     };
@@ -2079,7 +2080,7 @@ fn priority_why(line: Option<&str>, floor: i32) -> Option<String> {
     let mut nice = start;
     for (name, ask) in PRIORITY_ASKS {
         let ask = ask.unwrap_or(start);
-        if ask >= floor {
+        if tiers.applies(ask) {
             nice = ask;
         }
         let want = format!("ok/{nice}");
@@ -5720,12 +5721,15 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     let priority = app
         .lines()
         .find_map(|l| l.split_once(PRIORITY).map(|(_, r)| r.trim_end().to_owned()));
-    let tiers = atl_broker::NiceTiers::for_limit(atl_broker::granted_nice());
-    if passed
-        && !remote
-        && let Some(why) = priority_why(priority.as_deref(), tiers.floor)
-    {
-        whys.push(format!("priority ({}): {why}", tiers.describe()));
+    if passed && !remote {
+        match atl_broker::NiceTiers::host() {
+            Ok(tiers) => {
+                if let Some(why) = priority_why(priority.as_deref(), tiers) {
+                    whys.push(format!("priority ({}): {why}", tiers.describe()));
+                }
+            }
+            Err(e) => whys.push(format!("priority: the host's tiers: {e}")),
+        }
     }
     // the row's release: releasePlayer is oneway, so the app sees no error; the audio service's own count shows that the track and the release reached it and were served
     if passed {
@@ -5944,7 +5948,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
             println!(
                 "app: pass priority {} ({})",
                 priority.as_deref().unwrap_or_default(),
-                tiers.describe()
+                atl_broker::NiceTiers::host().map_or_else(|e| e.to_string(), |t| t.describe())
             );
         }
         println!(
@@ -6737,18 +6741,19 @@ mod tests {
         assert!(first_config_why(None).is_some());
     }
 
-    /// Floors: 20 = WSL's limit 0 (every request ignored, nice stays 0), -10 = a GameMode host's 30 (background and restore applied, foreground -2 applied), and the break's SecurityException.
+    /// Limit 0 (only BACKGROUND reaches the kernel, one way), a GameMode host's 30 (every ask applied), and the breaks' SecurityException.
     #[test]
-    fn priority_judged_against_the_floor() {
-        let ignored = "start=0 background=ok/0 restore=ok/0 foreground=ok/0";
-        assert_eq!(priority_why(Some(ignored), 20), None);
-        let applied = "start=0 background=ok/10 restore=ok/0 foreground=ok/-2";
-        assert_eq!(priority_why(Some(applied), -10), None);
-        assert!(priority_why(Some(applied), 20).is_some());
-        let broken =
-            "start=0 background=ok/10 restore=SecurityException/10 foreground=SecurityException/10";
-        assert!(priority_why(Some(broken), 20).is_some());
-        assert!(priority_why(None, 20).is_some());
+    fn priority_judged_against_the_tiers() {
+        let at = |h| atl_broker::NiceTiers::for_limit(h, 0);
+        let one_way = "start=0 lowest=ok/0 background=ok/10 restore=ok/10 foreground=ok/10";
+        assert_eq!(priority_why(Some(one_way), at(0)), None);
+        let applied = "start=0 lowest=ok/19 background=ok/10 restore=ok/0 foreground=ok/-2";
+        assert_eq!(priority_why(Some(applied), at(30)), None);
+        assert!(priority_why(Some(applied), at(0)).is_some());
+        let lowest_passed =
+            "start=0 lowest=ok/19 background=SecurityException/19 restore=ok/19 foreground=ok/19";
+        assert!(priority_why(Some(lowest_passed), at(0)).is_some());
+        assert!(priority_why(None, at(0)).is_some());
     }
 
     #[test]

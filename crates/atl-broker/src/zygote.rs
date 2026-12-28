@@ -120,6 +120,8 @@ impl ChildView {
 pub struct AppSpawn {
     pub uid: u32,
     pub nice_name: String,
+    /// Started for no activity: born at [`crate::THREAD_PRIORITY_BACKGROUND`].
+    pub background: bool,
     /// Its SELinux context ([`Spawn::context`]).
     pub context: String,
     /// [`Spawn::code_view`].
@@ -475,6 +477,7 @@ impl Broker {
             self.app_seccomp,
             self.landlock,
         );
+        plan.birth_nice = app.background.then_some(crate::THREAD_PRIORITY_BACKGROUND);
         let group = AppGroup::new()?;
         let mut fds = vec![
             FdRole::Cgroup,

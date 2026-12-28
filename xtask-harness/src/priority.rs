@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test priority`: the thread tiers (atl-thread-tier, libutils' clamp) on a running app (xtask-harness/testdata/priority) that draws every frame and streams a tone, in a window of its own on a headless labwc.
 //! Every thread's nice is read from `/proc` while the app is in front, after `focus:out`, and after `focus:in` again. `--h0` starts the run with RLIMIT_NICE 0: everything reads 0.
+//! `--born-background` runs the same app in a process a service started first (born at nice 10): its unraised threads read 10, the sound and frame threads still reach their tiers (front phase only).
 //! `--load` then runs one nice-0 busy loop per CPU and prints the app's late frames and the sound output's underruns, a measurement with no verdict (on WSL2 late frames spread more between runs than the breaks move them, and nothing underruns); `--break-sound` / `--break-frame` first put those threads back at 0 from outside.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +29,8 @@ const SOUND: [&str; 4] = ["atl-pcm-output", "atl-pcm", "data-loop.0", "AudioTrac
 /// The frame chain inside the app; atl-binderd is its own process.
 const FRAME: [&str; 2] = ["atl-display", "RenderThread"];
 const BINDERD: &str = "atl-binderd";
+/// The `--born-background` process's suffix, which its main thread's `comm` keeps.
+const LATE: &str = ":late";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -43,6 +46,9 @@ pub struct Args {
     /// Start the run with RLIMIT_NICE 0, the host that grants nothing: every thread must read 0.
     #[arg(long)]
     h0: bool,
+    /// The app's window opens in a process that was started for no activity.
+    #[arg(long, conflicts_with = "h0")]
+    born_background: bool,
     /// Then busy loops on every CPU: late frames and sound underruns are printed, not judged.
     #[arg(long)]
     load: bool,
@@ -67,7 +73,8 @@ fn stat_fields(path: &Path) -> Option<Vec<String>> {
     Some(rest.split(' ').map(str::to_owned).collect())
 }
 
-fn threads(root: u32) -> Threads {
+/// With `process`, only the processes whose main thread's `comm` ends with it, and binderd.
+fn threads(root: u32, process: Option<&str>) -> Threads {
     // proc(5) stat, counted from the field after the comm: 1 is the parent pid, 16 the nice
     let parents: BTreeMap<u32, u32> = fs::read_dir("/proc")
         .into_iter()
@@ -89,7 +96,13 @@ fn threads(root: u32) -> Threads {
         false
     };
     let mut all = Threads::new();
-    for &pid in parents.keys().filter(|&&p| below(p)) {
+    let wanted = |pid: u32| {
+        process.is_none_or(|suffix| {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|c| c.trim_end().ends_with(suffix) || c.trim_end() == BINDERD)
+        })
+    };
+    for &pid in parents.keys().filter(|&&p| below(p) && wanted(p)) {
         for task in fs::read_dir(format!("/proc/{pid}/task"))
             .into_iter()
             .flatten()
@@ -134,16 +147,16 @@ fn judged(threads: &Threads, comm: &str) -> BTreeSet<i32> {
 }
 
 /// Waits until `atl-display` reads `nice` and every sound thread exists; the threads then (at `limit`, whatever they read).
-fn at_display_nice(atld: u32, nice: i32, limit: Instant) -> Threads {
+fn at_display_nice(atld: u32, process: Option<&str>, nice: i32, limit: Instant) -> Threads {
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        let now = threads(atld);
+        let now = threads(atld, process);
         let ready = SOUND.iter().all(|c| now.contains_key(*c))
             && judged(&now, "atl-display") == BTreeSet::from([nice]);
         if ready || Instant::now() > limit {
             // the members of the chain are raised one syscall after another: read once more
             std::thread::sleep(Duration::from_millis(500));
-            return threads(atld);
+            return threads(atld, process);
         }
     }
 }
@@ -194,7 +207,7 @@ impl Drop for Burners {
 }
 
 fn load(args: &Args, atld: u32, app_log: &Path) -> Result<()> {
-    let now = threads(atld);
+    let now = threads(atld, args.born_background.then_some(LATE));
     let mut broken: Vec<&str> = Vec::new();
     if args.break_sound {
         broken.extend(SOUND);
@@ -239,7 +252,10 @@ fn load(args: &Args, atld: u32, app_log: &Path) -> Result<()> {
 }
 
 fn drive(args: &Args, run: &Run, atld: u32, package: &str) -> Result<bool> {
-    let app_log = run.log(package);
+    let process = args.born_background.then_some(LATE);
+    let app_log = run.log(&format!("{package}{}", process.unwrap_or_default()));
+    // what nothing raised reads
+    let base = if args.born_background { 10 } else { 0 };
     let limit = Instant::now() + LIMIT;
     // RenderThread::threadLoop's own -4 comes back when the app leaves the front
     let (sound, frame, hwui) = if args.h0 { (0, 0, 0) } else { (-10, -8, -4) };
@@ -249,16 +265,17 @@ fn drive(args: &Args, run: &Run, atld: u32, package: &str) -> Result<bool> {
             ("atl-display", display),
             ("RenderThread", render),
             (BINDERD, frame),
-            ("PrioWriter", 0),
+            ("PrioWriter", base),
         ]);
         rows
     };
-    let front = at_display_nice(atld, frame, limit);
+    let front = at_display_nice(atld, process, frame, limit);
     let mut ok = check("front", &front, &want(frame, frame));
-    if !args.h0 {
-        let back = at_display_nice(atld, 0, limit);
-        ok &= check("back", &back, &want(0, hwui));
-        let again = at_display_nice(atld, frame, limit);
+    // the headless pointer script runs in the first window's process (Boot's under --born-background), so only the front phase is judged there
+    if !args.h0 && !args.born_background {
+        let back = at_display_nice(atld, process, base, limit);
+        ok &= check("back", &back, &want(base, hwui));
+        let again = at_display_nice(atld, process, frame, limit);
         ok &= check("front again", &again, &want(frame, frame));
     }
     let asked = atl_diag::logfiles::read(&app_log).lines().find_map(|l| {
@@ -316,12 +333,20 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let run = Run {
         root: work.join("root"),
         scratch: work.join("scratch"),
-        launch: Some(package.clone()),
+        launch: (!args.born_background).then(|| package.clone()),
         packages: vec![Package::base(apk)],
         shell: None,
         log_tags: "*:i".to_owned(),
     };
     let mut atld = rt.start_atld(&run)?;
+    if args.born_background {
+        let up = Instant::now() + LIMIT;
+        while !run.control_accepts() && atld.try_wait()?.is_none() && Instant::now() < up {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let reply = run.control(&format!("start {package}/{package}.Boot"))?;
+        anyhow::ensure!(reply.starts_with("ok"), "atld refused the start: {reply}");
+    }
     let verdict = drive(args, &run, atld.id(), &package);
     if atld.try_wait()?.is_none() {
         run.stop(&mut atld)?;
