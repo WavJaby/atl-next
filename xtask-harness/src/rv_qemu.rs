@@ -17,6 +17,7 @@
 //! 9. fp2: scalar float operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patches `guarded f32 ... on the host FPU` and `inline float compare and conversions`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
 //! 10. tbinval: the guest program of `test qemu` (testdata/qemu/tbinval.c: translated code follows changes to the guest's pages; return stack cases) under the same `qemu-aarch64`, on the baseline model alone (the return stack has no V code; about a minute a model). The only gate with a host that has the return stack: on x86_64 the `ret-` cases prove the expected results alone.
 //!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
+//! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp of 16 bytes, for which this host stops all other threads, loses no plain 8- or 4-byte store into the same 16 bytes, waits for no thread asleep in a syscall, and ends when its store faults; on all cores, then with more threads than cores (QEMU patch `16-byte cmpxchg in place, others stopped`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -44,6 +45,8 @@ const UNIT_CRATES: [&str; 2] = ["atl-property-service", "atl-native-bridge"];
 const GUEST: &str = "arm64";
 /// The case of check 10's program that two emulators cannot run dependably.
 const TBINVAL_SKIP: &str = "ret-race";
+/// Limit of one run of check 11, `timeout` seconds; its two phases take 3 s each.
+const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
 /// SIGILL: how a core without V answers the probe's vsetvli.
 const SIGILL: i32 = 4;
 
@@ -203,6 +206,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let fp2 = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_fp2.c")], &work.join("tcg_fp2"))?;
     let tbinval = qemu_gate::build_guest(root, &build, &work, qemu_gate::TBINVAL_SRC, "tbinval")?;
+    let exclusive = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_exclusive.c")], &work.join("tcg_exclusive"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -271,6 +276,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             if model.baseline {
                 check("tbinval", run.tbinval(model, &engine, &tbinval)?);
             }
+            check("exclusive", run.exclusive(model, &engine, &exclusive)?);
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -664,6 +670,22 @@ impl Runner {
         }))
     }
 
+    fn exclusive(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+    ) -> Result<Result<String, String>> {
+        // a missed wake-up shows as a hang
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
+        let inner = self.command(model, None);
+        cmd.arg(inner.get_program()).args(inner.get_args());
+        cmd.arg(engine).args(["-cpu", "cortex-a76"]).arg(guest);
+        let output = self.output(cmd, "the exclusive check")?;
+        Ok(exclusive_result(&output))
+    }
+
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
         let mut cmd = self.command(model, None);
         // `-E`: qemu-user reads QEMU_* itself from its own environment; these are the engine's probe
@@ -912,6 +934,16 @@ fn tbinval_result(output: &Output) -> Result<(), String> {
         text.lines().next().unwrap_or("no output"),
         stderr.lines().last().unwrap_or_default()
     ))
+}
+
+/// Check 11: the fixture judges itself; its phase lines hold the counts.
+fn exclusive_result(output: &Output) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    match lines.split_last() {
+        Some((&"exclusive: ok", phases)) if output.status.success() => Ok(phases.join("; ")),
+        _ => Err(format!("{}: {}", output.status, lines.join("; "))),
+    }
 }
 
 /// Check 5: every fixture line `ok`, and the engine's generated code holds V instructions exactly when V=1 (`in_asm` logs the blocks the outer QEMU translates, the inner one's generated code among them).
