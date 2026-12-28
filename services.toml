@@ -870,6 +870,57 @@ src = [
 mirrors = []
 reason = "ATL's own interface (ICompositorRegistry): registers each app's in-process SurfaceFlinger and UI agent (plan C3); AOSP has no counterpart, its one SurfaceFlinger is a separate process"
 
+[media_session]
+src = ["crates/atl-services/src/media_session.rs", "crates/atl-services/src/session_stack.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#createSession",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#getSessions",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#verifySessionsRequest",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#enforceMediaPermissions",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#dispatchMediaKeyEvent",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#dispatchVolumeKeyEvent",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#dispatchAdjustVolume",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#getMediaKeyEventSession",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#updateActiveSessionListeners",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionService.java#isValidLocalStreamType",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setActive",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setPlaybackState",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setPlaybackToLocal",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setPlaybackToRemote",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setCurrentVolume",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#getStateWithUpdatedPosition",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#getVolumeStream",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#adjustVolume",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#setVolumeTo",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#sendMediaButton",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#registerCallback",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#destroySession",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionRecord.java#checkPlaybackActiveState",
+    "frameworks/base/services/core/java/com/android/server/media/MediaSessionStack.java#MediaSessionStack",
+    "frameworks/base/services/core/java/com/android/server/media/AudioPlayerStateMonitor.java#getSortedAudioPlaybackClientUids",
+    "frameworks/base/services/core/java/com/android/server/media/AudioPlayerStateMonitor.java#hasUidPlayedAudioLast",
+    "frameworks/base/services/core/java/com/android/server/media/AudioPlayerStateMonitor.java#cleanUpAudioPlaybackUids",
+]
+
+[media_router]
+src = ["crates/atl-services/src/media_router.rs"]
+mirrors = [
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#registerClientAsUser",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#unregisterClient",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#getState",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#isPlaybackActive",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#validatePackageName",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouterService.java#getSystemSessionInfoForPackage",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#registerRouter2",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#unregisterRouter2",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#getSystemSessionInfo",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#updateScanningState",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#validateScanningStateValue",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#setDiscoveryRequestWithRouter2",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#requestCreateSessionWithRouter2",
+    "frameworks/base/services/core/java/com/android/server/media/MediaRouter2ServiceImpl.java#releaseSessionWithRouter2",
+]
+
 ["atl.audio_volume"]
 src = [
     "crates/atl-services/src/volume_listeners.rs",
