@@ -1345,8 +1345,9 @@ fn libc_lp64_entries(
                 !bound_names.contains(n),
                 "libc.so: {n} is in HOST_SYMBOLS twice (one stub, one row)"
             );
+            // a counted shim shadows its glibc row on purpose: it records the size, then calls it
             ensure!(
-                !shims.contains(n),
+                !shims.contains(n) || counted.contains(n),
                 "libc.so: {n} is in HOST_SYMBOLS and in a shim list (a shim is its own host side: a stale row)"
             );
             bound_names.push(n);

@@ -490,7 +490,9 @@ fn main() -> Result<()> {
         atl_bridgegen::engine_abi::layout_module(&header, &out, &host.arch)?,
     )?;
     // the spike harness is an executable: P1's call in the dlopened QEMU library binds to this strong definition only if it is in the dynamic symbol table
-    println!("cargo::rustc-link-arg-tests=-Wl,--export-dynamic-symbol=atl_svc_hook");
+    for sym in ["atl_svc_hook", "atl_svc_direct"] {
+        println!("cargo::rustc-link-arg-tests=-Wl,--export-dynamic-symbol={sym}");
+    }
     // ART's sigchain, linked into the harness: its `sigaction` / `signal` / `sigprocmask` are this executable's, and QEMU's library binds to them only if they are exported
     if let Some(obj) = std::env::var_os(SIGCHAIN_ENV) {
         println!("cargo::rustc-cfg=atl_qe_sigchain");

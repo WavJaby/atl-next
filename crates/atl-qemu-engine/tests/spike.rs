@@ -11,7 +11,8 @@ mod spike {
     use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Barrier, Mutex, OnceLock};
+    use std::sync::{Barrier, LazyLock, Mutex, OnceLock};
+    use std::time::Duration;
 
     use atl_qemu_engine::{Booted, Guest, Trap, page};
 
@@ -75,7 +76,10 @@ mod spike {
         pub const ABORT_CATCH: usize = 54;
         pub const W_CAUGHT: usize = 55;
         pub const ABORT: usize = 56;
-        pub const LEN: usize = 57;
+        pub const HC: usize = 57;
+        pub const HC_NEST: usize = 58;
+        pub const HC_SIG: usize = 59;
+        pub const LEN: usize = 60;
     }
 
     /// What the host answers a CALL with during gate (a): any value the guest cannot produce itself.
@@ -361,6 +365,7 @@ mod spike {
             ('s', gate_s),
             ('t', gate_t),
             ('v', gate_v),
+            ('H', gate_hc),
         ];
         // stable: the other gates keep their order
         attached.sort_by_key(|(gate, _)| Some(*gate) != first);
@@ -372,6 +377,173 @@ mod spike {
             ok &= verdict(gate, r);
         }
         std::process::exit(i32::from(!ok));
+    }
+
+    /// What gate (H)'s guest asks of the host while it is inside a CALL.
+    const HC_BLOCK: u64 = 1;
+    const HC_NEST: u64 = 2;
+    const HC_SIG: u64 = 3;
+    const HC_ANSWER: u64 = 100;
+    /// A step of gate (H) that waits for the other thread or for QEMU; a protection missing shows as this.
+    const HC_DEADLINE: Duration = Duration::from_secs(20);
+    static HC_ENTERED: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+    static HC_RELEASE: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+
+    fn hc_call(g: Guest, what: u64) -> u64 {
+        match what {
+            HC_BLOCK => {
+                HC_ENTERED.wait();
+                HC_RELEASE.wait();
+                HC_ANSWER
+            }
+            HC_NEST => {
+                assert_eq!(g.call(w(t::INNER), &[7]), 49, "nested call");
+                HC_ANSWER
+            }
+            HC_SIG => {
+                // SAFETY: a signal to this thread, which the guest's handler takes.
+                unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1) };
+                HC_ANSWER
+            }
+            other => panic!("gate (H): CALL {other}"),
+        }
+    }
+
+    /// `f(args)` on a thread and CPU of its own; while it is inside its blocking CALL, `during` runs on this thread.
+    fn hc_blocked(
+        booted: &Booted,
+        f: u64,
+        step: &'static str,
+        during: impl FnOnce(),
+    ) -> Result<u64, String> {
+        std::thread::scope(|s| {
+            let t = s.spawn(move || {
+                GATE.with(|c| c.set('H'));
+                let cpu = booted.attach()?;
+                Ok::<_, String>(cpu.guest().call(f, &[HC_BLOCK]))
+            });
+            let (done, watch) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                if watch.recv_timeout(HC_DEADLINE)
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    println!("spike: (H) FAIL hung: {step}");
+                    // SAFETY: the other threads hang for good; end the process.
+                    unsafe { libc::_exit(1) };
+                }
+            });
+            HC_ENTERED.wait();
+            during();
+            HC_RELEASE.wait();
+            let r = t.join().unwrap_or_else(|_| Err("panicked".to_owned()));
+            drop(done);
+            r
+        })
+    }
+
+    /// Gate (H), a CALL made from inside its translated block (QEMU helper `atl_svc`), which the block goes on behind:
+    /// while the host blocks in it, another thread can stop all CPUs and wait out an RCU grace period; code it rewrites or flushes meanwhile is not returned into; a guest fault behind the svc is still the guest's after a nested guest call; a signal raised in it is handled before the next guest insn.
+    fn gate_hc(booted: &Booted) -> Result<(), String> {
+        GATE.with(|c| c.set('H'));
+        let so = std::env::var("ATL_QEMU_SPIKE_SO").map_err(|e| e.to_string())?;
+        let so = std::ffi::CString::new(so).map_err(|e| e.to_string())?;
+        // SAFETY: the already loaded QEMU library.
+        let lib = unsafe { libc::dlopen(so.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+        if lib.is_null() {
+            return Err("the QEMU library is not loaded".to_owned());
+        }
+        let sym = |name: &std::ffi::CStr| -> Result<unsafe extern "C" fn(), String> {
+            // SAFETY: a lookup in the loaded library.
+            let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+            if p.is_null() {
+                return Err(format!("no symbol {name:?}"));
+            }
+            // SAFETY: each name used below is a `void f(void)` of QEMU.
+            Ok(unsafe { std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn()>(p) })
+        };
+        let start_exclusive = sym(c"start_exclusive")?;
+        let end_exclusive = sym(c"end_exclusive")?;
+        let synchronize_rcu = sym(c"synchronize_rcu")?;
+        let tb_flush = sym(c"tb_flush__exclusive_or_serial")?;
+
+        // this thread's CPU: QEMU's exclusive section and its page-protection fault need one
+        let cpu = booted.attach()?;
+        let g = cpu.guest();
+        g.call(w(t::INNER), &[1]);
+
+        let r = hc_blocked(booted, w(t::HC), "stop all CPUs / RCU grace period", || {
+            // SAFETY: QEMU's own calls, outside cpu_exec on a thread with a CPU.
+            unsafe {
+                start_exclusive();
+                end_exclusive();
+                synchronize_rcu();
+            }
+        })?;
+        if r != HC_ANSWER {
+            return Err(format!("blocked call answered {r}, expected {HC_ANSWER}"));
+        }
+
+        // `svc #CALL; mov x0, #1; ret` in a page the host writes
+        const CODE: [u32; 3] = [0xd40f_4201, 0xd280_0020, 0xd65f_03c0];
+        const MOV_X0_2: u32 = 0xd280_0040;
+        // SAFETY: a new private page.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            return Err("mmap".to_owned());
+        }
+        let code = page.cast::<u32>();
+        // SAFETY: three words inside the page.
+        unsafe { std::ptr::copy_nonoverlapping(CODE.as_ptr(), code, CODE.len()) };
+        g.map_pages(page as usize, 4096, page::READ | page::WRITE | page::EXEC)?;
+        let r = hc_blocked(booted, page as u64, "rewrite behind the svc", || {
+            // SAFETY: the page's second word; QEMU's write protection is lifted by its handler.
+            unsafe { code.add(1).write_volatile(MOV_X0_2) };
+        })?;
+        if r != 2 {
+            return Err(format!(
+                "after the host's rewrite behind the svc the call returned {r}, expected 2"
+            ));
+        }
+        let r = hc_blocked(booted, page as u64, "code flush", || {
+            // SAFETY: a flush inside an exclusive section, as QEMU's do_tb_flush.
+            unsafe {
+                start_exclusive();
+                tb_flush();
+                end_exclusive();
+            }
+        })?;
+        if r != 2 {
+            return Err(format!("after a flush the call returned {r}, expected 2"));
+        }
+
+        reports_clear();
+        let r = g.call(w(t::HC_NEST), &[HC_NEST]);
+        if r != HC_ANSWER || reports() != [w(t::D_MARK)] {
+            return Err(format!(
+                "fault behind a call with a nested guest call: returned {r}, handler reports {:?}",
+                reports()
+            ));
+        }
+        let r = g.call(w(t::HC_SIG), &[HC_SIG]);
+        if r != 1 {
+            return Err(format!(
+                "signal raised in a call: handler {r} times before the insn behind the svc, expected 1"
+            ));
+        }
+        Ok(())
+    }
+
+    fn reports_clear() {
+        REPORTS.lock().expect("reports").clear();
     }
 
     /// The process's pre-QEMU handler. Gates (e) and (h) expect host faults here, after the special handler declined them.
@@ -425,6 +597,7 @@ mod spike {
                     S_BUF.with(|b| b.set(regs[0]));
                     0
                 }
+                'H' => hc_call(g, regs[0]),
                 other => panic!("CALL during gate {other:?}"),
             },
             Trap::Report(v) if GATE.with(Cell::get) == 't' => {
