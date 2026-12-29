@@ -38,8 +38,8 @@ const FIXTURE: &str = "xtask-harness/testdata/dexopt";
 const APP: &str = "com.example.atldexopt";
 /// The fixture app's cold start, as `xtask test app`'s limit.
 const APP_LIMIT: Duration = Duration::from_secs(180);
-/// A5: the app's own profile, `primary.prof`, after its JIT activity: the saver waits for a notification and then its 40 s period (art/runtime/jit/profile_saver.cc `Run`, `kMinSavePeriodMs`).
-const PROFILE_LIMIT: Duration = Duration::from_secs(240);
+/// A5: the app's own `primary.prof` after its JIT activity. The gate sets the saver's period to 1 s (see [`install`]); ART's default is 40 s (art/runtime/jit/profile_saver_options.h `kMinSavePeriodMs`).
+const PROFILE_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -449,7 +449,9 @@ fn installed(
 
 /// The fixture's `primary.prof` under the run root `root` (the app's `cur` dir, atl_data_root::profile_cur_dir).
 fn profile_path(root: &Path) -> PathBuf {
-    atl_data_root::profile_cur_dir(&atl_data_root::cache_root(root), APP).join("primary.prof")
+    // atld's data root of a run is `<root>.data` ([`Runtime`]: a fresh data root beside the run's root)
+    let data = root.with_extension("data");
+    atl_data_root::profile_cur_dir(&atl_data_root::cache_root(&data), APP).join("primary.prof")
 }
 
 /// The saver's file is there and not empty.
@@ -473,7 +475,8 @@ fn profile_saved(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<()
         .lines()
         .find(|l| l.contains("AtlDexopt: profile "))
         .with_context(|| format!("{name}: no profile line"))?;
-    for want in ["cur=com.example.atldexopt", "ref=denied", "other=denied"] {
+    // other=denied: the other package's dir is not in this app's view, so the open fails with ENOENT (not a permission denial), and other_visible=false
+    for want in ["own=true", "other_visible=false", "ref=denied", "other=denied (/data/misc/profiles/cur/0/com.example.other/primary.prof: open failed: ENOENT"] {
         ensure!(line.contains(want), "{name}: want {want:?}: {line}");
     }
     let path = profile_path(&work.join(name).join("root"));
@@ -580,16 +583,20 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
         let rt = rt.with_atld_args(&["--break-dexopt-context"]);
         return compiled("context", &rt, &profiled, "speed-profile");
     }
-    // A5: the breaks run the profile half alone, expected red
+    // A5: the saver's period is shortened for the gate through AOSP's own property (AndroidRuntime.cpp parseRuntimeOption); the breaks run the profile half alone, expected red
+    let timed = runtime()?.with_build_prop_line(
+        &work.join("saver"),
+        "dalvik.vm.ps-min-save-period-ms=1000",
+    )?;
     let profile_break = match args.r#break.as_deref() {
         Some("profile-option") => Some("--break-profile-option"),
         Some("profile-readonly") => Some("--break-profile-readonly"),
         _ => None,
     };
     if let Some(flag) = profile_break {
-        return profile_saved(&rt.with_atld_args(&[flag]), &work, "profile-break", &plain);
+        return profile_saved(&timed.with_atld_args(&[flag]), &work, "profile-break", &plain);
     }
-    profile_saved(&rt, &work, "profile", &plain)?;
+    profile_saved(&timed, &work, "profile", &plain)?;
     compiled("profiled", &rt, &profiled, "speed-profile")?;
     compiled("plain", &rt, &plain, "verify")?;
     let failing = runtime()?.with_build_prop_line(

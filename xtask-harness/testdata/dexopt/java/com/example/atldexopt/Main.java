@@ -9,7 +9,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.TreeSet;
 
 /**
@@ -34,34 +33,31 @@ public class Main extends Activity {
             Log.e(TAG, "maps", e);
         }
         Log.i(TAG, "oat=" + oat.exists() + " mapped=" + String.join(",", mapped));
+        // the saver loop starts once startup is complete (Activity.reportFullyDrawn -> VMRuntime.notifyStartupCompleted); compiles before that
+        // notify a saver that is not yet waiting in its loop, and nothing wakes it again: the JIT work comes after
+        reportFullyDrawn();
         // JIT activity: each compile notifies ART's profile saver (ProfileSaver::NotifyJitActivity); the saved profile names these methods
         long sum = 0;
         for (int i = 0; i < CALLS; i++) {
             sum += hot0(i) + hot1(i) + hot2(i) + hot3(i) + hot4(i) + hot5(i)
                     + hot6(i) + hot7(i) + hot8(i) + hot9(i) + hot10(i) + hot11(i);
         }
-        // the saver loop starts once startup is complete (Activity.reportFullyDrawn -> VMRuntime.notifyStartupCompleted)
-        reportFullyDrawn();
         String pkg = getPackageName();
         Log.i(TAG, "profile sum=" + sum
-                + " cur=" + list("/data/misc/profiles/cur/0")
+                + " own=" + new File("/data/misc/profiles/cur/0/" + pkg).exists()
+                + " other_visible=" + new File("/data/misc/profiles/cur/0/com.example.other").exists()
                 + " ref=" + denied("/data/misc/profiles/ref/" + pkg + "/primary.prof")
                 + " other=" + denied("/data/misc/profiles/cur/0/com.example.other/primary.prof"));
         finish();
     }
 
-    /** "denied" when this app cannot create the file: a read-only or absent directory, or another app's. */
+    /** "denied (cause)" when this app cannot create the file: a read-only or absent directory, or another app's. */
     private static String denied(String path) {
         try (FileOutputStream out = new FileOutputStream(path)) {
             return "written";
         } catch (IOException e) {
-            return "denied";
+            return "denied (" + e.getMessage() + ")";
         }
-    }
-
-    private static String list(String dir) {
-        String[] names = new File(dir).list();
-        return names == null ? "none" : String.join(",", new TreeSet<>(Arrays.asList(names)));
     }
 
     private static final int CALLS = 20000;
