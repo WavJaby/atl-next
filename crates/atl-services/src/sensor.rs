@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -467,6 +467,10 @@ pub struct SensorHub {
     focus: Option<Arc<FocusedProcess>>,
     /// What the injected sensor replays.
     injected: Arc<InjectedSlot>,
+    /// The display's [`Tasks::panel_half_turn`]; unset: not turned. See [`SensorHub::follow_panel`].
+    ///
+    /// [`Tasks::panel_half_turn`]: crate::tasks::Tasks::panel_half_turn
+    panel_half_turn: OnceLock<Arc<AtomicBool>>,
 }
 
 impl SensorHub {
@@ -521,6 +525,7 @@ impl SensorHub {
             injection,
             focus,
             injected: Arc::new(InjectedSlot::new()),
+            panel_half_turn: OnceLock::new(),
         })
     }
 
@@ -534,6 +539,21 @@ impl SensorHub {
         self.injection
             .as_deref()
             .is_some_and(|allowed| package.contains(allowed))
+    }
+
+    /// The display this hub's readings are for: apps see a panel the desktop turned by 180 as unturned (DisplayModel::from_monitor), so a real accelerometer's reading, in the panel's natural frame
+    /// (iio mount matrix), is turned by 180 about z: the frame of the picture. Set once, at start.
+    pub fn follow_panel(&self, half_turn: Arc<AtomicBool>) {
+        let _ = self.panel_half_turn.set(half_turn);
+    }
+
+    /// A platform reading `v` in the shown picture's frame ([`SensorHub::follow_panel`]).
+    fn in_shown_frame(&self, v: [f32; 3]) -> [f32; 3] {
+        let turned = self
+            .panel_half_turn
+            .get()
+            .is_some_and(|t| t.load(Ordering::Relaxed));
+        if turned { [-v[0], -v[1], v[2]] } else { v }
     }
 
     /// One record an injecting client wrote (SensorEventConnection::handleEvent -> SensorDevice::injectSensorData, HAL bypass: queued for the poll that plays it back as a HAL event: here the injected sensor's slot, replayed by its poll thread while the sensor is enabled).
@@ -847,6 +867,11 @@ impl SensorHub {
                 // a real sample can land after a re-emit whose stamp was taken later (the re-emit stamps when `next` returns): stamp it one ns past the last event
                 let ts = ts.max(last_ts.saturating_add(1));
                 last_ts = ts;
+                let v = match s.source {
+                    Source::Platform(_) => self.in_shown_frame(v),
+                    // injected values are the app's frame already (atl-composer tilt.rs)
+                    Source::Injected => v,
+                };
                 let event = encode_event(s.handle, s.sensor_type, ts, &v);
                 for (c, ch) in &channels {
                     if ch.dead.load(Ordering::Relaxed) || !ch.send(&event) {
@@ -1217,6 +1242,27 @@ mod tests {
             hub.state.lock().unwrap().active.is_empty(),
             "the last disable stops the source"
         );
+    }
+
+    /// Output transform 180: a listener that ignores the display rotation must read the frame of the upright picture, x and y of the panel reading negated; turning back restores the panel's reading.
+    #[test]
+    fn a_half_turned_panel_turns_the_real_reading() {
+        let half = Arc::new(AtomicBool::new(true));
+        let hub = SensorHub::new(Arc::new(Fixed), None, None);
+        hub.follow_panel(Arc::clone(&half));
+        let ch = Arc::new(Channel::open().unwrap());
+        let rx = ch.take_receive().unwrap();
+        assert_eq!(hub.enable(7, &ch, 1, 5_000_000), OK);
+        let read = || {
+            let e = recv_event(&ch, &rx);
+            [0, 1, 2].map(|i| f32::from_ne_bytes(e[24 + 4 * i..28 + 4 * i].try_into().unwrap()))
+        };
+        assert_eq!(read(), [-1.0, 2.0, 9.5]);
+        half.store(false, Ordering::Relaxed);
+        // events already queued keep the turn they were read under
+        let unturned = (0..1000).any(|_| read() == [1.0, -2.0, 9.5]);
+        assert!(unturned, "the unturned panel's reading never came");
+        hub.drop_connection(7);
     }
 
     /// The writer paused (G4 gate): events keep coming at the asked period with the last value, and their stamps move forward.

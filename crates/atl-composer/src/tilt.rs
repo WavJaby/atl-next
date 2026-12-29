@@ -474,4 +474,22 @@ mod tests {
         assert!(close(t.values(2), [-s, 0.0, t.values(0)[2]]));
         assert!(close(t.values(3), [0.0, -s, t.values(0)[2]]));
     }
+
+    /// Output transform 180: Left held, a listener that ignores the display rotation reads the left edge down (x > 0), and Display.getRotation() is 0.
+    #[test]
+    fn a_half_turned_output_tilts_the_same_way() {
+        use atl_services_types::display_model::DisplayModel;
+        for quarter_turns in [0, 2] {
+            let display = DisplayModel::from_monitor(1920, 1080, None, 1.0, quarter_turns, None);
+            let mut t = Tilt::new(TiltConfig {
+                ramp_ms: 0,
+                ..cfg()
+            });
+            t.focus(true);
+            t.key(KEYCODE_DPAD_LEFT, true);
+            let x = t.step(MS(20), display.rotation).unwrap()[0];
+            assert!(x > 0.0, "{quarter_turns}: {x}");
+            assert_eq!(display.rotation, 0);
+        }
+    }
 }
