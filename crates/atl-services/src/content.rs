@@ -899,6 +899,8 @@ mod tests {
     /// Extras of one entry under `key`, of writeValue kind 99 (no modelled form: the walk stops at it).
     fn unreadable(key: &str) -> Bundle {
         let mut p = Parcel::new();
+        p.write(&1i32).expect("not null");
+        let at = p.get_data_position();
         p.write(&0i32).expect("length");
         p.write(&atl_parcelables::codecs::android::os::Bundle::BUNDLE_MAGIC)
             .expect("magic");
@@ -908,7 +910,7 @@ mod tests {
         p.write(&99i32).expect("kind");
         let end = p.get_data_position();
         p.write(&0i32).expect("mHasIntent");
-        p.set_data_position_checked(0).expect("seek");
+        p.set_data_position_checked(at).expect("seek");
         p.write(&(end - start)).expect("length");
         p.set_data_position_checked(0).expect("seek");
         p.read().expect("a Bundle")
