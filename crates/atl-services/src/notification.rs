@@ -839,7 +839,8 @@ fn enqueue(
         atl_diag::answered(INTERFACE, "notification.not_shown reason=blocked");
         return;
     }
-    let (content, left_out) = notification_display::content(notification, &channel, update);
+    let (mut content, left_out) = notification_display::content(notification, &channel, update);
+    notification_display::label_fallback(&mut content, &app_label(inner, pkg));
     for name in left_out {
         atl_diag::answered(INTERFACE, &format!("notification.dropped_field {name}"));
     }
@@ -853,6 +854,20 @@ fn enqueue(
         }
     };
     atl_diag::answered(INTERFACE, outcome);
+}
+
+/// The package's app label: its first launcher activity's default-configuration label (installed.rs `LauncherActivity.labels`), else the package name.
+fn app_label(inner: &Inner, pkg: &str) -> String {
+    inner
+        .packages
+        .snapshot()
+        .by_name(pkg)
+        .and_then(|p| {
+            p.launcher
+                .iter()
+                .find_map(|a| a.labels.first().map(|(_, l)| l.clone()))
+        })
+        .unwrap_or_else(|| pkg.to_owned())
 }
 
 /// cancelNotificationWithTag for a foreground service's notification (no tag): the record goes and the desktop withdraws it. Called under the activity service's lock:

@@ -706,7 +706,7 @@ impl ContentService {
         self.schedule_sync(user_id, request.extras.as_ref(), request.is_periodic)
     }
 
-    /// What follows the access checks in ContentService: validateExtras (the exemption flag is for root, shell and system) and the hand-over. An extras body the codec cannot walk skips the flag check.
+    /// What follows the access checks in ContentService: validateExtras (the exemption flag is for root, shell and system) and the hand-over. An extras body the codec cannot walk to its end counts as carrying the flag.
     fn schedule_sync(
         &self,
         _user_id: i32,
@@ -714,12 +714,7 @@ impl ContentService {
         periodic: bool,
     ) -> binder::Result<()> {
         let uid = ThreadState::get_calling_uid();
-        let exempt = extras.is_some_and(|b| {
-            b.texts().is_ok_and(|keys| {
-                keys.iter()
-                    .any(|(k, _)| k == SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG)
-            })
-        });
+        let exempt = extras.is_some_and(may_hold_exemption);
         if exempt && uid != ROOT_UID && uid != SHELL_UID && uid != SYSTEM_UID {
             return Err(Status::new_exception_str(
                 ExceptionCode::SECURITY,
@@ -883,4 +878,51 @@ pub fn new_binder(
         BinderFeatures::default(),
     )
     .as_binder()
+}
+
+/// Whether sync extras carry the exemption flag, or could: true unless every entry was read and none is the flag.
+fn may_hold_exemption(extras: &Bundle) -> bool {
+    !extras.texts().is_ok_and(|t| {
+        t.lost.is_none()
+            && t.entries
+                .iter()
+                .all(|(k, _)| k != SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use binder::binder_impl::Parcel;
+
+    use super::*;
+
+    /// Extras of one entry under `key`, of writeValue kind 99 (no modelled form: the walk stops at it).
+    fn unreadable(key: &str) -> Bundle {
+        let mut p = Parcel::new();
+        p.write(&1i32).expect("not null");
+        let at = p.get_data_position();
+        p.write(&0i32).expect("length");
+        p.write(&atl_parcelables::codecs::android::os::Bundle::BUNDLE_MAGIC)
+            .expect("magic");
+        let start = p.get_data_position();
+        p.write(&1i32).expect("count");
+        p.write(&Some(key.to_owned())).expect("key");
+        p.write(&99i32).expect("kind");
+        let end = p.get_data_position();
+        p.write(&0i32).expect("mHasIntent");
+        p.set_data_position_checked(at).expect("seek");
+        p.write(&(end - start)).expect("length");
+        p.set_data_position_checked(0).expect("seek");
+        p.read().expect("a Bundle")
+    }
+
+    #[test]
+    fn exemption_flag_cannot_hide_behind_an_unreadable_value() {
+        assert!(may_hold_exemption(&unreadable("a")));
+        assert!(!may_hold_exemption(&Bundle::from_strings(&[("a", "b")])));
+        assert!(may_hold_exemption(&Bundle::from_strings(&[(
+            SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG,
+            "b"
+        )])));
+    }
 }

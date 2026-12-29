@@ -256,7 +256,12 @@ mod tests {
         assert!(back.is_persisted);
         assert_eq!(back.constraint_flags, 1);
         assert_eq!(back.service, info.service);
-        let got = back.extras.expect("extras").entries().expect("entries");
+        let got = back
+            .extras
+            .as_ref()
+            .expect("extras")
+            .entries()
+            .expect("entries");
         assert_eq!(got, entries);
         assert_eq!(back.wire_bytes().expect("re-written bytes"), bytes);
     }

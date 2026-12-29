@@ -625,7 +625,7 @@ impl Core {
             return false;
         }
         let extras: Vec<(String, Option<String>)> =
-            extras.map_or_else(Vec::new, |b| b.texts().unwrap_or_default());
+            extras.map_or_else(Vec::new, |b| b.texts().unwrap_or_default().entries);
         let added = locked(&self.store)
             .atomically(|s| {
                 if s.find_ce_account_id(&account.name, &account.r#type)
@@ -1636,7 +1636,7 @@ fn token_reply(
     token_type: &str,
     bundle: Bundle,
 ) -> Reply {
-    let texts = bundle.texts().unwrap_or_default();
+    let texts = bundle.texts().unwrap_or_default().entries;
     let text = |key: &str| {
         texts
             .iter()
