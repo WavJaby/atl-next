@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Main executable of the guest-main gate (xtask `test qemu-linker`, harness qemu_main): a PIE on the guest's stub libc. The host calls fx_run, which ends the way bionic's __libc_init ends a process: exit(main(...)).
 // Guest exit runs the guest's __cxa_finalize, then NBS's native_bridge_exit stub, whose host side is the host's exit: the harness reads the status there.
+#include <errno.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 // The status main returns when the thread round trip held: the harness expects exactly this (qemu_main.rs MAIN_STATUS).
 #define MAIN_STATUS 0x2a
@@ -181,6 +185,28 @@ __attribute__((used, noinline)) void fx_cb(int32_t a, int64_t b, void *p) {
 __attribute__((used, noinline)) void fx_cbh(void *obj, void *data) {
     fx_seen[3] = (uintptr_t)obj;
     fx_seen[4] = (uintptr_t)data;
+}
+
+// Check (b): an `AMediaDataSourceReadAt` (NdkMediaDataSource.h) answering by `userdata`, the mode: 0 stores (byte k = offset + k), 1 the same from a pread into the buffer (a syscall: the buffer must be guest memory), 2 writes it all but answers 3, 3 writes it all and answers 0, 4 the same answering -1, 5 writes it all and answers 10 more than it had room for.
+__attribute__((used, noinline)) ssize_t fx_read(void *userdata, off64_t offset, void *buffer, size_t size) {
+    uintptr_t mode = (uintptr_t)userdata;
+    uint8_t *to = buffer;
+    if (mode == 1) {
+        uint8_t file[64];
+        for (int k = 0; k < 64; k++) file[k] = (uint8_t)k;
+        int fd = syscall(__NR_memfd_create, "fx_read", 0);
+        if (fd < 0 || write(fd, file, sizeof(file)) != sizeof(file)) return -2;
+        ssize_t got = pread64(fd, to, size, offset);
+        if (got < 0) got = -1000 - errno;
+        close(fd);
+        return got;
+    }
+    for (size_t k = 0; k < size; k++) to[k] = (uint8_t)(offset + k);
+    if (mode == 2) return 3;
+    if (mode == 3) return 0;
+    if (mode == 4) return -1;
+    if (mode == 5) return size + 10;
+    return size;
 }
 
 int main(void) {

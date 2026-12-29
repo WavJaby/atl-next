@@ -215,7 +215,7 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct); libvulkan (engine/vulkan.rs: the proc getters answer guest rows, never host pointers; the instance-level allocator-taking calls forward NULL; a debug create chained into vkCreateInstance is refused, the debug entries are not in libvulkan.map.txt). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct); `AImageReader_set*Listener` (engine/ndk.rs: the callback sits in a record); libvulkan (engine/vulkan.rs: the proc getters answer guest rows, never host pointers; the instance-level allocator-taking calls forward NULL; a debug create chained into vkCreateInstance is refused, the debug entries are not in libvulkan.map.txt). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
     "xaCreateEngine",
@@ -226,6 +226,8 @@ const PROXY_SHIMS: &[&str] = &[
     "ANativeActivity_setWindowFlags",
     "ANativeActivity_showSoftInput",
     "ANativeActivity_hideSoftInput",
+    "AImageReader_setImageListener",
+    "AImageReader_setBufferRemovedListener",
     "JNI_GetCreatedJavaVMs",
     "JNI_CreateJavaVM",
     "vkGetInstanceProcAddr",
@@ -252,7 +254,7 @@ const ILP32_PROXY_SHIMS: &[&str] = &[
     "ADisplayLutsEntry_getBuffer",
 ];
 /// Callback typedefs whose guest function pointer a lane-mapped row hands the host as a down shell (`Entry::Mapped`, engine/ndk.rs `call_mapped`; GS2.2 callback-param, tr-first blocker 5). Reviewed: every argument the host passes the callback is a value, the guest's own user data, or a host buffer the guest only loads from or stores to (QEMU's page table holds no host heap, so a host buffer must never reach a guest syscall or be fetched as code). A function-pointer parameter of another type traps `pending` (`atl_bridgegen::jni::route`); a name here no row uses is stale.
-/// Not here, with why: `AMediaDataSourceReadAt` (its buffer is host memory the guest writes: needs the G2 copy arena), `GLDEBUGPROC*` (its message is host memory: G2 staging).
+/// Not here, with why: `AMediaDrm*Listener` (a session id record and data pointing into host memory, which a guest sends on to a license server by syscall: needs a copy of each), `GLDEBUGPROC*` (its message is host memory: G2 staging). The `AImageReader` listeners arrive in a record: hand shims (ndk.rs `set_image_listener`).
 const CALLBACKS: &[&str] = &[
     // looper.h `int (*)(int fd, int events, void* data)`
     "ALooper_callbackFunc",
@@ -262,6 +264,12 @@ const CALLBACKS: &[&str] = &[
     // choreographer.h `void (*)(const AChoreographerFrameCallbackData*, void* data)`: the data is opaque in the NDK (declared, never defined) -- the guest only hands it back to the AChoreographerFrameCallbackData_* rows, which are host rows, so the host pointer crosses unchanged (LP64: same width). Lifetime: a host stack object of libgui Choreographer::dispatchCallbacks, valid only during the callback; AOSP's accessors abort outside it (AChoreographer.cpp "Data is only valid in callback"), so no bridge-side lifetime is kept. ILP32 guests: the pointer needs a handle (P4b s4), the classifier traps those rows
     "AChoreographer_vsyncCallback",
     "AChoreographer_refreshRateCallback",
+    // NdkMediaDataSource.h `ssize_t (*)(void* userdata, off64_t offset, void* buffer, size_t size)`: `buffer` is host memory the guest fills, by syscall too: a window buffer stands in for it ([`READ_AT`])
+    "AMediaDataSourceReadAt",
+    // NdkMediaDataSource.h `ssize_t (*)(void* userdata, off64_t offset)`
+    "AMediaDataSourceGetAvailableSize",
+    // NdkMediaCodec.h `void (*)(AMediaCodec*, void* userdata, int64_t mediaTimeUs, int64_t systemNano)`: the codec is opaque, passed back to rows unchanged
+    "AMediaCodecOnFrameRendered",
     // NdkMediaDataSource.h `ssize_t (*)(void* userdata)`, `void (*)(void* userdata)`
     "AMediaDataSourceGetSize",
     "AMediaDataSourceClose",
@@ -271,6 +279,8 @@ const CALLBACKS: &[&str] = &[
     "AAudioStream_errorCallback",
     "AAudioStream_presentationEndCallback",
 ];
+/// The `CALLBACKS` typedef whose buffer argument the engine replaces: its rows map to `LaneMap::ReadAt` (engine `Down::ReadAt`), not `LaneMap::Down`.
+const READ_AT: &str = "AMediaDataSourceReadAt";
 /// The `CALLBACKS` typedefs an ILP32 (arm) row maps to a down shell (`ilp32_maps`), each with the handle type of its first argument when that is a host object (`LaneMap::DownHandle`, engine `Down::Handle`: the guest's live handle, or one issued for the callback and freed when it returns) and the review. The shell places the guest's own prototype (the classifier's guest-view shorty: `long` is 32 bits, `int64_t` an aligned register pair, AAPCS32 5.5). Every other argument must be a value or the guest's own data: a host pointer the guest would load through (above 4 GiB) cannot cross. Each name must be in `CALLBACKS` and used by an ILP32 row (build fails otherwise).
 /// Not here, with why: `AAudioStream_dataCallback` (`audioData` is the host track's buffer, out of a 32-bit guest's reach: needs a per-callback window copy of `numFrames` frames, P5/P6).
 const ILP32_CALLBACKS: &[(&str, Option<&str>, &str)] = &[
@@ -298,6 +308,21 @@ const ILP32_CALLBACKS: &[(&str, Option<&str>, &str)] = &[
         "AChoreographer_vsyncCallback",
         Some("AChoreographerFrameCallbackData"),
         "choreographer.h: (const AChoreographerFrameCallbackData*, void* data): the data is host stack memory valid only during the callback, which the guest only hands back to the AChoreographerFrameCallbackData_* rows: a handle for the callback's duration",
+    ),
+    (
+        "AMediaDataSourceReadAt",
+        None,
+        "NdkMediaDataSource.h: ssize_t (void* userdata, off64_t offset, void* buffer, size_t size): the buffer a window stand-in (READ_AT), size_t and ssize_t 32 bits",
+    ),
+    (
+        "AMediaDataSourceGetAvailableSize",
+        None,
+        "NdkMediaDataSource.h: ssize_t (void* userdata, off64_t offset)",
+    ),
+    (
+        "AMediaCodecOnFrameRendered",
+        Some("AMediaCodec"),
+        "NdkMediaCodec.h: (AMediaCodec*, void* userdata, int64_t mediaTimeUs, int64_t systemNano): the codec the guest made (its live handle)",
     ),
     (
         "AMediaDataSourceGetSize",
@@ -3003,6 +3028,9 @@ fn bindings_table(
                     };
                     format!("({i}, LaneMap::Words({elem}, Slots::{slots:?}, {len}))")
                 }
+                LaneMap::Down { ty, shorty } if ty == READ_AT => {
+                    format!("({i}, LaneMap::ReadAt(b{shorty:?}))")
+                }
                 LaneMap::Down { shorty, .. } => format!("({i}, LaneMap::Down(b{shorty:?}))"),
                 LaneMap::DownHandle { shorty, handle, .. } => {
                     format!("({i}, LaneMap::DownHandle(b{shorty:?}, {handle:?}))")
@@ -3160,6 +3188,9 @@ const ACTIVITY_MEMBERS: &[&str] = &[
     "assetManager",
     "obbPath",
 ];
+/// The members of the `AImageReader` listener records (NdkImageReader.h): engine/ndk.rs `Listener` mirrors them.
+const IMAGE_LISTENER: &[&str] = &["context", "onImageAvailable"];
+const BUFFER_REMOVED_LISTENER: &[&str] = &["context", "onBufferRemoved"];
 const ACTIVITY_CALLBACKS: &[&str] = &[
     "onStart",
     "onResume",
@@ -3179,7 +3210,7 @@ const ACTIVITY_CALLBACKS: &[&str] = &[
     "onLowMemory",
 ];
 
-/// The two records' layouts in a table's guest view: size, then each member's byte offset.
+/// The layouts, in a table's guest view, of the records a hand shim mirrors: size, then each member's byte offset.
 fn activity_layout_rs(guest: &atl_bridgegen::ir::ArchView) -> Result<String> {
     let mut out = String::new();
     for (record, konst, members) in [
@@ -3189,6 +3220,16 @@ fn activity_layout_rs(guest: &atl_bridgegen::ir::ArchView) -> Result<String> {
             "ACTIVITY_CALLBACKS_LAYOUT",
             ACTIVITY_CALLBACKS,
         ),
+        (
+            "AImageReader_ImageListener",
+            "IMAGE_LISTENER_LAYOUT",
+            IMAGE_LISTENER,
+        ),
+        (
+            "AImageReader_BufferRemovedListener",
+            "BUFFER_REMOVED_LISTENER_LAYOUT",
+            BUFFER_REMOVED_LISTENER,
+        ),
     ] {
         let r = guest
             .records
@@ -3197,7 +3238,7 @@ fn activity_layout_rs(guest: &atl_bridgegen::ir::ArchView) -> Result<String> {
         let names: Vec<&str> = r.fields.iter().map(|f| f.name.as_str()).collect();
         ensure!(
             names == members,
-            "{record}: members {names:?}, native_activity.rs mirrors {members:?}"
+            "{record}: members {names:?}, the hand shim mirrors {members:?}"
         );
         let at: Vec<String> = std::iter::once(r.size)
             .chain(r.fields.iter().map(|f| f.offset))

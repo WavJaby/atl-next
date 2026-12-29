@@ -2299,6 +2299,11 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
     ("windowProbe", "window 48 32 1"),
     // G6b: the fixture library (DT_NEEDED libmediandk.so) loaded, so the guest found the libmediandk proxy; 1 = C's `f != NULL` for AMediaFormat_new (atl_jni_test.c mediandkLinked)
     ("mediandkLinked", "1"),
+    // atl_jni_test.c mediaProbe: AOSP's WAV extractor over a guest AMediaDataSource yields the PCM, ReadAt filling its buffer by stores and (second thread) by pread; setOnFrameRenderedCallback and both AImageReader listener setters answer AMEDIA_OK (0); the image listener ran for a posted buffer. Red without the bindings: the setReadAt stub aborts the process
+    (
+        "mediaProbe",
+        "media extract 1 1 codec 0 listeners 0 0 image 1",
+    ),
     // aaudio-guest-route (atl_jni_test.c aaudioProbe): the guest's dlopen finds the libaaudio proxy; open, start, stop, close answer AAUDIO_OK (0, AAudio.h); the data callback ran AAUDIO_PROBE_CALLS times through its down shell, never on the caller's thread and with its own stream and user data (bad 0); getFramesWritten covers what the callbacks produced (frames 1). Red before the proxy: "aaudio dlopen null"
     (
         "aaudioProbe",

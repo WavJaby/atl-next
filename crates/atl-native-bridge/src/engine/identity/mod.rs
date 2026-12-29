@@ -699,8 +699,8 @@ impl Down {
             Down::Env => 1,
             Down::Vm => 2,
             Down::Itf(t) => 3 + t as u32,
-            // ILP32 only (QEMU): `identity::down` refuses it before a stub is made
-            Down::Handle(_) => u32::MAX,
+            // QEMU only: `identity::down` refuses Handle before a stub is made, and `Active::down` passes ReadAt as Plain
+            Down::Handle(_) | Down::ReadAt => u32::MAX,
             Down::Activity => ACTIVITY_CODE,
         }
     }

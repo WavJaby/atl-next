@@ -38,6 +38,7 @@
 #include <string.h>
 #include <sys/system_properties.h>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define JNI_CLS "atl/bridge1/testlib/AtlJniTest"
@@ -1169,6 +1170,178 @@ JNI_FN(jint, mediandkLinked)(JNIEnv *env, jclass cls)
 {
     AMediaFormat *(*volatile f)(void) = AMediaFormat_new;
     return f != NULL;
+}
+
+// mediaProbe (libmediandk's callbacks): a WAV of ours behind a guest AMediaDataSource. Resolved by dlsym: the fixture's API 21 variant cannot link them.
+#define MEDIA_FRAMES 4096
+#define MEDIA_WAV_BYTES (44 + 2 * MEDIA_FRAMES)
+typedef ssize_t (*media_read_at_t)(void *, off64_t, void *, size_t);
+typedef struct { void *context; void (*on)(void *, void *); } media_listener_t;
+struct media_source { const uint8_t *wav; int fd; int reads; };
+static struct {
+    void *(*source_new)(void);
+    void (*source_delete)(void *);
+    void (*set_userdata)(void *, void *);
+    void (*set_read_at)(void *, media_read_at_t);
+    void (*set_get_size)(void *, ssize_t (*)(void *));
+    void (*set_available)(void *, ssize_t (*)(void *, off64_t));
+    void (*set_close)(void *, void (*)(void *));
+    void *(*extractor_new)(void);
+    int (*extractor_set_source)(void *, void *);
+    size_t (*track_count)(void *);
+    int (*select_track)(void *, size_t);
+    ssize_t (*read_sample)(void *, uint8_t *, size_t);
+    _Bool (*advance)(void *);
+    int (*extractor_delete)(void *);
+    void *(*decoder)(const char *);
+    int (*set_rendered)(void *, void (*)(void *, void *, int64_t, int64_t), void *);
+    int (*codec_delete)(void *);
+    int (*reader_new)(int32_t, int32_t, int32_t, int32_t, void **);
+    int (*set_image_listener)(void *, media_listener_t *);
+    int (*set_removed_listener)(void *, media_listener_t *);
+    int (*reader_window)(void *, ANativeWindow **);
+    void (*reader_delete)(void *);
+    int (*window_lock)(ANativeWindow *, ANativeWindow_Buffer *, void *);
+    int (*window_post)(ANativeWindow *);
+} g_media;
+static volatile int g_images;
+
+// the whole file's bytes from `offset`, at most `size`; -1 at its end (NdkMediaDataSource.h)
+static size_t media_left(off64_t offset, size_t size)
+{
+    size_t left = offset < MEDIA_WAV_BYTES ? (size_t)(MEDIA_WAV_BYTES - offset) : 0;
+    return left < size ? left : size;
+}
+static ssize_t media_read_copy(void *user, off64_t offset, void *buffer, size_t size)
+{
+    struct media_source *s = user;
+    size_t n = media_left(offset, size);
+    s->reads++;
+    if (n == 0) return -1;
+    memcpy(buffer, s->wav + offset, n);
+    return (ssize_t)n;
+}
+// the same by a syscall into the buffer: it must be memory the kernel sees as the guest's
+static ssize_t media_read_pread(void *user, off64_t offset, void *buffer, size_t size)
+{
+    struct media_source *s = user;
+    size_t n = media_left(offset, size);
+    s->reads++;
+    if (n == 0) return -1;
+    return pread64(s->fd, buffer, n, offset);
+}
+static ssize_t media_size(void *user) { (void)user; return MEDIA_WAV_BYTES; }
+static ssize_t media_available(void *user, off64_t offset) { (void)user; return (ssize_t)(MEDIA_WAV_BYTES - offset); }
+static void media_close(void *user) { (void)user; }
+static void media_rendered(void *codec, void *user, int64_t media_us, int64_t system_ns) { (void)codec; (void)user; (void)media_us; (void)system_ns; }
+static void media_image(void *context, void *reader)
+{
+    (void)reader;
+    if (context == (void *)&g_images) g_images++;
+}
+
+// 1 when an extractor reading through `read_at` yields the WAV's PCM
+static void *media_extract(void *read_at)
+{
+    static const uint8_t header[44] = {
+        'R', 'I', 'F', 'F', (36 + 2 * MEDIA_FRAMES) & 0xff, (36 + 2 * MEDIA_FRAMES) >> 8, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0,
+        'd', 'a', 't', 'a', (2 * MEDIA_FRAMES) & 0xff, (2 * MEDIA_FRAMES) >> 8, 0, 0};
+    uint8_t wav[MEDIA_WAV_BYTES], pcm[2 * MEDIA_FRAMES], sample[4096];
+    memcpy(wav, header, sizeof header);
+    for (int k = 44; k < MEDIA_WAV_BYTES; k++) wav[k] = (uint8_t)(k * 7);
+    struct media_source s = {wav, (int)syscall(__NR_memfd_create, "atl-media", 0), 0};
+    if (s.fd < 0 || write(s.fd, wav, sizeof wav) != (ssize_t)sizeof wav) return 0;
+    void *source = g_media.source_new();
+    g_media.set_userdata(source, &s);
+    g_media.set_read_at(source, (media_read_at_t)read_at);
+    g_media.set_get_size(source, media_size);
+    g_media.set_available(source, media_available);
+    g_media.set_close(source, media_close);
+    void *extractor = g_media.extractor_new();
+    size_t got = 0;
+    int ok = g_media.extractor_set_source(extractor, source) == 0 && g_media.track_count(extractor) == 1 && g_media.select_track(extractor, 0) == 0;
+    while (ok) {
+        ssize_t n = g_media.read_sample(extractor, sample, sizeof sample);
+        if (n < 0) break;
+        ok = got + (size_t)n <= sizeof pcm;
+        if (ok) memcpy(pcm + got, sample, (size_t)n);
+        got += (size_t)n;
+        g_media.advance(extractor);
+    }
+    ok = ok && s.reads > 0 && got == sizeof pcm && memcmp(pcm, wav + 44, sizeof pcm) == 0;
+    g_media.extractor_delete(extractor);
+    g_media.source_delete(source);
+    close(s.fd);
+    return (void *)(uintptr_t)ok;
+}
+
+// AtlJniTest.mediaProbe: "media extract <1: stores> <1: pread, at the same time on a second thread> codec <setOnFrameRenderedCallback> listeners <set image> <set removed> image <1: the listener ran for a posted buffer>"
+JNI_FN(jstring, mediaProbe)(JNIEnv *env, jclass cls)
+{
+    void *media = dlopen("libmediandk.so", RTLD_NOW), *android = dlopen("libandroid.so", RTLD_NOW);
+    if (!media || !android) return (*env)->NewStringUTF(env, "media dlopen null");
+#define MEDIA_SYM(handle, field, name) if (!(*(void **)&g_media.field = dlsym(handle, name))) return (*env)->NewStringUTF(env, "media dlsym " name)
+    MEDIA_SYM(media, source_new, "AMediaDataSource_new");
+    MEDIA_SYM(media, source_delete, "AMediaDataSource_delete");
+    MEDIA_SYM(media, set_userdata, "AMediaDataSource_setUserdata");
+    MEDIA_SYM(media, set_read_at, "AMediaDataSource_setReadAt");
+    MEDIA_SYM(media, set_get_size, "AMediaDataSource_setGetSize");
+    MEDIA_SYM(media, set_available, "AMediaDataSource_setGetAvailableSize");
+    MEDIA_SYM(media, set_close, "AMediaDataSource_setClose");
+    MEDIA_SYM(media, extractor_new, "AMediaExtractor_new");
+    MEDIA_SYM(media, extractor_set_source, "AMediaExtractor_setDataSourceCustom");
+    MEDIA_SYM(media, track_count, "AMediaExtractor_getTrackCount");
+    MEDIA_SYM(media, select_track, "AMediaExtractor_selectTrack");
+    MEDIA_SYM(media, read_sample, "AMediaExtractor_readSampleData");
+    MEDIA_SYM(media, advance, "AMediaExtractor_advance");
+    MEDIA_SYM(media, extractor_delete, "AMediaExtractor_delete");
+    MEDIA_SYM(media, decoder, "AMediaCodec_createDecoderByType");
+    MEDIA_SYM(media, set_rendered, "AMediaCodec_setOnFrameRenderedCallback");
+    MEDIA_SYM(media, codec_delete, "AMediaCodec_delete");
+    MEDIA_SYM(media, reader_new, "AImageReader_new");
+    MEDIA_SYM(media, set_image_listener, "AImageReader_setImageListener");
+    MEDIA_SYM(media, set_removed_listener, "AImageReader_setBufferRemovedListener");
+    MEDIA_SYM(media, reader_window, "AImageReader_getWindow");
+    MEDIA_SYM(media, reader_delete, "AImageReader_delete");
+    MEDIA_SYM(android, window_lock, "ANativeWindow_lock");
+    MEDIA_SYM(android, window_post, "ANativeWindow_unlockAndPost");
+#undef MEDIA_SYM
+    pthread_t second;
+    void *by_pread = 0;
+    if (pthread_create(&second, 0, media_extract, (void *)media_read_pread) != 0) return (*env)->NewStringUTF(env, "media thread");
+    void *by_stores = media_extract((void *)media_read_copy);
+    pthread_join(second, &by_pread);
+
+    int rendered = -1;
+    void *codec = g_media.decoder("audio/raw");
+    if (codec) {
+        rendered = g_media.set_rendered(codec, media_rendered, 0);
+        g_media.codec_delete(codec);
+    }
+
+    int set_image = -1, set_removed = -1;
+    void *reader = 0;
+    g_images = 0;
+    // 0x1 = AIMAGE_FORMAT_RGBA_8888
+    if (g_media.reader_new(16, 16, 0x1, 2, &reader) == 0) {
+        media_listener_t image = {(void *)&g_images, media_image};
+        media_listener_t removed = {0, 0};
+        set_image = g_media.set_image_listener(reader, &image);
+        set_removed = g_media.set_removed_listener(reader, &removed);
+        ANativeWindow *window = 0;
+        ANativeWindow_Buffer buffer;
+        if (g_media.reader_window(reader, &window) == 0 && g_media.window_lock(window, &buffer, 0) == 0) {
+            g_media.window_post(window);
+            // 2 s: the listener runs on the reader's own looper thread
+            for (int k = 0; k < 200 && !g_images; k++) usleep(10000);
+        }
+        g_media.set_image_listener(reader, 0);
+        g_media.reader_delete(reader);
+    }
+    char line[96];
+    snprintf(line, sizeof line, "media extract %d %d codec %d listeners %d %d image %d", (int)(uintptr_t)by_stores, (int)(uintptr_t)by_pread, rendered, set_image, set_removed, g_images > 0);
+    return (*env)->NewStringUTF(env, line);
 }
 
 // aaudio-guest-route: what the AAudio data callback saw; written on libaudioclient's callback thread, read after requestStop returned

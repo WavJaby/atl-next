@@ -501,6 +501,25 @@ const INLINE_STACK: usize = 16;
 /// The host->guest body of down slot `d` (Q6-4): `host` holds the call's argument registers and `host_stack` its stack arguments; the guest call's lanes and stack are placed by the slot's classes ([`place`]), and the guest's answer is returned for the host's result registers.
 fn down_body(d: &DownSlot, host: &mut HostFrame, host_stack: &mut [u64]) -> HostAnswer {
     let rules = super::qemu::arch().rules();
+    // `Down::ReadAt`: the guest's buffer stands in for the host's (the third integer; the fourth is its size)
+    let read = if d.kind == Down::ReadAt {
+        match ReadBuffer::new(host.int[2] as usize, host.int[3] as usize) {
+            Ok(b) => {
+                host.int[2] = b.at as u64;
+                Some(b)
+            }
+            // no window: the host gets the read's error answer (NdkMediaDataSource.h: -1), counted
+            Err(e) => {
+                atl_diag::count(atl_diag::REFUSED, "native-bridge.read-at-buffer", Some(&e));
+                return HostAnswer {
+                    x: u64::MAX,
+                    v: 0.0,
+                };
+            }
+        }
+    } else {
+        None
+    };
     // an ILP32 callback's host object (`Down::Handle`, the host's first integer) -> its handle before placement; a handle issued for this call only is freed when the guest returns
     let scoped = d.kind.host_object(&mut host.int[0]);
     // a 32-bit guest's JNI method: its reference arguments made to fit, while x0 is still the host env
@@ -565,9 +584,37 @@ fn down_body(d: &DownSlot, host: &mut HostFrame, host_stack: &mut [u64]) -> Host
         (a.x0, a.v0)
     };
     let (x, v) = host_result(class, x, v, HOST);
+    if let Some(b) = read {
+        b.finish(x as i64);
+    }
     HostAnswer {
         x,
         v: f64::from_bits(v),
+    }
+}
+
+/// The guest-addressable stand-in for one [`Down::ReadAt`] call's host buffer: its own window block, so reads that run at once never share one, given back when the call returns.
+struct ReadBuffer {
+    host: usize,
+    size: usize,
+    at: usize,
+}
+
+impl ReadBuffer {
+    fn new(host: usize, size: usize) -> Result<Self, String> {
+        let at =
+            super::active().reserve(size.max(1), (libc::PROT_READ | libc::PROT_WRITE) as u32)?;
+        Ok(Self { host, size, at })
+    }
+
+    /// `got`: the guest's answer, which the host gets unchanged, as AOSP does (NdkMediaDataSource.cpp `NdkDataSource::readAt`). Copies `got` bytes, at most `size`; 0 and negative copy nothing.
+    fn finish(self, got: i64) {
+        let n = usize::try_from(got).map_or(0, |n| n.min(self.size));
+        if n > 0 {
+            // SAFETY: `at` holds `size` fresh bytes the guest is done with, `host` is the caller's buffer of `size` bytes (NdkMediaDataSource.h), `n <= size`.
+            unsafe { std::ptr::copy_nonoverlapping(self.at as *const u8, self.host as *mut u8, n) };
+        }
+        super::active().release(self.at, self.size.max(1));
     }
 }
 
@@ -690,7 +737,7 @@ pub(in crate::engine) fn down_params(
         (Down::Env, Some(s)) => (&[Class::Ptr, Class::Ptr], s),
         // an ILP32 callback with a host object first: that object is the shorty's first `L`
         // a NativeActivity's create function too: its arguments are all in the shorty (exports.rs `ACTIVITY_SHORTY`)
-        (Down::Plain | Down::Handle(_) | Down::Activity, Some(s)) => (&[], s),
+        (Down::Plain | Down::Handle(_) | Down::Activity | Down::ReadAt, Some(s)) => (&[], s),
         // an SL callback: the interface first, then the shorty's (sles.rs gives one per callback type)
         (Down::Itf(_), Some(s)) => (&[Class::Ptr], s),
         (kind, shorty) => {
