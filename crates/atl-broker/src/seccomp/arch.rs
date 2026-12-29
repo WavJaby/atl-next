@@ -193,7 +193,7 @@ pub const INSTALLER_SYSCALLS: &[i64] = &[
     libc::SYS_execve,
 ];
 
-/// What the dexopt helper's tree (atl-artd -> art_exec -> dex2oat64 / profman) calls beyond [`INSTALLER_SYSCALLS`] and the newer.rs rows: fork/exec of the programs and their supervision (clone, setpgid, pidfd_open, waitid), art_exec's capability drop (capget, capset), artd's output files (chown, fchmod, fdatasync, flock) and dex2oat's (msync).
+/// What the dexopt helper's tree (atl-artd -> art_exec -> dex2oat64 / profman) calls beyond [`INSTALLER_SYSCALLS`] and the newer.rs rows: fork/exec of the programs and their supervision (clone, setpgid, pidfd_open, waitid), art_exec's capability drop (capget, capset), artd's output files (chown, fchmod, fdatasync, flock) and dex2oat's (msync; pwrite64 for an app image).
 /// x86_64: strace of the helper and its children doing needed, dexopt, merge, rewrite, commit (2026-12-29, glibc 2.41). riscv64: the same names from the generic table (chown -> fchownat), not measured.
 /// socket(2) stays AF_UNIX only. `kill` is not listed: atld cancels by killing the sandbox from outside.
 pub const DEXOPT_SYSCALLS: &[i64] = &[
@@ -209,6 +209,7 @@ pub const DEXOPT_SYSCALLS: &[i64] = &[
     libc::SYS_flock,
     libc::SYS_msync,
     libc::SYS_pidfd_open,
+    libc::SYS_pwrite64,
     libc::SYS_setpgid,
     libc::SYS_waitid,
 ];
