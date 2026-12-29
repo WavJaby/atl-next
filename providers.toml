@@ -72,7 +72,7 @@ reason = "perfetto's heap-profiler client; libart calls it (heap.cc, javaheapsam
 
 ["libartpalette-system"]
 provider = "module:libartpalette_fake"
-reason = "the platform's palette (system/libartpalette, not fetched: ART's hooks into Android's platform -- thread priorities, atrace, ashmem, task profiles), which libartpalette dlopens (its android runtime_libs). ART's own fake palette (art/libartpalette system/palette_fake.cc, stem libartpalette-system) is what Soong's host ART compiles in; shipped as that library until our own palette exists (maintainer 2026-11-02)"
+reason = "the platform's palette (system/libartpalette, not fetched: ART's hooks into Android's platform -- thread priorities, atrace, ashmem, task profiles), which libartpalette dlopens (its android runtime_libs). ART's own fake palette (art/libartpalette system/palette_fake.cc, stem libartpalette-system) is what Soong's host ART compiles in; shipped as that library until our own palette exists (maintainer 2026-11-02). Its thread priorities are AOSP's table and get/set (patch 0013, rung 4: palette_android.cc needs Android-only libraries); the rest stays fake"
 
 # GL: AOSP's libEGL / libGLES* fronts are built from the tree and load libEGL_atl.so (+ libGLESv2_atl.so, the same file, and libGLESv1_CM_atl.so, ANGLE's) as their driver (maintainer O1 R-A 2026-11-04, moved into G1 2026-11-06); only their GL dispatch binding differs.
 ["libEGL"]

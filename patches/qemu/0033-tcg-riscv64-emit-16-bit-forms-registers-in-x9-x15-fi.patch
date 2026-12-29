@@ -1,0 +1,867 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 00:39:40 +0800
+Subject: [PATCH] tcg/riscv64: emit 16-bit forms, registers in x9-x15 first
+
+Translated code is fetch bound on an in-order core, and a third of its
+instructions have a 16-bit form.  The host insn unit becomes 2 bytes; the
+tcg_out_opc_* emitters compress where the host has C.  Patch slots,
+branches, jumps and auipc pairs stay 4 bytes, the slots 4-byte aligned.
+TCG_REG_TMP0 moves to x9 and the guest base to x18; x10 to x15 are
+allocated first.
+
+Upstream-Status: Pending
+Patch-Reason: code emission is inside the translator; no launcher or loader can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND MIT
+ host/include/riscv64/host/cpuinfo.h |   1 +
+ tcg/riscv64/tcg-target-rvc.h.inc    | 210 ++++++++++++++++++++++++++++
+ tcg/riscv64/tcg-target.c.inc        | 190 ++++++++++++++++---------
+ tcg/riscv64/tcg-target.h            |   7 +-
+ util/cpuinfo-riscv.c                |   4 +
+ 5 files changed, 345 insertions(+), 67 deletions(-)
+ create mode 100644 tcg/riscv64/tcg-target-rvc.h.inc
+
+diff --git a/host/include/riscv64/host/cpuinfo.h b/host/include/riscv64/host/cpuinfo.h
+index cc2d30d90b7f091995e5be538fabe7b6f0cd32db..d0c5723d69aff125c0931c052838b91c4a9c9520 100644
+--- a/host/include/riscv64/host/cpuinfo.h
++++ b/host/include/riscv64/host/cpuinfo.h
+@@ -15,6 +15,7 @@
+ #define CPUINFO_ZBKB            (1u << 6)
+ /* The kernel rates a misaligned scalar access as not fast. */
+ #define CPUINFO_SLOW_UNALIGNED  (1u << 7)
++#define CPUINFO_C               (1u << 8)
+ 
+ /* Initialized with a constructor. */
+ extern unsigned cpuinfo;
+diff --git a/tcg/riscv64/tcg-target-rvc.h.inc b/tcg/riscv64/tcg-target-rvc.h.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cdf98e15c8c8ef14e0ca696f1484ce4a48d7f03
+--- /dev/null
++++ b/tcg/riscv64/tcg-target-rvc.h.inc
+@@ -0,0 +1,210 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The 16-bit "C" form of a 32-bit RV64 instruction.
++ *
++ * One function over the instruction word, free of TCG, so a test can hold it
++ * against an assembler.  Jumps and branches are not here: TCG patches them
++ * after emission and counts on their size.
++ */
++
++#include <stdint.h>
++
++/* x8 to x15, the registers of the three-bit fields. */
++static inline int rvc_low(unsigned r)
++{
++    return r >= 8 && r <= 15;
++}
++
++/* Bit @from of @v moved to bit @to. */
++static inline uint32_t rvc_bit(uint32_t v, int from, int to)
++{
++    return ((v >> from) & 1) << to;
++}
++
++/* The 6-bit immediate of the CI and CB formats: bit 5 at 12, 4:0 at 6:2. */
++static inline uint32_t rvc_imm6(int32_t imm)
++{
++    return rvc_bit(imm, 5, 12) | (imm & 0x1f) << 2;
++}
++
++static uint16_t rvc_op_imm(uint32_t insn, unsigned rd, unsigned rs1)
++{
++    int32_t imm = (int32_t)insn >> 20;
++    int fits6 = imm >= -32 && imm < 32;
++    unsigned shamt = imm & 63;
++
++    switch ((insn >> 12) & 7) {
++    case 0: /* addi */
++        if (rd == 0) {
++            return rs1 == 0 && imm == 0 ? 0x0001 : 0;              /* c.nop */
++        }
++        if (rs1 == 0) {
++            return fits6 ? 0x4001 | rd << 7 | rvc_imm6(imm) : 0;   /* c.li */
++        }
++        if (imm == 0) {
++            return 0x8002 | rd << 7 | rs1 << 2;                    /* c.mv */
++        }
++        if (rd == rs1 && fits6) {
++            return 0x0001 | rd << 7 | rvc_imm6(imm);               /* c.addi */
++        }
++        if (rd == 2 && rs1 == 2 && (imm & 15) == 0 &&
++            imm >= -512 && imm < 512) {                            /* c.addi16sp */
++            return 0x6101 | rvc_bit(imm, 9, 12) | rvc_bit(imm, 4, 6) |
++                   rvc_bit(imm, 6, 5) | rvc_bit(imm, 8, 4) |
++                   rvc_bit(imm, 7, 3) | rvc_bit(imm, 5, 2);
++        }
++        if (rs1 == 2 && rvc_low(rd) && imm > 0 && imm < 1024 &&
++            (imm & 3) == 0) {                                      /* c.addi4spn */
++            return 0x0000 | (rd - 8) << 2 | ((imm >> 4) & 3) << 11 |
++                   ((imm >> 6) & 15) << 7 | rvc_bit(imm, 2, 6) |
++                   rvc_bit(imm, 3, 5);
++        }
++        return 0;
++    case 1: /* slli */
++        if ((imm >> 6) == 0 && rd != 0 && rd == rs1 && shamt != 0) {
++            return 0x0002 | rd << 7 | rvc_imm6(shamt);             /* c.slli */
++        }
++        return 0;
++    case 5: /* srli, srai */
++        if ((imm & ~0x43f) == 0 && rd == rs1 && rvc_low(rd) && shamt != 0) {
++            return 0x8001 | (insn >> 30 & 1) << 10 | (rd - 8) << 7 |
++                   rvc_imm6(shamt);
++        }
++        return 0;
++    case 7: /* andi */
++        if (rd == rs1 && rvc_low(rd) && fits6) {
++            return 0x8801 | (rd - 8) << 7 | rvc_imm6(imm);         /* c.andi */
++        }
++        return 0;
++    default:
++        return 0;
++    }
++}
++
++/* c.sub and the like: rd' = rd' op rs2'. */
++static uint16_t rvc_ca(uint16_t base, unsigned rd, unsigned rs1, unsigned rs2,
++                       int commutes)
++{
++    if (commutes && rd == rs2) {
++        rs2 = rs1;
++        rs1 = rd;
++    }
++    if (rd != rs1 || !rvc_low(rd) || !rvc_low(rs2)) {
++        return 0;
++    }
++    return base | (rd - 8) << 7 | (rs2 - 8) << 2;
++}
++
++static uint16_t rvc_op(uint32_t insn, unsigned rd, unsigned rs1, unsigned rs2)
++{
++    switch ((insn >> 25) << 3 | ((insn >> 12) & 7)) {
++    case 0: /* add */
++        if (rd == 0) {
++            return 0;
++        }
++        if (rs1 == 0 || rs2 == 0) {
++            unsigned src = rs1 | rs2;
++            return src ? 0x8002 | rd << 7 | src << 2 : 0;          /* c.mv */
++        }
++        if (rd == rs2) {
++            rs2 = rs1;
++            rs1 = rd;
++        }
++        return rd == rs1 ? 0x9002 | rd << 7 | rs2 << 2 : 0;        /* c.add */
++    case 0x20 << 3:
++        return rvc_ca(0x8c01, rd, rs1, rs2, 0);                    /* c.sub */
++    case 4:
++        return rvc_ca(0x8c21, rd, rs1, rs2, 1);                    /* c.xor */
++    case 6:
++        return rvc_ca(0x8c41, rd, rs1, rs2, 1);                    /* c.or */
++    case 7:
++        return rvc_ca(0x8c61, rd, rs1, rs2, 1);                    /* c.and */
++    default:
++        return 0;
++    }
++}
++
++/* lw, ld, sw, sd with a zero-extended offset scaled by the access size. */
++static uint16_t rvc_mem(int store, int dbl, unsigned data, unsigned base,
++                        int32_t imm)
++{
++    uint16_t quadrant0 = (store ? 0xc000 : 0x4000) | (dbl ? 0x2000 : 0);
++    uint32_t ofs;
++
++    if (imm < 0 || (imm & (dbl ? 7 : 3)) != 0) {
++        return 0;
++    }
++    if (base == 2 && (store || data != 0) && imm < (dbl ? 512 : 256)) {
++        if (store) {                                    /* c.swsp, c.sdsp */
++            ofs = dbl ? (imm & 0x38) << 7 | (imm & 0x1c0) << 1
++                      : (imm & 0x3c) << 7 | (imm & 0xc0) << 1;
++            return quadrant0 | 2 | data << 2 | ofs;
++        }
++        ofs = dbl ? (imm & 0x18) << 2 | (imm & 0x1c0) >> 4
++                  : (imm & 0x1c) << 2 | (imm & 0xc0) >> 4;
++        return quadrant0 | 2 | data << 7 | rvc_bit(imm, 5, 12) | ofs;
++    }
++    if (!rvc_low(base) || !rvc_low(data) || imm >= (dbl ? 256 : 128)) {
++        return 0;
++    }
++    ofs = (imm & 0x38) << 7 |
++          (dbl ? (imm & 0xc0) >> 1 : rvc_bit(imm, 2, 6) | rvc_bit(imm, 6, 5));
++    return quadrant0 | (base - 8) << 7 | (data - 8) << 2 | ofs;
++}
++
++/* The 16-bit form of @insn, or 0 (never an instruction) where it has none. */
++static uint16_t riscv_rvc(uint32_t insn)
++{
++    unsigned rd = (insn >> 7) & 31;
++    unsigned rs1 = (insn >> 15) & 31;
++    unsigned rs2 = (insn >> 20) & 31;
++    unsigned funct3 = (insn >> 12) & 7;
++    int32_t imm;
++
++    switch (insn & 0x7f) {
++    case 0x13:
++        return rvc_op_imm(insn, rd, rs1);
++    case 0x1b: /* addiw */
++        imm = (int32_t)insn >> 20;
++        if (funct3 == 0 && rd != 0 && (rd == rs1 || rs1 == 0) && imm >= -32 && imm < 32) {
++            /* c.addiw; from x0 it is c.li */
++            return (rs1 ? 0x2001 : 0x4001) | rd << 7 | rvc_imm6(imm);
++        }
++        return 0;
++    case 0x37: /* lui */
++        imm = (int32_t)insn >> 12;
++        if (rd != 0 && rd != 2 && imm != 0 && imm >= -32 && imm < 32) {
++            return 0x6001 | rd << 7 | rvc_imm6(imm);
++        }
++        return 0;
++    case 0x33:
++        return rvc_op(insn, rd, rs1, rs2);
++    case 0x3b:
++        switch ((insn >> 25) << 3 | funct3) {
++        case 0:
++            return rvc_ca(0x9c21, rd, rs1, rs2, 1);                /* c.addw */
++        case 0x20 << 3:
++            return rvc_ca(0x9c01, rd, rs1, rs2, 0);                /* c.subw */
++        default:
++            return 0;
++        }
++    case 0x03:
++        if (funct3 != 2 && funct3 != 3) {
++            return 0;
++        }
++        return rvc_mem(0, funct3 == 3, rd, rs1, (int32_t)insn >> 20);
++    case 0x23:
++        if (funct3 != 2 && funct3 != 3) {
++            return 0;
++        }
++        imm = ((int32_t)insn >> 25) * 32 + rd;
++        return rvc_mem(1, funct3 == 3, rs2, rs1, imm);
++    case 0x67: /* jalr rd, 0(rs1) */
++        if (funct3 != 0 || (insn >> 20) != 0 || rs1 == 0 || rd > 1) {
++            return 0;
++        }
++        return (rd ? 0x9002 : 0x8002) | rs1 << 7;                  /* c.jr, c.jalr */
++    default:
++        return 0;
++    }
++}
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 91fa32f01730083a539db052cb8e9856c24a4d5c..66bb78f832332640f9c7f699b20580a01c83d19a 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include <sys/cachectl.h>
++#include "tcg-target-rvc.h.inc"
+ 
+ /* Used for function call generation. */
+ #define TCG_REG_CALL_STACK              TCG_REG_SP
+@@ -52,9 +53,19 @@ static const char * const tcg_target_reg_names[TCG_TARGET_NB_REGS] = {
+ #endif
+ 
+ static const int tcg_target_reg_alloc_order[] = {
++    /*
++     * x10 to x15 first: the 16-bit forms name x8 to x15 only.  A value that
++     * lives across a call still prefers a call saved register.
++     */
++    TCG_REG_A5,
++    TCG_REG_A4,
++    TCG_REG_A3,
++    TCG_REG_A2,
++    TCG_REG_A1,
++    TCG_REG_A0,
++
+     /* Call saved registers */
+-    /* TCG_REG_S0 reserved for TCG_AREG0 */
+-    TCG_REG_S1,
++    /* TCG_REG_S0 reserved for TCG_AREG0, TCG_REG_S1 for TCG_REG_TMP0 */
+     TCG_REG_S2,
+     TCG_REG_S3,
+     TCG_REG_S4,
+@@ -75,13 +86,7 @@ static const int tcg_target_reg_alloc_order[] = {
+     TCG_REG_T5,
+     TCG_REG_T6,
+ 
+-    /* Argument registers */
+-    TCG_REG_A0,
+-    TCG_REG_A1,
+-    TCG_REG_A2,
+-    TCG_REG_A3,
+-    TCG_REG_A4,
+-    TCG_REG_A5,
++    /* Argument registers not in the 16-bit range */
+     TCG_REG_A6,
+     TCG_REG_A7,
+ 
+@@ -484,20 +489,20 @@ static bool tcg_target_const_match(int64_t val, int ct,
+ 
+ /* Type-R */
+ 
+-static tcg_insn_unit encode_r(RISCVInsn opc, TCGReg rd, TCGReg rs1, TCGReg rs2)
++static uint32_t encode_r(RISCVInsn opc, TCGReg rd, TCGReg rs1, TCGReg rs2)
+ {
+     return opc | (rd & 0x1f) << 7 | (rs1 & 0x1f) << 15 | (rs2 & 0x1f) << 20;
+ }
+ 
+ /* Type-I */
+ 
+-static tcg_insn_unit encode_imm12(tcg_target_long imm)
++static uint32_t encode_imm12(tcg_target_long imm)
+ {
+     tcg_debug_assert(imm == sextract32(imm, 0, 12));
+     return (imm & 0xfff) << 20;
+ }
+ 
+-static tcg_insn_unit encode_i(RISCVInsn opc, TCGReg rd,
++static uint32_t encode_i(RISCVInsn opc, TCGReg rd,
+                               TCGReg rs1, tcg_target_long imm)
+ {
+     return opc | (rd & 0x1f) << 7 | (rs1 & 0x1f) << 15 | encode_imm12(imm);
+@@ -505,9 +510,9 @@ static tcg_insn_unit encode_i(RISCVInsn opc, TCGReg rd,
+ 
+ /* Type-S */
+ 
+-static tcg_insn_unit encode_simm12(tcg_target_long imm)
++static uint32_t encode_simm12(tcg_target_long imm)
+ {
+-    tcg_insn_unit ret = 0;
++    uint32_t ret = 0;
+ 
+     tcg_debug_assert(imm == sextract32(imm, 0, 12));
+     ret |= (imm & 0xFE0) << 20;
+@@ -516,7 +521,7 @@ static tcg_insn_unit encode_simm12(tcg_target_long imm)
+     return ret;
+ }
+ 
+-static tcg_insn_unit encode_s(RISCVInsn opc, TCGReg rs1,
++static uint32_t encode_s(RISCVInsn opc, TCGReg rs1,
+                               TCGReg rs2, tcg_target_long imm)
+ {
+     return opc | (rs1 & 0x1f) << 15 | (rs2 & 0x1f) << 20 | encode_simm12(imm);
+@@ -524,7 +529,7 @@ static tcg_insn_unit encode_s(RISCVInsn opc, TCGReg rs1,
+ 
+ /* Type-B */
+ 
+-static bool encode_bimm12(tcg_insn_unit *insn, tcg_target_long imm)
++static bool encode_bimm12(uint32_t *insn, tcg_target_long imm)
+ {
+     /* The 13-bit immediate is stored in 12 bits, with bit 0 zero. */
+     if ((imm & 1) == 0 && imm == sextract32(imm, 0, 13)) {
+@@ -537,10 +542,10 @@ static bool encode_bimm12(tcg_insn_unit *insn, tcg_target_long imm)
+     return false;
+ }
+ 
+-static tcg_insn_unit encode_b(RISCVInsn opc, TCGReg rs1,
++static uint32_t encode_b(RISCVInsn opc, TCGReg rs1,
+                               TCGReg rs2, tcg_target_long imm)
+ {
+-    tcg_insn_unit insn = opc | (rs1 & 0x1f) << 15 | (rs2 & 0x1f) << 20;
++    uint32_t insn = opc | (rs1 & 0x1f) << 15 | (rs2 & 0x1f) << 20;
+     bool ok = encode_bimm12(&insn, imm);
+     tcg_debug_assert(ok);
+     return insn;
+@@ -548,20 +553,20 @@ static tcg_insn_unit encode_b(RISCVInsn opc, TCGReg rs1,
+ 
+ /* Type-U */
+ 
+-static tcg_insn_unit encode_uimm20(tcg_target_long imm)
++static uint32_t encode_uimm20(tcg_target_long imm)
+ {
+     tcg_debug_assert(imm == (int32_t)imm && (imm & 0xfff) == 0);
+     return imm & 0xfffff000u;
+ }
+ 
+-static tcg_insn_unit encode_u(RISCVInsn opc, TCGReg rd, tcg_target_long imm)
++static uint32_t encode_u(RISCVInsn opc, TCGReg rd, tcg_target_long imm)
+ {
+     return opc | (rd & 0x1f) << 7 | encode_uimm20(imm);
+ }
+ 
+ /* Type-J */
+ 
+-static bool encode_jimm20(tcg_insn_unit *insn, tcg_target_long imm)
++static bool encode_jimm20(uint32_t *insn, tcg_target_long imm)
+ {
+     /* The 21-bit immediate is stored in 20 bits, with bit 0 zero. */
+     if ((imm & 1) == 0 && imm == sextract32(imm, 0, 21)) {
+@@ -574,9 +579,9 @@ static bool encode_jimm20(tcg_insn_unit *insn, tcg_target_long imm)
+     return false;
+ }
+ 
+-static tcg_insn_unit encode_j(RISCVInsn opc, TCGReg rd, tcg_target_long imm)
++static uint32_t encode_j(RISCVInsn opc, TCGReg rd, tcg_target_long imm)
+ {
+-    tcg_insn_unit insn = opc | (rd & 0x1f) << 7;
++    uint32_t insn = opc | (rd & 0x1f) << 7;
+     bool ok = encode_jimm20(&insn, imm);
+     tcg_debug_assert(ok);
+     return insn;
+@@ -584,7 +589,7 @@ static tcg_insn_unit encode_j(RISCVInsn opc, TCGReg rd, tcg_target_long imm)
+ 
+ /* Type-OPIVI */
+ 
+-static tcg_insn_unit encode_vi_raw(RISCVInsn opc, TCGReg rd, unsigned imm5,
++static uint32_t encode_vi_raw(RISCVInsn opc, TCGReg rd, unsigned imm5,
+                                    TCGReg vs2, bool vm)
+ {
+     return opc | (rd & 0x1f) << 7 | (imm5 & 0x1f) << 15 |
+@@ -592,7 +597,7 @@ static tcg_insn_unit encode_vi_raw(RISCVInsn opc, TCGReg rd, unsigned imm5,
+ }
+ 
+ /* OPIVI with a signed immediate (simm5). */
+-static tcg_insn_unit encode_vi(RISCVInsn opc, TCGReg rd, tcg_target_long imm,
++static uint32_t encode_vi(RISCVInsn opc, TCGReg rd, tcg_target_long imm,
+                                TCGReg vs2, bool vm)
+ {
+     tcg_debug_assert(imm == sextract32(imm, 0, 5));
+@@ -600,7 +605,7 @@ static tcg_insn_unit encode_vi(RISCVInsn opc, TCGReg rd, tcg_target_long imm,
+ }
+ 
+ /* OPIVI with an unsigned immediate (uimm5) */
+-static tcg_insn_unit encode_vi_u(RISCVInsn opc, TCGReg rd, unsigned imm,
++static uint32_t encode_vi_u(RISCVInsn opc, TCGReg rd, unsigned imm,
+                                  TCGReg vs2, bool vm)
+ {
+     tcg_debug_assert(imm == extract32(imm, 0, 5));
+@@ -609,7 +614,7 @@ static tcg_insn_unit encode_vi_u(RISCVInsn opc, TCGReg rd, unsigned imm,
+ 
+ /* Type-OPIVV/OPMVV/OPIVX/OPMVX, Vector load and store */
+ 
+-static tcg_insn_unit encode_v(RISCVInsn opc, TCGReg d, TCGReg s1,
++static uint32_t encode_v(RISCVInsn opc, TCGReg d, TCGReg s1,
+                               TCGReg s2, bool vm)
+ {
+     return opc | (d & 0x1f) << 7 | (s1 & 0x1f) << 15 |
+@@ -623,13 +628,13 @@ static uint32_t encode_vtype(bool vta, bool vma, MemOp vsew, RISCVVlmul vlmul)
+     return vma << 7 | vta << 6 | vsew << 3 | vlmul;
+ }
+ 
+-static tcg_insn_unit encode_vset(RISCVInsn opc, TCGReg rd,
++static uint32_t encode_vset(RISCVInsn opc, TCGReg rd,
+                                  TCGArg rs1, uint32_t vtype)
+ {
+     return opc | (rd & 0x1f) << 7 | (rs1 & 0x1f) << 15 | (vtype & 0x7ff) << 20;
+ }
+ 
+-static tcg_insn_unit encode_vseti(RISCVInsn opc, TCGReg rd,
++static uint32_t encode_vseti(RISCVInsn opc, TCGReg rd,
+                                   uint32_t uimm, uint32_t vtype)
+ {
+     return opc | (rd & 0x1f) << 7 | (uimm & 0x1f) << 15 | (vtype & 0x3ff) << 20;
+@@ -639,22 +644,38 @@ static tcg_insn_unit encode_vseti(RISCVInsn opc, TCGReg rd,
+  * RISC-V instruction emitters
+  */
+ 
++/*
++ * In its 16-bit form where the host has C and the instruction has one.  For
++ * an instruction that is patched later, or whose size something counts, use
++ * tcg_out32: branches, jumps and both halves of an auipc pair.
++ */
++static void tcg_out_insn(TCGContext *s, uint32_t insn)
++{
++    uint16_t c = cpuinfo & CPUINFO_C ? riscv_rvc(insn) : 0;
++
++    if (c) {
++        tcg_out16(s, c);
++    } else {
++        tcg_out32(s, insn);
++    }
++}
++
+ static void tcg_out_opc_reg(TCGContext *s, RISCVInsn opc,
+                             TCGReg rd, TCGReg rs1, TCGReg rs2)
+ {
+-    tcg_out32(s, encode_r(opc, rd, rs1, rs2));
++    tcg_out_insn(s, encode_r(opc, rd, rs1, rs2));
+ }
+ 
+ static void tcg_out_opc_imm(TCGContext *s, RISCVInsn opc,
+                             TCGReg rd, TCGReg rs1, tcg_target_long imm)
+ {
+-    tcg_out32(s, encode_i(opc, rd, rs1, imm));
++    tcg_out_insn(s, encode_i(opc, rd, rs1, imm));
+ }
+ 
+ static void tcg_out_opc_store(TCGContext *s, RISCVInsn opc,
+                               TCGReg rs1, TCGReg rs2, tcg_target_long imm)
+ {
+-    tcg_out32(s, encode_s(opc, rs1, rs2, imm));
++    tcg_out_insn(s, encode_s(opc, rs1, rs2, imm));
+ }
+ 
+ static void tcg_out_opc_branch(TCGContext *s, RISCVInsn opc,
+@@ -666,7 +687,8 @@ static void tcg_out_opc_branch(TCGContext *s, RISCVInsn opc,
+ static void tcg_out_opc_upper(TCGContext *s, RISCVInsn opc,
+                               TCGReg rd, tcg_target_long imm)
+ {
+-    tcg_out32(s, encode_u(opc, rd, imm));
++    /* An auipc stays 4 bytes: C has no form of it. */
++    tcg_out_insn(s, encode_u(opc, rd, imm));
+ }
+ 
+ static void tcg_out_opc_jump(TCGContext *s, RISCVInsn opc,
+@@ -675,11 +697,18 @@ static void tcg_out_opc_jump(TCGContext *s, RISCVInsn opc,
+     tcg_out32(s, encode_j(opc, rd, imm));
+ }
+ 
++/* Units in a 4-byte instruction. */
++#define INSN32_UNITS  (4 / TCG_TARGET_INSN_UNIT_SIZE)
++#define OPC_C_NOP     0x0001
++
+ static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
+ {
+     int i;
+-    for (i = 0; i < count; ++i) {
+-        p[i] = OPC_NOP;
++    for (i = 0; i + INSN32_UNITS <= count; i += INSN32_UNITS) {
++        stl_he_p(p + i, OPC_NOP);
++    }
++    if (i < count) {
++        p[i] = OPC_C_NOP;
+     }
+ }
+ 
+@@ -691,18 +720,26 @@ static bool reloc_bimm12(tcg_insn_unit *src_rw, const tcg_insn_unit *target)
+ {
+     const tcg_insn_unit *src_rx = tcg_splitwx_to_rx(src_rw);
+     intptr_t offset = (intptr_t)target - (intptr_t)src_rx;
++    uint32_t insn = ldl_he_p(src_rw);
++    bool ok;
+ 
+     tcg_debug_assert((offset & 1) == 0);
+-    return encode_bimm12(src_rw, offset);
++    ok = encode_bimm12(&insn, offset);
++    stl_he_p(src_rw, insn);
++    return ok;
+ }
+ 
+ static bool reloc_jimm20(tcg_insn_unit *src_rw, const tcg_insn_unit *target)
+ {
+     const tcg_insn_unit *src_rx = tcg_splitwx_to_rx(src_rw);
+     intptr_t offset = (intptr_t)target - (intptr_t)src_rx;
++    uint32_t insn = ldl_he_p(src_rw);
++    bool ok;
+ 
+     tcg_debug_assert((offset & 1) == 0);
+-    return encode_jimm20(src_rw, offset);
++    ok = encode_jimm20(&insn, offset);
++    stl_he_p(src_rw, insn);
++    return ok;
+ }
+ 
+ static bool split_auipc_offset(tcg_insn_unit *src_rw, intptr_t target,
+@@ -727,8 +764,9 @@ static bool reloc_call(tcg_insn_unit *src_rw, const tcg_insn_unit *target)
+     int32_t lo, hi;
+ 
+     if (split_auipc_offset(src_rw, (intptr_t)target, &hi, &lo)) {
+-        src_rw[0] |= encode_uimm20(hi);
+-        src_rw[1] |= encode_imm12(lo);
++        stl_he_p(src_rw, ldl_he_p(src_rw) | encode_uimm20(hi));
++        stl_he_p(src_rw + INSN32_UNITS,
++                 ldl_he_p(src_rw + INSN32_UNITS) | encode_imm12(lo));
+         return true;
+     }
+ 
+@@ -906,7 +944,7 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
+ 
+     if (split_auipc_offset(s->code_ptr, val, &hi, &lo)) {
+         tcg_out_opc_upper(s, OPC_AUIPC, rd, hi);
+-        tcg_out_opc_imm(s, OPC_ADDI, rd, rd, lo);
++        tcg_out32(s, encode_i(OPC_ADDI, rd, rd, lo));
+         return;
+     }
+ 
+@@ -939,7 +977,7 @@ static void tcg_out_movi(TCGContext *s, TCGType type, TCGReg rd,
+     /* Drop into the constant pool.  */
+     new_pool_label(s, val, R_RISCV_CALL, s->code_ptr, 0);
+     tcg_out_opc_upper(s, OPC_AUIPC, rd, 0);
+-    tcg_out_opc_imm(s, OPC_LD, rd, rd, 0);
++    tcg_out32(s, encode_i(OPC_LD, rd, rd, 0));
+ }
+ 
+ static bool tcg_out_xchg(TCGContext *s, TCGType type, TCGReg r1, TCGReg r2)
+@@ -1025,6 +1063,8 @@ static void tcg_out_ldst(TCGContext *s, RISCVInsn opc, TCGReg data,
+                          TCGReg addr, intptr_t offset)
+ {
+     int32_t lo = sextract32(offset, 0, 12);
++    /* The low half of an auipc pair stays 4 bytes: see tcg_out_insn. */
++    bool pair = false;
+ 
+     if (offset != lo) {
+         int32_t hi;
+@@ -1032,6 +1072,7 @@ static void tcg_out_ldst(TCGContext *s, RISCVInsn opc, TCGReg data,
+         if (addr == TCG_REG_ZERO &&
+             split_auipc_offset(s->code_ptr, offset, &hi, &lo)) {
+             tcg_out_opc_upper(s, OPC_AUIPC, TCG_REG_TMP2, hi);
++            pair = true;
+         } else {
+             tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_TMP2, offset - lo);
+             if (addr != TCG_REG_ZERO) {
+@@ -1046,7 +1087,11 @@ static void tcg_out_ldst(TCGContext *s, RISCVInsn opc, TCGReg data,
+     case OPC_SH:
+     case OPC_SW:
+     case OPC_SD:
+-        tcg_out_opc_store(s, opc, addr, data, lo);
++        if (pair) {
++            tcg_out32(s, encode_s(opc, addr, data, lo));
++        } else {
++            tcg_out_opc_store(s, opc, addr, data, lo);
++        }
+         break;
+     case OPC_LB:
+     case OPC_LBU:
+@@ -1055,7 +1100,11 @@ static void tcg_out_ldst(TCGContext *s, RISCVInsn opc, TCGReg data,
+     case OPC_LW:
+     case OPC_LWU:
+     case OPC_LD:
+-        tcg_out_opc_imm(s, opc, data, addr, lo);
++        if (pair) {
++            tcg_out32(s, encode_i(opc, data, addr, lo));
++        } else {
++            tcg_out_opc_imm(s, opc, data, addr, lo);
++        }
+         break;
+     default:
+         g_assert_not_reached();
+@@ -1224,7 +1273,7 @@ static void tcg_out_label_ptr(TCGContext *s, TCGReg ret, TCGLabel *l)
+     /* R_RISCV_CALL fits: addi has its immediate where jalr has it. */
+     tcg_out_reloc(s, s->code_ptr, R_RISCV_CALL, l, 0);
+     tcg_out_opc_upper(s, OPC_AUIPC, ret, 0);
+-    tcg_out_opc_imm(s, OPC_ADDI, ret, ret, 0);
++    tcg_out32(s, encode_i(OPC_ADDI, ret, ret, 0));
+ }
+ 
+ static const struct {
+@@ -1513,22 +1562,26 @@ static void tcg_out_movcond_br1(TCGContext *s, TCGCond cond, TCGReg ret,
+                                 int val, bool c_val)
+ {
+     RISCVInsn op;
+-    int disp = 8;
++    tcg_insn_unit *branch;
++    bool ok;
+ 
+     tcg_debug_assert((unsigned)cond < ARRAY_SIZE(tcg_brcond_to_riscv));
+     op = tcg_brcond_to_riscv[cond].op;
+     tcg_debug_assert(op != 0);
+ 
++    branch = s->code_ptr;
+     if (tcg_brcond_to_riscv[cond].swap) {
+-        tcg_out_opc_branch(s, op, cmp2, cmp1, disp);
++        tcg_out_opc_branch(s, op, cmp2, cmp1, 0);
+     } else {
+-        tcg_out_opc_branch(s, op, cmp1, cmp2, disp);
++        tcg_out_opc_branch(s, op, cmp1, cmp2, 0);
+     }
+     if (c_val) {
+         tcg_out_opc_imm(s, OPC_ADDI, ret, TCG_REG_ZERO, val);
+     } else {
+         tcg_out_opc_imm(s, OPC_ADDI, ret, val, 0);
+     }
++    ok = reloc_bimm12(branch, tcg_splitwx_to_rx(s->code_ptr));
++    tcg_debug_assert(ok);
+ }
+ 
+ static void tcg_out_movcond_br2(TCGContext *s, TCGCond cond, TCGReg ret,
+@@ -1674,7 +1727,7 @@ static void tcg_out_call_int(TCGContext *s, const tcg_insn_unit *arg, bool tail)
+ {
+     TCGReg link = tail ? TCG_REG_ZERO : TCG_REG_RA;
+     ptrdiff_t offset = tcg_pcrel_diff(s, arg);
+-    tcg_insn_unit insn = encode_j(OPC_JAL, link, 0);
++    uint32_t insn = encode_j(OPC_JAL, link, 0);
+     int32_t lo, hi;
+ 
+     init_setting_vtype(s);
+@@ -1694,7 +1747,7 @@ static void tcg_out_call_int(TCGContext *s, const tcg_insn_unit *arg, bool tail)
+         lo = sextract32((intptr_t)arg, 0, 12);
+         tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_TMP0, (intptr_t)arg - lo);
+     }
+-    tcg_out_opc_imm(s, OPC_JALR, link, TCG_REG_TMP0, lo);
++    tcg_out32(s, encode_i(OPC_JALR, link, TCG_REG_TMP0, lo));
+ }
+ 
+ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *arg,
+@@ -1705,7 +1758,7 @@ static void tcg_out_call(TCGContext *s, const tcg_insn_unit *arg,
+ 
+ static void tcg_out_mb(TCGContext *s, unsigned a0)
+ {
+-    tcg_insn_unit insn = OPC_FENCE;
++    uint32_t insn = OPC_FENCE;
+ 
+     if (a0 & TCG_MO_LD_LD) {
+         insn |= 0x02200000;
+@@ -1729,7 +1782,7 @@ static void tcg_out_mb(TCGContext *s, unsigned a0)
+ static void tcg_out_goto(TCGContext *s, const tcg_insn_unit *target)
+ {
+     tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
+-    bool ok = reloc_jimm20(s->code_ptr - 1, target);
++    bool ok = reloc_jimm20(s->code_ptr - INSN32_UNITS, target);
+     tcg_debug_assert(ok);
+ }
+ 
+@@ -2005,7 +2058,7 @@ static void tcg_out_fp_recheck_mul(TCGContext *s)
+ static bool tcg_out_fp_jump(TCGContext *s, const tcg_insn_unit *target)
+ {
+     tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
+-    return reloc_jimm20(s->code_ptr - 1, target);
++    return reloc_jimm20(s->code_ptr - INSN32_UNITS, target);
+ }
+ 
+ /*
+@@ -2151,6 +2204,8 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+     bool from_int = kind == TCG_FP_FROM_INT;
+     int i, n = op & TCG_FP_LANES4 ? 4 : 2;
+     intptr_t dofs = ofs[0], aofs = ofs[1], bofs = ofs[2];
++    tcg_insn_unit *over;
++    bool ok;
+ 
+     /* The V registers are within the 12-bit offset of env: see cpu.h. */
+     tcg_debug_assert(dofs + 15 < 2048 && aofs + 15 < 2048 && bofs + 15 < 2048);
+@@ -2184,9 +2239,12 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+     /* The state too: the host operations above have no effect on the guest. */
+     tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, slow);
+     /* Inverted over a jump: a long block stays in range of its slow paths. */
+-    tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 8);
++    over = s->code_ptr;
++    tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
+     l->guard_ptr = s->code_ptr;
+     tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
++    ok = reloc_bimm12(over, tcg_splitwx_to_rx(s->code_ptr));
++    tcg_debug_assert(ok);
+ 
+     l->store = tcg_splitwx_to_rx(s->code_ptr);
+     for (i = 0; i < n; i++) {
+@@ -2293,7 +2351,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+         tcg_out_opc_reg(s, src64 ? OPC_FMV_X_D : OPC_FMV_X_W,
+                         TCG_REG_TMP0, FP2_A, 0);
+         tcg_out_opc_branch(s, OPC_BGE, TCG_REG_TMP0, TCG_REG_ZERO, 0);
+-        if (!reloc_bimm12(s->code_ptr - 1, l->raddr) ||
++        if (!reloc_bimm12(s->code_ptr - INSN32_UNITS, l->raddr) ||
+             !reloc_bimm12(to_call, tcg_splitwx_to_rx(s->code_ptr))) {
+             return false;
+         }
+@@ -2303,7 +2361,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+         tcg_out_opc_reg(s, OPC_FMV_X_D, TCG_REG_TMP0, FP2_A, 0);
+         tcg_out_opc_imm(s, OPC_SLLI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
+         tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
+-        if (!reloc_bimm12(s->code_ptr - 1, l->raddr)) {
++        if (!reloc_bimm12(s->code_ptr - INSN32_UNITS, l->raddr)) {
+             return false;
+         }
+     }
+@@ -2321,7 +2379,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+         tcg_out_opc_reg(s, OPC_MUL, TCG_REG_TMP1, TCG_REG_TMP1, TCG_REG_TMP2);
+         tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, TCG_REG_TMP1);
+         tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
+-        if (!reloc_bimm12(s->code_ptr - 1, l->raddr)) {
++        if (!reloc_bimm12(s->code_ptr - INSN32_UNITS, l->raddr)) {
+             return false;
+         }
+     }
+@@ -2654,6 +2712,10 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+     init_setting_vtype(s);
+ 
+     if (!(which & TCG_TARGET_COLD_GOTO_TB)) {
++        /* The patched slots are 4-byte aligned: one atomic store each. */
++        if ((uintptr_t)s->code_ptr & 2) {
++            tcg_out16(s, OPC_C_NOP);
++        }
+         set_jmp_insn_offset(s, which);
+         tcg_out32(s, OPC_JAL);
+         tcg_out32(s, OPC_JAL);
+@@ -2664,7 +2726,7 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+     far = s->code_ptr;
+     tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_TMP0, TCG_REG_ZERO,
+                get_jmp_target_addr(s, which));
+-    tcg_out_opc_imm(s, OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, 0);
++    tcg_out32(s, encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, 0));
+     tcg_debug_assert(tcg_ptr_byte_diff(s->code_ptr, far) == GOTO_TB_FAR_SIZE);
+     set_jmp_reset_offset(s, which);
+ 
+@@ -2673,9 +2735,9 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
+      * tb_reset_jump stores the same insn again and does not flush.
+      */
+     site = s->code_buf + s->gen_tb->jmp_insn_offset[which] / sizeof(*site);
+-    ok = reloc_jimm20(&site[0], tcg_splitwx_to_rx(s->code_ptr));
++    ok = reloc_jimm20(site, tcg_splitwx_to_rx(s->code_ptr));
+     tcg_debug_assert(ok);
+-    ok = reloc_jimm20(&site[1], tcg_splitwx_to_rx(s->code_ptr));
++    ok = reloc_jimm20(site + INSN32_UNITS, tcg_splitwx_to_rx(s->code_ptr));
+     tcg_debug_assert(ok);
+ }
+ 
+@@ -2693,16 +2755,16 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw)
+ {
+     uintptr_t addr = tb->jmp_target_addr[n];
+-    tcg_insn_unit *site = (tcg_insn_unit *)jmp_rw;
+-    tcg_insn_unit insn = OPC_JAL; /* rd = TCG_REG_ZERO */
++    uint32_t *site = (uint32_t *)jmp_rw;
++    uint32_t insn = OPC_JAL; /* rd = TCG_REG_ZERO */
+ 
+     /* See tcg_out_goto_tb.  Calls for one site are serialized. */
+     if (!encode_jimm20(&insn, addr - jmp_rx)) {
+-        tcg_insn_unit old = qatomic_read(&site[1]);
+-        tcg_insn_unit jalr = 0;
++        uint32_t old = qatomic_read(&site[1]);
++        uint32_t jalr = 0;
+         int32_t hi = 0, lo;
+ 
+-        if (split_auipc_offset(site, addr, &hi, &lo)) {
++        if (split_auipc_offset((tcg_insn_unit *)site, addr, &hi, &lo)) {
+             jalr = encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, lo);
+             if ((old & 0x7f) == OPC_JAL) {
+                 qatomic_set(&site[1], jalr);
+diff --git a/tcg/riscv64/tcg-target.h b/tcg/riscv64/tcg-target.h
+index 8ee5a341cd65a067e130907f52f413c68846aac5..01146c78bc2a2ecfe5d31eb6c682490d56c28769 100644
+--- a/tcg/riscv64/tcg-target.h
++++ b/tcg/riscv64/tcg-target.h
+@@ -25,7 +25,7 @@
+ #ifndef RISCV_TCG_TARGET_H
+ #define RISCV_TCG_TARGET_H
+ 
+-#define TCG_TARGET_INSN_UNIT_SIZE 4
++#define TCG_TARGET_INSN_UNIT_SIZE 2
+ #define TCG_TARGET_NB_REGS 64
+ #define TCG_TARGET_DEFERRED_JMP_FLUSH 1
+ #define TCG_TARGET_RET_STACK 1
+@@ -53,8 +53,9 @@ typedef enum {
+ 
+     /* aliases */
+     TCG_AREG0          = TCG_REG_S0,
+-    TCG_GUEST_BASE_REG = TCG_REG_S1,
+-    TCG_REG_TMP0       = TCG_REG_T6,
++    TCG_GUEST_BASE_REG = TCG_REG_S2,
++    /* In x8 to x15, for 16-bit forms, and no argument register. */
++    TCG_REG_TMP0       = TCG_REG_S1,
+     TCG_REG_TMP1       = TCG_REG_T5,
+     TCG_REG_TMP2       = TCG_REG_T4,
+ } TCGReg;
+diff --git a/util/cpuinfo-riscv.c b/util/cpuinfo-riscv.c
+index 1a40d961b2e71c60ac8e84abd5ee3b317fbd0746..a427559359a770ada15a946f79142e676fef2399 100644
+--- a/util/cpuinfo-riscv.c
++++ b/util/cpuinfo-riscv.c
+@@ -45,6 +45,9 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
+     }
+ 
+     /* Test for compile-time settings. */
++#if defined(__riscv_compressed)
++    info |= CPUINFO_C;
++#endif
+ #if defined(__riscv_arch_test) && defined(__riscv_zba)
+     info |= CPUINFO_ZBA;
+ #endif
+@@ -87,6 +90,7 @@ unsigned __attribute__((constructor)) cpuinfo_init(void)
+ #endif
+             /* For rv64, V is Zve64d, a superset of Zve64x. */
+             info |= pair.value & RISCV_HWPROBE_IMA_V ? CPUINFO_ZVE64X : 0;
++            info |= pair.value & RISCV_HWPROBE_IMA_C ? CPUINFO_C : 0;
+ #ifdef RISCV_HWPROBE_EXT_ZVE64X
+             info |= pair.value & RISCV_HWPROBE_EXT_ZVE64X ? CPUINFO_ZVE64X : 0;
+ #endif

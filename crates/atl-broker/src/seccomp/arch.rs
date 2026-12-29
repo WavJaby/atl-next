@@ -93,7 +93,9 @@ const SYS_RISCV_FLUSH_ICACHE: i64 = 244 + 15;
 ///    Rare (inferred): the reader spins its 10 000 only while the slot's writer is descheduled mid-update; CPU contention makes that likelier. The census and the kill-mode gate runs never reached it. No cfg: libc gives the number per arch (riscv64 not measured).
 /// 6. Dist tree run (2026-12-16, x86_64, glibc 2.41): the extracted tree's atl-installer has RUNPATH `$ORIGIN/../art/lib64` (dist rewrites the build dir's absolute one), and ld.so resolves `$ORIGIN` at exec, under this filter, with `readlinkat(AT_FDCWD, "/proc/self/exe")` (strace of the binary; kernel audit syscall=267, SIGSYS). x86_64 had only readlink (89); readlinkat is now listed on both arches. The build dir's absolute RUNPATH never reached it.
 ///
-/// The measurement gave 68 numbers (items 1-4), 69 with item 5, 70 on x86_64 with item 6; four of them (clone3, set_robust_list, rseq, membarrier) are newer.rs rows, which add statx and faccessat2 as Allow. socket(2) is absent from it: seccomp.rs allows it for AF_UNIX only. setpriority(2) is measured (ART's thread priorities); no EACCES from it reached the gate's stderr.
+/// 7. Installer runs after the palette's real priorities (ART Thread::SetNativePriority -> PaletteSchedSetPriority reads the nice before it writes): getpriority (141) killed the installer, named by dmesg `type=1326` (32 records, sig=31, 2026-12-30). Reads a nice only.
+///
+/// The measurement gave 68 numbers (items 1-4), 69 with item 5, 70 on x86_64 with item 6, 71 with item 7; four of them (clone3, set_robust_list, rseq, membarrier) are newer.rs rows, which add statx and faccessat2 as Allow. socket(2) is absent from it: seccomp.rs allows it for AF_UNIX only. setpriority(2) is measured (ART's thread priorities); no EACCES from it reached the gate's stderr.
 ///
 /// Final evidence (items 1-4): the installer gate green in kill mode with 0 denials in dmesg on three runs. Re-measure after installer, ART or glibc start-up code changes: a new call ends the run with SIGSYS, and dmesg names it.
 pub const INSTALLER_SYSCALLS: &[i64] = &[
@@ -165,6 +167,7 @@ pub const INSTALLER_SYSCALLS: &[i64] = &[
     libc::SYS_sched_yield,
     libc::SYS_sched_getaffinity,
     libc::SYS_setpriority,
+    libc::SYS_getpriority,
     libc::SYS_set_tid_address,
     // riscv64 measured (sifive 2026-11-15, the run after statx): ART's code writes flush the icache by syscall; x86 icache is coherent, no counterpart
     #[cfg(target_arch = "riscv64")]

@@ -72,6 +72,7 @@ mod qemu_gate;
 mod qemu_gl;
 mod qemu_jni;
 mod qemu_linker;
+mod qemu_rvc;
 mod qemu_spike;
 mod qemu_thread;
 mod record;
