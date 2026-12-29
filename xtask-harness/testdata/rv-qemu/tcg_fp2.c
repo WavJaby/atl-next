@@ -275,15 +275,15 @@ static void convert_fixed_and_half(void) {
 
 // Fraction bits, against the definition: translated code applies them in both runs above. -1, 0, a tie at 2^-31 and the all-ones that round up to a power of two.
 static void convert_scaled(void) {
-    uint64_t a, b, c, d, e, f;
+    uint64_t a, b, c, d, e, f, g;
     __asm__ volatile("fdiv s3, s3, s3\n mov x6, #-1\n scvtf s0, x6, #64\n fmov %x0, d0\n ucvtf s0, w6, #32\n fmov %x1, d0\n scvtf d0, w6, #32\n fmov %x2, d0\n ucvtf d0, x6, #1\n fmov %x3, d0\n"
-                     "scvtf d0, xzr, #7\n fmov %x4, d0\n mov w6, #0x3000000\n add w6, w6, #2\n scvtf s0, w6, #31\n fmov %x5, d0\n"
-                     : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d), "=&r"(e), "=&r"(f)
+                     "scvtf d0, xzr, #7\n fmov %x4, d0\n mov w6, #0x3000000\n add w6, w6, #2\n scvtf s0, w6, #31\n fmov %x5, d0\n ucvtf s0, wzr, #5\n fmov %x6, d0\n"
+                     : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(d), "=&r"(e), "=&r"(f), "=&r"(g)
                      :
                      : "v0", "v3", "x6");
-    if (a != 0x9f800000u || b != 0x3f800000u || c != 0xbdf0000000000000ull || d != 0x43e0000000000000ull || e != 0 || f != 0x3cc00000u)
-        bad++, printf("fraction bits: %llx %llx %llx %llx %llx %llx\n", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e,
-                      (unsigned long long)f);
+    if (a != 0x9f800000u || b != 0x3f800000u || c != 0xbdf0000000000000ull || d != 0x43e0000000000000ull || e != 0 || f != 0x3cc00000u || g != 0)
+        bad++, printf("fraction bits: %llx %llx %llx %llx %llx %llx %llx\n", (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, (unsigned long long)d, (unsigned long long)e,
+                      (unsigned long long)f, (unsigned long long)g);
 }
 
 // Vector f32 operations: each lane of a and b a source, the whole destination register compared; the destination is v2, a or b.
