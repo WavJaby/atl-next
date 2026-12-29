@@ -3317,7 +3317,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     );
     // the test app's uid: the run's only package's, as the allocator hands it out
     let app_uid = rt.first_app_uid();
-    // the overlay stage's peer: a second app whose RAM must land in the `all` scope only (overlay.rs)
+    // the overlay stage's peer: a second app whose RAM must land in the `background` scope only (overlay.rs)
     let mut packages = vec![Package::base(apk)];
     if matches!(args.stage, Stage::Overlay) {
         packages.push(Package::base(overlay::peer_apk(
