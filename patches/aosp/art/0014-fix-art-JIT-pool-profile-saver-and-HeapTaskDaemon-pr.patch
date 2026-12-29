@@ -7,7 +7,7 @@ Subject: [PATCH] fix(art): JIT pool, profile saver and HeapTaskDaemon priority
 - ART_TARGET_ANDROID guards around the setpriority calls -> ART_TARGET: the JIT pool (9), the profile saver (9) and HeapTaskDaemon (4) run on ATL's linux target too
 
 Upstream-Status: Inappropriate (ATL's ART_TARGET_LINUX build; upstream keeps these calls for the Android platform only)
-Patch-Reason: artplugin.go builds ART_TARGET_LINUX, which compiles these calls out; a Linux process has the same setpriority and its app-level rule is ATL's seccomp NiceTiers
+Patch-Reason: artplugin.go builds ART_TARGET_LINUX, which compiles these calls out; a Linux process has the same setpriority. App process: refusal answered by NiceTiers. Installer, dexopt: EACCES, logged, not fatal
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: Apache-2.0
@@ -55,7 +55,7 @@ index 52a00c957c2ff9ac2b03abb99d51a4d0b40c421b..08e346c183065c8b3b95e98e66d262c8
    DCHECK(self != nullptr);
    pid_t tid = self->GetTid();
 diff --git a/runtime/thread_pool.cc b/runtime/thread_pool.cc
-index 80fd3587ae620f7181f0078fcc282667b18a1435..ea8cd419f20c73c9eba24533baa98771592ed866 100644
+index 80fd3587ae620f7181f0078fcc282667b18a1435..cfaf82ae4df8c029f91890d111762998389dca3a 100644
 --- a/runtime/thread_pool.cc
 +++ b/runtime/thread_pool.cc
 @@ -100,7 +100,8 @@ static void SetPriorityForTid(pid_t tid, int priority) {
@@ -63,7 +63,7 @@ index 80fd3587ae620f7181f0078fcc282667b18a1435..ea8cd419f20c73c9eba24533baa98771
  
  void ThreadPoolWorker::SetPthreadPriority(int priority) {
 -#if defined(ART_TARGET_ANDROID)
-+// ART_TARGET, not ART_TARGET_ANDROID: the JIT pool's priority (9) is applied on Linux too. Linux needs no platform for it; a refused value is answered by the app's seccomp rule.
++// ART_TARGET, not ART_TARGET_ANDROID: the JIT pool's priority (9) is applied on Linux too. A refused value (installer, dexopt: no nice rule) fails with EACCES, logged by SetPriorityForTid and not fatal.
 +#if defined(ART_TARGET)
    SetPriorityForTid(pthread_gettid_np(pthread_), priority);
  #else

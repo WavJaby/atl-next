@@ -5,18 +5,19 @@ Subject: [PATCH] feat(libartpalette): AOSP's thread priorities in the fake
  palette
 
 - Java priority 1..10 -> nice 19, 16, 13, 10, 0, -2, -4, -5, -6, -8, as palette_android.cc of android-16.0.0_r1; get maps back
-- setpriority's refusal is answered by ATL's app seccomp rule, so no call here throws
+- app process: a refused setpriority is answered by the seccomp rule (atl-broker NiceTiers)
+- installer, dexopt: no nice rule; EACCES returns PALETTE_STATUS_CHECK_ERRNO, which Thread::SetNativePriority accepts
 
 Upstream-Status: Inappropriate (ATL's palette; the platform palette needs debugstore, tombstoned, selinux, processgroup)
 Patch-Reason: system/libartpalette is not fetched and its palette_android.cc needs Android-only libraries; the two priority functions and their table are copied from it (rung 4)
-Signed-off-by: WavJaby <WavJaby@gmail.com>
+Signed-off-by: WavJaby
 ---
 SPDX-License-Identifier: Apache-2.0
  libartpalette/system/palette_fake.cc | 72 +++++++++++++++++++++-------
  1 file changed, 55 insertions(+), 17 deletions(-)
 
 diff --git a/libartpalette/system/palette_fake.cc b/libartpalette/system/palette_fake.cc
-index 444ea0941c30f9f85bb9bfd0f83426650a3dcc35..780adfc985a0aa4228381dc3de0ea94735ed6542 100644
+index 444ea0941c30f9f85bb9bfd0f83426650a3dcc35..850fdba0bade6386496df31ad6bcd2d992e70506 100644
 --- a/libartpalette/system/palette_fake.cc
 +++ b/libartpalette/system/palette_fake.cc
 @@ -15,38 +15,76 @@
@@ -66,7 +67,7 @@ index 444ea0941c30f9f85bb9bfd0f83426650a3dcc35..780adfc985a0aa4228381dc3de0ea947
 -palette_status_t PaletteSchedSetPriority(int32_t tid, int32_t priority) {
 -  if (priority < art::palette::kMinManagedThreadPriority ||
 -      priority > art::palette::kMaxManagedThreadPriority) {
-+// Java thread priority (1..10) -> nice, as AOSP. A refused setpriority is answered by the app's seccomp rule (atl-broker NiceTiers): no ATL process gets EACCES here.
++// Java thread priority (1..10) -> nice, as AOSP. In an app process a refused setpriority is answered by the seccomp rule (atl-broker NiceTiers); in the installer and dexopt it fails with EACCES, which returns PALETTE_STATUS_CHECK_ERRNO (Thread::SetNativePriority accepts it).
 +palette_status_t PaletteSchedSetPriority(int32_t tid, int32_t managed_priority) {
 +  if (managed_priority < art::palette::kMinManagedThreadPriority ||
 +      managed_priority > art::palette::kMaxManagedThreadPriority) {

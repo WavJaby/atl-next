@@ -2110,13 +2110,19 @@ fn priority_why(line: Option<&str>, tiers: atl_broker::NiceTiers) -> Option<Stri
     for (name, ask) in [("java1", 19), ("java10", -8)] {
         let want = if tiers.applies(ask) { ask } else { start };
         if fields.get(name) != Some(&want.to_string().as_str()) {
-            return Some(format!("{name}: want {want}, got {:?} in {line:?}", fields.get(name)));
+            return Some(format!(
+                "{name}: want {want}, got {:?} in {line:?}",
+                fields.get(name)
+            ));
         }
     }
     // the JIT pool asks for 9; below H = 20 atld passes -Xjitpthreadpriority:10, the one value the app rule passes there
     let jit = if tiers.applies(9) { 9 } else { 10 };
     if fields.get("jit") != Some(&jit.to_string().as_str()) {
-        return Some(format!("jit: want {jit}, got {:?} in {line:?}", fields.get("jit")));
+        return Some(format!(
+            "jit: want {jit}, got {:?} in {line:?}",
+            fields.get("jit")
+        ));
     }
     None
 }
