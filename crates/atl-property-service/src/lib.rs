@@ -6,6 +6,7 @@
 //! - the converter's build.prop (bp2ninja buildprop.go): `ro.build.id`, `ro.build.version.*` from the release config, `ro.build.version.incremental` = the build's commit; `ro.build.tags` from the key set that signed the build (get_build_keys); the user variant block (`ro.build.type`, `ro.secure`, `ro.adb.secure`, `ro.debuggable`, ...).
 //! - `CONSTANTS`: what neither the tree nor the host decides, each with its reason.
 //! - the caller's device ABIs (atld `--abi`: what its tree holds an engine for), classed by AOSP's board_config.mk rules over arches.toml (build.rs): `ro.product.cpu.abilist`, `abilist32`, `abilist64`.
+//! - arches.toml's `isa` of the host this build is for (build.rs): `dalvik.vm.isa.<isa>.features`, which artd passes dex2oat; unset for a row without one.
 //! - derived as init derives it when unset: `ro.build.fingerprint` (`fingerprint`).
 //! - probed from the run's GPU (atld, after its render-path choice): `ro.opengles.version` (`gles_version`).
 #![forbid(unsafe_code)]
@@ -18,6 +19,9 @@ use atl_bionic::props::Area;
 
 /// The ABI lists' rule (AOSP board_config.mk over arches.toml `native_bridge`); the harness's `device_abis` calls it too.
 pub mod abilist;
+
+#[cfg(test)]
+mod host_isa;
 
 mod abis {
     include!(concat!(env!("OUT_DIR"), "/abis.rs"));
@@ -236,7 +240,7 @@ fn abilists(board: &[(&str, &str, u32)], device: &[&str]) -> Result<[String; 3],
     Ok(abilist::lists(&device))
 }
 
-/// The default set: `build_prop`'s properties, `CONSTANTS`, the linear allocator tier's properties, the ABI lists of `device_abis` (preferred first), then the fingerprint derived from them.
+/// The default set: `build_prop`'s properties, `CONSTANTS`, the linear allocator tier's properties, the ABI lists of `device_abis` (preferred first), the host's ISA features, then the fingerprint derived from them.
 pub fn defaults(
     build_prop: &str,
     tier: LinearTier,
@@ -261,6 +265,10 @@ pub fn defaults(
         ("ro.product.cpu.abilist64", l64),
     ] {
         props.push((name.to_owned(), value));
+    }
+    // Without this dex2oat takes its variant default: rv64gcv_zba_zbb_zbs on riscv64, code a board lacking V or Zbs dies on. The boot image gets the same row's isa (xtask host_art).
+    if let Some((set, features)) = abis::ISA_FEATURES {
+        props.push((format!("dalvik.vm.isa.{set}.features"), features.to_owned()));
     }
     let fingerprint = fingerprint(&props);
     props.push(("ro.build.fingerprint".to_owned(), fingerprint));
@@ -374,6 +382,17 @@ mod tests {
             read(&Area::new(&w).unwrap(), GLES_VERSION).as_deref(),
             Some("196609")
         );
+    }
+
+    /// The rows of arches.toml riscv64 and the features rustc reports for them (`rustc --print cfg`, base and `+zba,+zbb`).
+    /// Break: a variant built without Zba must not get the base row's string, and a feature set no row names gets none.
+    #[test]
+    fn host_isa_follows_the_target_features() {
+        let rows = ["rv64gc_zba_zbb", "rv64gc"];
+        let select = |enabled| host_isa::select(&rows, enabled);
+        assert_eq!(select("a,c,m,zba,zbb,zca,zicsr"), Some("rv64gc_zba_zbb"));
+        assert_eq!(select("a,c,m,zca,zicsr"), Some("rv64gc"));
+        assert_eq!(select("a,c,m,zba"), None);
     }
 
     #[test]
