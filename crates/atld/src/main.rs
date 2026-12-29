@@ -4452,6 +4452,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         runtime
     };
     let processes = Arc::new(Processes::default());
+    let meter = usage::Meter::new(usage_apps(&processes), cgroups.dir.clone())?;
     let host = Arc::new(Host {
         cgroups,
         seapp: load_seapp(&placed)?,
@@ -4471,7 +4472,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,
         break_mix: a.break_mix,
-        meter: usage::Meter::new(usage_apps(&processes))?,
+        meter,
         processes,
         clock: Mutex::new(IdleClock::new(resolve_idle_exit(a.idle_exit.unwrap_or(
             IdleExitArg::Value(if a.ui.is_some() {
