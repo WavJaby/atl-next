@@ -22,7 +22,7 @@ pub enum Kind {
     Dir,
     /// Replaces the lower entry with a copy (regular file or symlink).
     Copy,
-    /// Left out of the result: top-level names the caller excludes.
+    /// Left out of the result: paths the caller excludes.
     Skip,
 }
 
@@ -69,12 +69,12 @@ fn xattr(path: &Path, name: &str) -> Result<Vec<u8>> {
     }
 }
 
-/// The production classifier: the kernel's rules above; `skip` = top-level names left out.
+/// The production classifier: the kernel's rules above; `skip` = paths relative to the upper left out.
 pub fn classify<'a>(
     skip: &'a [&'a str],
 ) -> impl Fn(&Path, &Path, &std::fs::Metadata) -> Result<Kind> + 'a {
     move |path, rel, meta| {
-        if rel.parent() == Some(Path::new("")) && rel.to_str().is_some_and(|r| skip.contains(&r)) {
+        if rel.to_str().is_some_and(|r| skip.contains(&r)) {
             return Ok(Kind::Skip);
         }
         let ft = meta.file_type();
@@ -195,7 +195,7 @@ pub fn apply(upper: &Path, dst: &Path, classify: &Classify<'_>) -> Result<Applie
     Ok(done)
 }
 
-/// Publishes lowers + upper as the absent dir `dst`: a copy of `lowers[0]` (out::copy_tree: reflink where the pool allows, top-level `skip` left out) under a temp name, each further lower's top-level entries copied beside it (delta.rs lays parts as extra lowers with disjoint trees: an entry already there fails the copy, nothing published), `upper` applied ([`classify`]: `skip` and the build dir's `.base` left out), `finish` run on it (the caller's extra files), its mtime set to now (out::bases ranks bases by it), renamed into place last.
+/// Publishes lowers + upper as the absent dir `dst`: a copy of `lowers[0]` (out::copy_tree: reflink where the pool allows, `skip` paths left out) under a temp name, each further lower's top-level entries copied beside it (delta.rs lays parts as extra lowers with disjoint trees: an entry already there fails the copy, nothing published), `upper` applied ([`classify`]: `skip` and the build dir's `.base` left out), `finish` run on it (the caller's extra files), its mtime set to now (out::bases ranks bases by it), renamed into place last.
 /// No lowers: no copy, the temp dir starts empty (the upper alone: its whiteouts delete nothing). `upper` None: the lower alone (a pool dir's subtree, no delta). Returns the first copy's tier, None without a lower.
 /// So an interrupted publish leaves only a `.`-prefixed temp dir, which out::bases never takes for a base, and a `dst` that appeared meanwhile is never overwritten (rename onto a non-empty dir fails).
 pub fn publish(

@@ -529,6 +529,21 @@ fn prefixed(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// The `incremental` dir of every target tree of build dir `dir`, as paths relative to it, whether or not the dir exists: what a base does not carry (out::publish). An arch part's trees are not listed: publish leaves those dirs out whole.
+pub(crate) fn incremental_dirs(dir: &Path) -> Result<Vec<String>> {
+    trees_under(&dir_roots(dir, &[])?)?
+        .iter()
+        .map(|tree| {
+            let rel = tree.dir.join(INCREMENTAL);
+            let rel = rel
+                .strip_prefix(dir)
+                .context("a tree outside its build dir")?;
+            let rel = rel.to_str().context("a tree's path is not UTF-8")?;
+            Ok(rel.to_owned())
+        })
+        .collect()
+}
+
 /// Every target tree under `roots`: a child of a root that holds `.fingerprint`, or a grandchild (`<triple>/<profile>`).
 fn trees_under(roots: &[PathBuf]) -> Result<Vec<Found>> {
     let mut found = Vec::new();
