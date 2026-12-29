@@ -92,16 +92,17 @@ impl Guest {
         std::array::from_fn(|i| if i < ARG_REGS { self.arg(i) } else { 0 })
     }
 
-    /// The engine ABI lanes of a CALL or binding trap whose argument registers are `args` (r0..r3 in `args[0..4]`): `regs[0..4]`, the window's words at sp in `stack` (a word past the guest's mapped memory is 0), no fp lane (softfp).
+    /// The engine ABI lanes of a CALL or binding trap whose argument registers are `args` (r0..r3 in `args[0..4]`): `regs[0..4]`, no fp lane (softfp).
     #[cfg_attr(
         not(feature = "engine-so"),
         allow(dead_code, reason = "the C ABI's trap only")
     )]
     pub(crate) fn trap_lanes(&self, args: &[u64; 8]) -> AtlLanes {
-        let mut l = AtlLanes::default();
-        l.regs[..ARG_REGS].copy_from_slice(&args[..ARG_REGS]);
-        l.stack = self.stack_window();
-        l
+        AtlLanes {
+            regs: std::array::from_fn(|i| if i < ARG_REGS { args[i] } else { 0 }),
+            fp: [0; 8],
+            ret: [0; 2],
+        }
     }
 
     /// Writes a trap's answer beyond r0 (`ret[1]` into r1: the high word of a 64-bit or softfp double result) and returns r0's (`ret[0]`), which the trap dispatch sets.

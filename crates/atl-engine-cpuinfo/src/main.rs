@@ -9,7 +9,9 @@ use std::ffi::{CString, c_int, c_void};
 use std::io::Write;
 use std::process::ExitCode;
 
-use atl_engine_api::{ABI_MAJOR, ABI_MINOR, AtlEngine, AtlHost, AtlLanes, check_engine_table};
+use atl_engine_api::{
+    ABI_MAJOR, ABI_MINOR, AtlEngine, AtlHost, AtlLanes, AtlTrap, check_engine_table,
+};
 
 /// The probe raises no trap; a trap means the engine ran something else.
 unsafe extern "C" fn no_trap(_: *mut c_void, kind: u32, _: u32, _: *const u64) -> u64 {
@@ -21,7 +23,13 @@ unsafe extern "C" fn no_trap(_: *mut c_void, kind: u32, _: u32, _: *const u64) -
 }
 
 /// As [`no_trap`], for CALL and BIND.
-unsafe extern "C" fn no_trap_ex(ctx: *mut c_void, kind: u32, id: u32, _: *mut AtlLanes) {
+unsafe extern "C" fn no_trap_ex(
+    ctx: *mut c_void,
+    kind: u32,
+    id: u32,
+    _: *mut AtlTrap,
+    _: *mut AtlLanes,
+) {
     // SAFETY: no_trap reads none of its pointers and never returns.
     unsafe { no_trap(ctx, kind, id, std::ptr::null()) };
 }

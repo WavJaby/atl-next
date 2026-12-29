@@ -110,7 +110,6 @@ mod abi_check {
     const _: () = assert!(atl_engine_api::LANE_STACK as u64 == l::ATL_VALUE_LANE_STACK as u64);
     const _: () = assert!(offset_of!(AtlLanes, regs) as u64 == l::ATL_OFFSET_LANES_REGS);
     const _: () = assert!(offset_of!(AtlLanes, fp) as u64 == l::ATL_OFFSET_LANES_FP);
-    const _: () = assert!(offset_of!(AtlLanes, stack) as u64 == l::ATL_OFFSET_LANES_STACK);
     const _: () = assert!(offset_of!(AtlLanes, ret) as u64 == l::ATL_OFFSET_LANES_RET);
     const _: () = assert!(size_of::<AtlEngine>() as u64 == l::ATL_SIZEOF_ENGINE);
     const _: () = assert!(offset_of!(AtlEngine, major) as u64 == l::ATL_OFFSET_ENGINE_MAJOR);
@@ -130,6 +129,8 @@ mod abi_check {
     const _: () =
         assert!(offset_of!(AtlEngine, unmap_window) as u64 == l::ATL_OFFSET_ENGINE_UNMAP_WINDOW);
     const _: () = assert!(offset_of!(AtlEngine, fault_pc) as u64 == l::ATL_OFFSET_ENGINE_FAULT_PC);
+    const _: () =
+        assert!(offset_of!(AtlEngine, stack_window) as u64 == l::ATL_OFFSET_ENGINE_STACK_WINDOW);
     const _: () = assert!(size_of::<AtlStack>() as u64 == l::ATL_SIZEOF_STACK);
     const _: () = assert!(offset_of!(AtlStack, size) as u64 == l::ATL_OFFSET_STACK_SIZE);
     const _: () = assert!(offset_of!(AtlStack, guard) as u64 == l::ATL_OFFSET_STACK_GUARD);
@@ -147,6 +148,7 @@ mod capi {
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
         PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn, TrapFn, TrapKind,
     };
+    use atl_engine_api::{AtlTrap, LANE_STACK};
 
     use crate::engine::{boot_env, guest_cpu, on_loader_thread, set_pages, start_linked};
     use crate::{Cpu, Guest, Trap, page};
@@ -190,7 +192,7 @@ mod capi {
         unsafe { (host.trap)(host.ctx, kind as u32, 0, regs.as_ptr()) }
     }
 
-    /// The engine's `OnTrap` for the C host. BOOT and REPORT go through `trap`; CALL and BIND through `trap_ex` with the guest's lanes (`Guest::trap_lanes`: its convention's argument registers, fp registers and stack window). The host's answer beyond the first result register is written to the guest here (`Guest::answer_trap`); the first is the trap's result (set by the trap dispatch).
+    /// The engine's `OnTrap` for the C host. BOOT and REPORT go through `trap`; CALL and BIND through `trap_ex` with the guest's lanes (`Guest::trap_lanes`: its convention's argument registers and fp registers); the host asks `stack_window` for the stack arguments. The host's answer beyond the first result register is written to the guest here (`Guest::answer_trap`); the first is the trap's result (set by the trap dispatch).
     fn host_trap(g: Guest, t: Trap) -> u64 {
         let host = HOST
             .get()
@@ -206,8 +208,8 @@ mod capi {
             Trap::Bind { id, args } => (TrapKind::Bind, id, args),
         };
         let mut lanes = g.trap_lanes(&args);
-        // SAFETY: host.trap_ex and host.ctx are the host's, valid by the ABI (HostRef); lanes is a live AtlLanes that the host reads and answers.
-        unsafe { (host.trap_ex)(host.ctx, kind as u32, id, &mut lanes) };
+        // SAFETY: host.trap_ex and host.ctx are the host's, valid by the ABI (HostRef); lanes is a live AtlLanes that the host reads and answers, and the trap token is this thread's CPU state, live until the trap returns.
+        unsafe { (host.trap_ex)(host.ctx, kind as u32, id, g.trap_token(), &mut lanes) };
         g.answer_trap(&lanes)
     }
 
@@ -421,6 +423,20 @@ mod capi {
         crate::signal::special(sig, info.cast(), uc)
     }
 
+    /// The words at the trapping guest's sp ([`Guest::stack_window`]), of the trap whose token is `trap`.
+    unsafe extern "C" fn stack_window(
+        engine: *mut AtlEngineHandle,
+        trap: *mut AtlTrap,
+        out: *mut u64,
+    ) {
+        if !is_engine(engine) || trap.is_null() || out.is_null() {
+            fail("stack_window: a bad engine, trap or buffer");
+        }
+        let words = Guest::from_trap_token(trap).stack_window();
+        // SAFETY: out holds LANE_STACK words (the ABI).
+        unsafe { out.cast::<[u64; LANE_STACK]>().write_unaligned(words) };
+    }
+
     /// 2.3: the innermost running trap of this thread ends its guest call on return ([`crate::trap::end_call`]).
     unsafe extern "C" fn end_call(engine: *mut AtlEngineHandle) -> c_int {
         if is_engine(engine) && crate::trap::end_call() {
@@ -453,5 +469,6 @@ mod capi {
         map_window: Some(map_window),
         unmap_window: Some(unmap_window),
         fault_pc: Some(fault_pc),
+        stack_window: Some(stack_window),
     };
 }

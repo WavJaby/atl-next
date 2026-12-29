@@ -6,15 +6,15 @@
 use core::ffi::{c_char, c_int, c_void};
 
 /// Major version: a host refuses an engine with another major.
-pub const ABI_MAJOR: u32 = 5;
+pub const ABI_MAJOR: u32 = 6;
 /// Minor version: additions only, appended to a struct.
 pub const ABI_MINOR: u32 = 0;
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
-pub const LANE_REGS: usize = 16;
+pub const LANE_REGS: usize = 8;
 /// `ATL_LANE_FP`: lanes of [`AtlLanes::fp`].
-pub const LANE_FP: usize = 16;
-/// `ATL_LANE_STACK`: lanes of [`AtlLanes::stack`], a trap's stack window.
+pub const LANE_FP: usize = 8;
+/// `ATL_LANE_STACK`: words of a trap's stack window ([`StackWindowFn`]).
 pub const LANE_STACK: usize = 16;
 
 /// `ATL_PROT_READ`.
@@ -44,6 +44,9 @@ pub enum AtlEngineHandle {}
 /// Opaque guest CPU of one attached host thread (`atl_cpu`).
 pub enum AtlCpu {}
 
+/// Opaque running CALL / BIND trap (`atl_trap`): valid until its [`TrapExFn`] returns, on its thread.
+pub enum AtlTrap {}
+
 /// The trap callback of [`AtlHost`] for BOOT and REPORT: `kind` is a [`TrapKind`], `regs` points at eight u64.
 pub type TrapFn =
     unsafe extern "C" fn(ctx: *mut c_void, kind: u32, id: u32, regs: *const u64) -> u64;
@@ -56,8 +59,6 @@ pub struct AtlLanes {
     pub regs: [u64; LANE_REGS],
     /// The low 64 bits of the fp argument registers (aarch64 v0..v7; arm softfp none); out: `fp[0]` = the fp result.
     pub fp: [u64; LANE_FP],
-    /// A trap's stack window: one guest stack slot per lane at the trapping code's sp (aarch64 8 bytes, arm 4). A call's stack arguments are [`CallExFn`]'s own parameter.
-    pub stack: [u64; LANE_STACK],
     /// Out: the integer result registers (aarch64 x0, x1; arm r0, r1).
     pub ret: [u64; 2],
 }
@@ -76,9 +77,14 @@ pub struct AtlStack {
     pub len: u64,
 }
 
-/// The trap callback of [`AtlHost`] for CALL and BIND: `lanes` is read, then answered in `ret` and `fp[0]`.
-pub type TrapExFn =
-    unsafe extern "C" fn(ctx: *mut c_void, kind: u32, id: u32, lanes: *mut AtlLanes);
+/// The trap callback of [`AtlHost`] for CALL and BIND: `lanes` is read, then answered in `ret` and `fp[0]`; the host owns it until it returns. `trap` names the running trap for [`StackWindowFn`].
+pub type TrapExFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    kind: u32,
+    id: u32,
+    trap: *mut AtlTrap,
+    lanes: *mut AtlLanes,
+);
 
 /// `atl_host`: what the host hands the engine in `create`.
 #[repr(C)]
@@ -148,6 +154,10 @@ pub type UnmapWindowFn =
 pub type FaultPcFn =
     unsafe extern "C" fn(engine: *mut AtlEngineHandle, ucontext: *mut c_void) -> u64;
 
+/// `atl_engine::stack_window`: `out` receives the running trap's [`LANE_STACK`] stack words.
+pub type StackWindowFn =
+    unsafe extern "C" fn(engine: *mut AtlEngineHandle, trap: *mut AtlTrap, out: *mut u64);
+
 /// `atl_engine`: the table the engine `.so` exports as `atl_engine`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -180,6 +190,8 @@ pub struct AtlEngine {
     pub unmap_window: Option<UnmapWindowFn>,
     /// 4.3: the host address of the guest pc a fault interrupted (the fault report's module line).
     pub fault_pc: Option<FaultPcFn>,
+    /// The stack arguments of a running trap, read only for a call that takes some.
+    pub stack_window: Option<StackWindowFn>,
 }
 
 /// Admits an engine table this host can drive, or refuses it by name. Refuses another major, a size below this host's table size (minor versions only append, so this also refuses an older minor), and a table missing any entry. The core loader and the gate both call it.
@@ -210,6 +222,7 @@ pub fn check_engine_table(table: &AtlEngine) -> Result<(), String> {
         ("map_window", table.map_window.is_none()),
         ("unmap_window", table.unmap_window.is_none()),
         ("fault_pc", table.fault_pc.is_none()),
+        ("stack_window", table.stack_window.is_none()),
     ]
     .into_iter()
     .filter_map(|(name, none)| none.then_some(name))
@@ -274,6 +287,7 @@ mod tests {
     extern "C" fn fault_pc(_: *mut AtlEngineHandle, _: *mut c_void) -> u64 {
         0
     }
+    extern "C" fn stack_window(_: *mut AtlEngineHandle, _: *mut AtlTrap, _: *mut u64) {}
 
     /// Every entry set, at `major.minor`.
     fn full(major: u32, minor: u32) -> AtlEngine {
@@ -292,6 +306,7 @@ mod tests {
             map_window: Some(map_window),
             unmap_window: Some(unmap_window),
             fault_pc: Some(fault_pc),
+            stack_window: Some(stack_window),
         }
     }
 
@@ -301,8 +316,8 @@ mod tests {
     }
 
     #[test]
-    fn admits_a_full_5_0_engine() {
-        assert_eq!(check_engine_table(&full(5, 0)), Ok(()));
+    fn admits_a_full_6_0_engine() {
+        assert_eq!(check_engine_table(&full(6, 0)), Ok(()));
     }
 
     #[test]
@@ -315,32 +330,31 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_5_0_engine_without_fault_by_name() {
+    fn refuses_a_6_0_engine_without_fault_by_name() {
         let table = AtlEngine {
             fault: None,
-            ..full(5, 0)
+            ..full(6, 0)
         };
         assert_eq!(
             check_engine_table(&table),
             Err(format!(
-                "engine ABI 5.0 lacks [fault], host needs {}",
+                "engine ABI 6.0 lacks [fault], host needs {}",
                 host()
             ))
         );
     }
 
-    /// atl_lanes per the header: regs[16], fp[16], stack[16], ret[2], u64 each, in that order.
+    /// atl_lanes per the header: regs[8], fp[8], ret[2], u64 each, in that order.
     #[test]
     fn lanes_layout() {
         use core::mem::{offset_of, size_of};
         assert_eq!(
             (
                 offset_of!(AtlLanes, fp),
-                offset_of!(AtlLanes, stack),
                 offset_of!(AtlLanes, ret),
                 size_of::<AtlLanes>()
             ),
-            (16 * 8, 32 * 8, 48 * 8, 50 * 8)
+            (8 * 8, 16 * 8, 18 * 8)
         );
     }
 }

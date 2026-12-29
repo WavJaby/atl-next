@@ -4,25 +4,34 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use atl_engine_api::AtlLanes;
+use atl_engine_api::{AtlLanes, LANE_STACK};
 
 use super::jni;
 use super::objects::{self, Class, Refused, Sig};
-use super::qemu::DownSlot;
+use super::qemu::{DownSlot, TrapStack};
 use super::{unsupported, va_list};
 use crate::engine::Down;
 use crate::engine::bindings::OBJECT_STUBS;
 use crate::engine::bindings::QEMU_THUNKS as THUNKS;
 
-/// A trap from the engine, decoded from `atl_trap_kind`. `Boot` x0 = the auxv QEMU built for the boot executable (x1, its return stub, the engine keeps); `Call` and `Bind` carry their lanes (`atl_lanes`, filled by the guest's convention, qemu/arch.rs `Arch::rules`: AAPCS64 x0..x7 in `regs[0..8]`, v0..v7 in `fp[0..8]`, sixteen stack words; AAPCS32 r0..r3 in `regs[0..4]`, sixteen stack words); `Report` x0.
-#[derive(Clone, Copy, Debug)]
-pub enum Trap {
+/// A CALL or BIND trap's call: the guest's lanes and where its stack arguments are asked for. The lanes are the engine's own struct (`atl_lanes`, filled by the guest's convention, qemu/arch.rs `Arch::rules`: AAPCS64 x0..x7 in `regs`, v0..v7 in `fp`; AAPCS32 r0..r3 in `regs[0..4]`), lent for the trap and rewritten in place into the host's image ([`up_lanes`]).
+#[derive(Debug)]
+pub struct Frame<'a> {
+    /// The argument registers.
+    pub lanes: &'a mut AtlLanes,
+    /// The stack arguments, read only by a call that takes some.
+    pub stack: TrapStack,
+}
+
+/// A trap from the engine, decoded from `atl_trap_kind`. `Boot` x0 = the auxv QEMU built for the boot executable (x1, its return stub, the engine keeps); `Call` and `Bind` carry their [`Frame`]; `Report` x0.
+#[derive(Debug)]
+pub enum Trap<'a> {
     /// BOOT: the boot executable's auxv (x0).
     Boot(u64),
-    /// `svc #CALL`: the guest's lanes.
-    Call(AtlLanes),
-    /// A pool thunk: its id (a JNI slot below `OBJECT_STUBS`, else a bound host function), and its lanes.
-    Bind { id: u32, lanes: AtlLanes },
+    /// `svc #CALL`: the guest's call.
+    Call(Frame<'a>),
+    /// A pool thunk: its id (a JNI slot below `OBJECT_STUBS`, else a bound host function), and its call.
+    Bind { id: u32, frame: Frame<'a> },
     /// A value reported for a gate: x0.
     Report(u64),
 }
@@ -39,18 +48,25 @@ pub struct Answer {
 }
 
 /// A trap callback. Its answer is [`Answer`] (REPORT ignores it).
-pub type OnTrap = fn(Trap) -> Answer;
+pub type OnTrap = fn(Trap<'_>) -> Answer;
 
 /// The host function and lanes of each pool slot, read by the binding trap ([`call_binding`]). The QEMU placement sets a slot once (`place::bind_result`), so a slot is bound before any trap reads it.
 pub(super) static TARGETS: [OnceLock<(usize, Sig)>; THUNKS] = [const { OnceLock::new() }; THUNKS];
 
 /// The default trap callback: a JNI trap calls the host object's table (`call_object`), a binding trap its host target (`call_binding`), each with the lanes read by the process guest's convention (qemu/arch.rs `Arch::rules`) and answered in its result registers. Other kinds abort until a route is built; BOOT is the start, answered by `qemu::run` or by the gate's own callback.
-pub fn on_trap(trap: Trap) -> Answer {
+pub fn on_trap(trap: Trap<'_>) -> Answer {
     match trap {
-        Trap::Bind { id, lanes } if (id as usize) < OBJECT_STUBS => {
-            call_object(super::qemu::arch().rules(), id, &lanes)
+        Trap::Bind {
+            id,
+            frame: Frame { lanes, stack },
+        } => {
+            let rules = super::qemu::arch().rules();
+            if (id as usize) < OBJECT_STUBS {
+                call_object(rules, id, lanes, || stack.words())
+            } else {
+                call_binding(rules, id, lanes, || stack.words())
+            }
         }
-        Trap::Bind { id, lanes } => call_binding(super::qemu::arch().rules(), id, &lanes),
         other => unsupported(&format!("qemu crossing: {other:?} is not routed yet")),
     }
 }
@@ -61,8 +77,13 @@ const ID_SKEW: usize = 0;
 #[cfg(atl_nb_qe_id)]
 const ID_SKEW: usize = 1;
 
-/// Calls the host function of the slot `id + ID_SKEW` with the guest's lanes (convention `guest`; [`call_host`], placed and answered by the slot's lanes). Every argument lane is forwarded, fp included. The counter sees the slot that ran, so a skewed dispatch shows up as a wrong count.
-pub(super) fn call_binding(guest: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
+/// Calls the host function of the slot `id + ID_SKEW` with the guest's lanes (convention `guest`; [`call_host`], placed and answered by the slot's lanes) and the stack arguments `stack` gives. Every argument lane is forwarded, fp included. The counter sees the slot that ran, so a skewed dispatch shows up as a wrong count.
+pub(super) fn call_binding(
+    guest: HostRules,
+    id: u32,
+    lanes: &mut AtlLanes,
+    stack: impl FnOnce() -> [u64; LANE_STACK],
+) -> Answer {
     let Some(slot) = usize::try_from(id)
         .ok()
         .map(|i| i + ID_SKEW)
@@ -75,7 +96,7 @@ pub(super) fn call_binding(guest: HostRules, id: u32, lanes: &AtlLanes) -> Answe
     };
     #[cfg(feature = "crossing-count")]
     crate::counters::count_binding(slot, target);
-    call_host(guest, target, None, lanes, sig, &[])
+    call_host(guest, target, None, lanes, stack, sig, &[])
 }
 
 /// The object crossing counter's one entry (QEMU bridge plan section 5, per proxy table + slot): a guest->host call of slot `slot` of table `table` to host `target`. QEMU's [`call_object`] calls it with the table `lane_of` found; the identity object shell reaches it through [`count_object_shell`]. Break `qe_jni_count`: [`call_object`] skips it, so only identity counts.
@@ -99,20 +120,33 @@ pub unsafe extern "C" fn count_object_shell(slot: usize, target: usize, guest: u
 /// A guest JNI call (pool id `id` < `OBJECT_STUBS`, Q6-2): x0 is the guest's JNIEnv or JavaVM, and the call runs on the host object it stands for. That object's own table slot `id` runs with x0 replaced by the host object and the other lanes forwarded; its result is the answer. The descriptor (`jni::lane_of`, from the guest object's table) gives the result class; a refused call aborts by name ([`refuse`]).
 /// Every `...` and `...V` call crosses as its `...A` sibling, its arguments read by the method's shorty into a `jvalue[]` (va_list.rs), so the host callee has the `A` form's prototype on every host.
 /// Deliberate breaks: `jni_swap` exchanges x3 and x4 of CallStaticIntMethod only, before the arguments are read; `jni_guest_env` passes the guest's env through unmapped.
-fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
+fn call_object(
+    rules: HostRules,
+    id: u32,
+    lanes: &mut AtlLanes,
+    stack: impl FnOnce() -> [u64; LANE_STACK],
+) -> Answer {
     let guest = lanes.regs[0] as usize;
     // SAFETY: x0 is the object pointer the guest called through.
     let (table, lane) =
         unsafe { objects::lane_of(guest, id as usize) }.unwrap_or_else(|r| refuse(r));
     // SAFETY: `guest` is a guest env or vm: `lane_of` found its table, which only `guest_env` / `guest_vm` objects carry.
     let host = unsafe { objects::host_of(guest) };
-    let mut lanes = *lanes;
     // break `jni_swap`: before the arguments are read, so the call reads the exchanged lanes
     #[cfg(atl_nb_jni_swap)]
     if id as usize == jni::CALL_STATIC_INT_METHOD {
         lanes.regs.swap(3, 4);
     }
     let name = lane.name;
+    // the guest's stack window, asked for only where an argument is read from it: a `...` call's own arguments, a parameter past the registers, a 32-bit guest's (r0..r3 hold few)
+    let mut window = if rules.word_bits != AAPCS64.word_bits
+        || lane.variadic
+        || stack_words(lane.params, rules) > 0
+    {
+        stack()
+    } else {
+        [0; LANE_STACK]
+    };
     let bad = |b: va_list::Bad| -> Vec<u64> {
         refuse(match b {
             va_list::Bad::Shorty(c) => Refused::Shorty { name, c },
@@ -133,11 +167,11 @@ fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
     };
     let slot = if let Some(k) = va_k {
         // lanes k - 1 and k located by the guest's rules (`int_arg`: every earlier JNI parameter is one word)
-        let method = *rules.int_arg(&mut lanes, k - 1) as usize;
+        let method = *rules.int_arg(&mut lanes.regs, &mut window, k - 1) as usize;
         // SAFETY: `host` is the host env behind the guest env; lane k - 1 is the call's jmethodID (jni.h: every V slot's va_list follows its methodID).
         let params = unsafe { jni::method_params(host, method) }
             .unwrap_or_else(|| refuse(Refused::NoShorty { name }));
-        let va = *rules.int_arg(&mut lanes, k) as usize;
+        let va = *rules.int_arg(&mut lanes.regs, &mut window, k) as usize;
         // SAFETY: lane k is the guest's va_list -- a pointer to it (AAPCS64), its `__ap` (AAPCS32: the one-word struct passed by value) -- and the guest made the call with the method's arguments (JNI contract).
         args = unsafe {
             if rules.word_bits == AAPCS64.word_bits {
@@ -153,22 +187,18 @@ fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
     } else if lane.variadic {
         // a `...` call, both widths: its k fixed parameters come first, the methodID last (lane k - 1)
         let k = lane.params.len();
-        let method = *rules.int_arg(&mut lanes, k - 1) as usize;
+        let method = *rules.int_arg(&mut lanes.regs, &mut window, k - 1) as usize;
         // SAFETY: as the V case: lane k - 1 is the call's jmethodID (jni.h: every `...` slot's arguments follow its methodID).
         let params = unsafe { jni::method_params(host, method) }
             .unwrap_or_else(|| refuse(Refused::NoShorty { name }));
         args = if rules.word_bits == AAPCS64.word_bits {
             // AAPCS64: the arguments are the lanes after the named registers, read as the list `va_start` would save (va_list.rs `jvalues_lanes`)
-            va_list::jvalues_lanes(&lanes, k, params).unwrap_or_else(bad)
+            va_list::jvalues_lanes(lanes, &window, k, params).unwrap_or_else(bad)
         } else {
             // AAPCS32 passes `...` in r0-r3 then the stack, one run of 4-byte words with the fixed parameters (base PCS: no fp registers for a variadic call); packed into an 8-aligned image those lanes are the list `va_start` would read, starting at the word after the k fixed parameters (all one word: env, object or class, methodID last)
-            let words = rules.int_lanes + lanes.stack.len();
-            let image = va_list::image32(
-                lanes.regs[..rules.int_lanes]
-                    .iter()
-                    .chain(&lanes.stack)
-                    .copied(),
-            );
+            let words = rules.int_lanes + window.len();
+            let image =
+                va_list::image32(lanes.regs[..rules.int_lanes].iter().chain(&window).copied());
             let base = image.as_ptr() as usize;
             // SAFETY: `image` holds `words` 4-byte words from `base`; the reader stops before `base + 4 * words`.
             unsafe { va_list::jvalues32(base + 4 * k, base + 4 * words, params) }
@@ -184,11 +214,11 @@ fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
     {
         // a 32-bit guest's `...A` call: its jvalue array as the host reads it (va_list.rs `jvalues_a32`: a reference entry's high word cleared), in the lane after the methodID
         let k = lane.params.len() - 1;
-        let method = *rules.int_arg(&mut lanes, k - 1) as usize;
+        let method = *rules.int_arg(&mut lanes.regs, &mut window, k - 1) as usize;
         // SAFETY: lane k - 1 is the call's jmethodID (jni.h: every A slot's jvalue array follows its methodID).
         let params = unsafe { jni::method_params(host, method) }
             .unwrap_or_else(|| refuse(Refused::NoShorty { name }));
-        let at = *rules.int_arg(&mut lanes, k) as usize;
+        let at = *rules.int_arg(&mut lanes.regs, &mut window, k) as usize;
         if at != 0 {
             // SAFETY: lane k is the guest's jvalue array, one entry per shorty parameter (JNI contract).
             args = unsafe { va_list::jvalues_a32(at, params) };
@@ -210,17 +240,29 @@ fn call_object(rules: HostRules, id: u32, lanes: &AtlLanes) -> Answer {
     #[cfg(not(atl_nb_jni_guest_env))]
     let arg0 = host as u64;
     // host words replace guest lanes after the lanes are brought into the host's image (`call_host`), so a 32-bit guest's word never truncates them: the host object in lane 0, a `...V` or `...` call's jvalue array in its va_list lane (an int lane: `place`)
-    let mut host_words = vec![(0, arg0)];
-    host_words.extend(va_lane.map(|k| (k, args.as_ptr() as u64)));
+    let mut host_words = [(0, arg0); 2];
+    let mut count = 1;
+    if let Some(k) = va_lane {
+        host_words[count] = (k, args.as_ptr() as u64);
+        count += 1;
+    }
     // the prototype of the slot that runs: the `A` sibling's for a `...` or `...V` call, which never has a variadic one
     let sig = Sig {
         ret: sig_lane.ret,
         params: Some(sig_lane.params),
     };
-    call_host(rules, target, Some(name), &lanes, sig, &host_words)
+    call_host(
+        rules,
+        target,
+        Some(name),
+        lanes,
+        || window,
+        sig,
+        &host_words[..count],
+    )
 }
 
-/// The up call per host ISA (`cfg(target_arch)` only here): `call(target, lanes, fp, sig) -> (x result, fp result bits)`, same interface on each. riscv64 places the lanes by the prototype into LP64D and calls from asm; every other host takes them as one variadic call (x86_64 SysV the reference).
+/// The up call per host ISA (`cfg(target_arch)` only here), same interface on each: `IMAGE`, the convention [`up_lanes`] places the guest's arguments into, and `call(target, lanes, stack words, fp) -> (x result, fp result bits)`. riscv64 places into LP64D and calls from asm; every other host takes AAPCS64's image as one variadic call (x86_64 SysV the reference).
 #[cfg(target_arch = "riscv64")]
 mod riscv64;
 #[cfg(target_arch = "riscv64")]
@@ -231,20 +273,22 @@ mod variadic;
 use variadic as host_call;
 
 /// Calls `target` with the guest lanes `lanes` and answers its result by `sig.ret`: a double from the fp result register (its bits in v0), a float as its low 32 bits with the upper ones clear (AArch64 reads s0; LP64D's fa0 holds it NaN-boxed), a void as x0 = 0, anything else from x0; then shaped into the guest's result registers ([`guest_answer`]).
-/// The lanes enter in the guest's convention `guest` and are first brought into AAPCS64's image ([`up_lanes`]), the one every host call reads.
+/// The lanes enter in the guest's convention `guest` and are rewritten in place into the host call's image ([`up_lanes`]); `stack` gives the guest's stack window, asked only where an argument lies there.
 /// Then `host_words` (integer argument index, host value) replace those arguments in the image: host values the guest's word cannot carry (an object call's host object and jvalue array); every argument before each is one word. `jni`: the JNI function an object call runs, which names a refused result (ART's functions have no dynamic symbol).
 /// Breaks: `v_drop` zeroes the fp lanes; `drop_stack` moves the stack words down one; `ret_int` reads an fp result from x0; per host, `al_zero` (variadic.rs) and `up_no_nanbox` (riscv64.rs).
 fn call_host(
     guest: HostRules,
     target: usize,
     jni: Option<&str>,
-    lanes: &AtlLanes,
+    lanes: &mut AtlLanes,
+    stack: impl FnOnce() -> [u64; LANE_STACK],
     sig: Sig,
     host_words: &[(usize, u64)],
 ) -> Answer {
-    let mut lanes = up_lanes(guest, lanes, sig.params).unwrap_or_else(|| refuse_up(target));
+    let mut words = up_lanes(guest, host_call::IMAGE, lanes, stack, sig.params)
+        .unwrap_or_else(|| refuse_up(target));
     for &(k, v) in host_words {
-        *AAPCS64.int_arg(&mut lanes, k) = v;
+        *host_call::IMAGE.int_arg(&mut lanes.regs, &mut words, k) = v;
     }
     #[cfg(atl_nb_v_drop)]
     {
@@ -252,11 +296,11 @@ fn call_host(
     }
     #[cfg(atl_nb_drop_stack)]
     {
-        lanes.stack.copy_within(1.., 0);
-        lanes.stack[atl_engine_api::LANE_STACK - 1] = 0;
+        words.copy_within(1.., 0);
+        words[UP_STACK - 1] = 0;
     }
     let ret = fp_result(sig.ret);
-    let (x, v) = host_call::call(target, &lanes, ret.is_fp(), sig);
+    let (x, v) = host_call::call(target, lanes, &words, ret.is_fp());
     let answer = match ret {
         Class::F32 => Answer {
             v0: v & 0xFFFF_FFFF,
@@ -333,28 +377,78 @@ fn symbol_name(addr: usize) -> String {
 /// Integer words read from a 32-bit guest for a call with no prototype, their types unknown, so zero-extended whole: r0..r3 and twelve stack words, which AAPCS64's image holds whole (eight registers, sixteen stack words).
 const RAW_WORDS: [Class; 16] = [Class::Long { signed: false }; 16];
 
-/// The guest lanes `lanes` (convention `guest`) as AAPCS64's image, which the host call reads ([`call_host`]): placed by the parameters' classes ([`place`]: each value held as the host's callee reads it, a 32-bit guest's pair joined). Without a prototype: aarch64's own lanes as they are, a 32-bit guest's as zero-extended words ([`RAW_WORDS`]). None when the image cannot carry them (R-1).
-fn up_lanes(guest: HostRules, lanes: &AtlLanes, params: Option<&[Class]>) -> Option<AtlLanes> {
+/// Turns the guest's lanes (convention `guest`) into the image of convention `to`, which the host call reads ([`call_host`]), and answers the image's stack words. Where every parameter keeps its register ([`in_registers`]) only the words the host reads differently are rewritten ([`shape`]) and the stack is not asked for; else `stack` gives the guest's window and [`place`] fills a new image (a 32-bit guest's pairs joined). Without a prototype: a 64-bit guest's registers and stack words as they are, a 32-bit guest's as zero-extended words ([`RAW_WORDS`]). None when the image cannot carry them (R-1).
+fn up_lanes(
+    guest: HostRules,
+    to: HostRules,
+    lanes: &mut AtlLanes,
+    stack: impl FnOnce() -> [u64; LANE_STACK],
+    params: Option<&[Class]>,
+) -> Option<[u64; UP_STACK]> {
     let params = match params {
         Some(params) => params,
-        None if guest.word_bits == AAPCS64.word_bits => return Some(*lanes),
+        None if guest.word_bits == to.word_bits => {
+            let window = stack();
+            return Some(std::array::from_fn(|i| window[i]));
+        }
         None => &RAW_WORDS,
     };
-    let mut to = AtlLanes::default();
+    if in_registers(params, guest, to) {
+        shape(params, guest, to, lanes)?;
+        return Some([0; UP_STACK]);
+    }
+    let window = stack();
+    let mut image = AtlLanes::default();
+    let mut words = [0; UP_STACK];
     place(
         params,
-        (&lanes.regs, &lanes.fp, &lanes.stack),
+        (&lanes.regs, &lanes.fp, &window),
         guest,
-        (&mut to.regs, &mut to.fp, &mut to.stack[..UP_STACK]),
-        UP_IMAGE,
+        (&mut image.regs, &mut image.fp, &mut words),
+        to,
     )?;
-    Some(to)
+    *lanes = image;
+    Some(words)
+}
+
+/// Whether arguments of the classes `params` sit in the same registers under `from` and `to`, both 64-bit: none on a stack, no fp argument moved to an integer register.
+fn in_registers(params: &[Class], from: HostRules, to: HostRules) -> bool {
+    let fp = params.iter().filter(|c| c.is_fp()).count();
+    from.word_bits == to.word_bits
+        && fp <= from.fp_lanes.min(to.fp_lanes)
+        && params.len() - fp <= from.int_lanes.min(to.int_lanes)
+}
+
+/// Rewrites, in place, the register arguments of `params` as `to`'s callee reads them ([`convert`], a float boxed). Only for [`in_registers`] calls.
+fn shape(params: &[Class], from: HostRules, to: HostRules, lanes: &mut AtlLanes) -> Option<()> {
+    let (mut x, mut v) = (0, 0);
+    for &class in params {
+        let (slot, word) = if class.is_fp() {
+            v += 1;
+            (Slot::V(v - 1), lanes.fp[v - 1])
+        } else {
+            x += 1;
+            (Slot::X(x - 1, 1), lanes.regs[x - 1])
+        };
+        write_slot(
+            (&mut lanes.regs, &mut lanes.fp, &mut []),
+            slot,
+            class,
+            convert(class, word, from, to),
+            to,
+        )?;
+    }
+    Some(())
 }
 
 /// Stack words of the image a host up call carries: what `host_call` passes (variadic.rs `first8`, x86_64; the bridgegen `lane_refusal` build check of proxy rows assumes the same).
 const UP_STACK: usize = 8;
 
 /// The image a host up call carries: AAPCS64's registers and [`UP_STACK`] stack words, its narrow integers as the host's callee reads them.
+#[cfg_attr(
+    target_arch = "riscv64",
+    allow(dead_code, reason = "LP64D places into HOST")
+)]
 const UP_IMAGE: HostRules = HostRules {
     narrow: HOST.narrow,
     ..AAPCS64
@@ -656,16 +750,21 @@ pub(in crate::engine) struct HostRules {
 
 impl HostRules {
     /// Integer argument `k` of a call whose arguments before it are one word each (pointers, `int`s: a JNI V slot's env/object/methodID, an SL callback's first five) in `lanes` filled by these rules: register `k` below `int_lanes`, else stack word `k - int_lanes` (AAPCS32: the 5th integer is the first word at sp; AAPCS64: the 9th). Refuses an index past the window.
-    pub(in crate::engine) fn int_arg(self, lanes: &mut AtlLanes, k: usize) -> &mut u64 {
+    pub(in crate::engine) fn int_arg<'a>(
+        self,
+        regs: &'a mut [u64],
+        stack: &'a mut [u64],
+        k: usize,
+    ) -> &'a mut u64 {
         // break `regs_k_raw`: register k on every guest, as before (the AAPCS32 unit test goes red)
         #[cfg(atl_nb_regs_k_raw)]
-        return &mut lanes.regs[k];
+        return &mut regs[k];
         #[cfg(not(atl_nb_regs_k_raw))]
         if k < self.int_lanes {
-            &mut lanes.regs[k]
+            &mut regs[k]
         } else {
             let w = k - self.int_lanes;
-            lanes.stack.get_mut(w).unwrap_or_else(|| {
+            stack.get_mut(w).unwrap_or_else(|| {
                 unsupported("qemu crossing: an integer argument past the lanes' stack window")
             })
         }
@@ -1054,15 +1153,19 @@ fn host_ret32(ret: Class, r: [u64; 2]) -> Answer {
     Answer { x0, x1: 0, v0 }
 }
 
-/// [`place`] between two `AtlLanes`, for the unit tests: each side's stack is the image's sixteen words.
+/// One side's call for the unit tests: registers and sixteen stack words.
 #[cfg(test)]
-fn placed(
-    params: &[Class],
-    from: &AtlLanes,
-    from_rules: HostRules,
-    to_rules: HostRules,
-) -> Option<AtlLanes> {
-    let mut to = AtlLanes::default();
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Img {
+    regs: [u64; atl_engine_api::LANE_REGS],
+    fp: [u64; atl_engine_api::LANE_FP],
+    stack: [u64; LANE_STACK],
+}
+
+/// [`place`] between two [`Img`]s.
+#[cfg(test)]
+fn placed(params: &[Class], from: &Img, from_rules: HostRules, to_rules: HostRules) -> Option<Img> {
+    let mut to = Img::default();
     place(
         params,
         (&from.regs, &from.fp, &from.stack),
@@ -1071,6 +1174,22 @@ fn placed(
         to_rules,
     )?;
     Some(to)
+}
+
+#[cfg(test)]
+/// [`up_lanes`] into this host's AAPCS64 image ([`UP_IMAGE`]) of the guest call `from`, the image's stack words padded to an [`Img`].
+fn up(guest: HostRules, from: &Img, params: Option<&[Class]>) -> Option<Img> {
+    let mut lanes = AtlLanes {
+        regs: from.regs,
+        fp: from.fp,
+        ret: [0; 2],
+    };
+    let words = up_lanes(guest, UP_IMAGE, &mut lanes, || from.stack, params)?;
+    Some(Img {
+        regs: lanes.regs,
+        fp: lanes.fp,
+        stack: std::array::from_fn(|i| words.get(i).copied().unwrap_or(0)),
+    })
 }
 
 #[cfg(test)]
@@ -1122,14 +1241,14 @@ mod place_tests {
     /// Argument 5 (an SL callback's 6th, `down_body`; a JNI V slot's lane, `call_object`): AAPCS64 x5; AAPCS32 r0..r3 then the words at sp, so stack word 1 (AAPCS32 2026Q3, base PCS: core registers r0-r3, then the stack in order).
     #[test]
     fn int_arg_follows_the_guest_rules() {
-        let mut l = AtlLanes::default();
+        let mut l = Img::default();
         l.regs[3] = 0x33;
         l.regs[5] = 0x55;
         l.stack[1] = 0x51;
-        assert_eq!(*AAPCS64.int_arg(&mut l, 5), 0x55);
-        assert_eq!(*AAPCS32.int_arg(&mut l, 5), 0x51);
-        assert_eq!(*AAPCS32.int_arg(&mut l, 3), 0x33);
-        *AAPCS32.int_arg(&mut l, 4) = 0x40;
+        assert_eq!(*AAPCS64.int_arg(&mut l.regs, &mut l.stack, 5), 0x55);
+        assert_eq!(*AAPCS32.int_arg(&mut l.regs, &mut l.stack, 5), 0x51);
+        assert_eq!(*AAPCS32.int_arg(&mut l.regs, &mut l.stack, 3), 0x33);
+        *AAPCS32.int_arg(&mut l.regs, &mut l.stack, 4) = 0x40;
         assert_eq!(l.stack[0], 0x40);
     }
 
@@ -1162,9 +1281,56 @@ mod place_tests {
         signed: true,
     };
 
+    /// Eight integers and floats all in registers: the lanes are rewritten where they lie (psABI: an `int8_t` sign-extended to 64 bits, a float NaN-boxed; a pointer and a double as they are) and the guest's stack is not asked for.
+    #[test]
+    fn up_in_registers_rewrites_in_place_without_the_stack() {
+        let i8c = Class::Int {
+            bits: 8,
+            signed: true,
+        };
+        let mut lanes = AtlLanes {
+            regs: [0x80, 0xFFFF_FFFF_1234, 3, 4, 5, 6, 7, 8],
+            fp: [0x3F80_0000, 0x3FF0_0000_0000_0000, 0, 0, 0, 0, 0, 0],
+            ret: [0; 2],
+        };
+        let p = Class::Ptr;
+        let params = [i8c, p, p, p, p, p, p, p, Class::F32, Class::F64];
+        let words = up_lanes(
+            AAPCS64,
+            LP64D,
+            &mut lanes,
+            || panic!("a call without stack arguments asked for the stack"),
+            Some(&params),
+        );
+        assert_eq!(words, Some([0; UP_STACK]));
+        assert_eq!(
+            lanes.regs,
+            [0xFFFF_FFFF_FFFF_FF80, 0xFFFF_FFFF_1234, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            lanes.fp[..2],
+            [0xFFFF_FFFF_3F80_0000, 0x3FF0_0000_0000_0000]
+        );
+    }
+
+    /// The ninth integer lies on the guest's stack (AAPCS64 C.14): the window is asked for and its first word is the image's.
+    #[test]
+    fn up_past_the_registers_reads_the_stack() {
+        let mut lanes = AtlLanes {
+            regs: [1, 2, 3, 4, 5, 6, 7, 8],
+            fp: [0; 8],
+            ret: [0; 2],
+        };
+        let mut window = [0; LANE_STACK];
+        window[0] = 9;
+        let words = up_lanes(AAPCS64, LP64D, &mut lanes, || window, Some(&[INT; 9]));
+        assert_eq!(words, Some([9, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(lanes.regs, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
     /// An image with `regs`, `fp` and `stack` as the banks' first lanes, the rest 0.
-    fn img(regs: &[u64], fp: &[u64], stack: &[u64]) -> AtlLanes {
-        let mut l = AtlLanes::default();
+    fn img(regs: &[u64], fp: &[u64], stack: &[u64]) -> Img {
+        let mut l = Img::default();
         l.regs[..regs.len()].copy_from_slice(regs);
         l.fp[..fp.len()].copy_from_slice(fp);
         l.stack[..stack.len()].copy_from_slice(stack);
@@ -1442,8 +1608,8 @@ mod place_tests {
             bits: 32,
             signed: false,
         }; 17];
-        assert!(up_lanes(AAPCS32, &AtlLanes::default(), Some(&words[..16])).is_some());
-        assert!(up_lanes(AAPCS32, &AtlLanes::default(), Some(&words)).is_none());
+        assert!(up(AAPCS32, &Img::default(), Some(&words[..16])).is_some());
+        assert!(up(AAPCS32, &Img::default(), Some(&words)).is_none());
     }
 
     /// The shorty `DIDJ` (result double; int, double, long) under a JNI method: env and class first (pointers), then the three (jni.h: `jint` signed 32, `jlong` signed 64). JNI_OnLoad (no shorty) is `(JavaVM*, void*)`; a shorty without a method's env is refused.
@@ -1507,8 +1673,8 @@ mod aapcs32_tests {
     const D3_5: u64 = 0x400C_0000_0000_0000;
     const F1_5: u64 = 0x3FC0_0000;
 
-    fn img(regs: &[u64], fp: &[u64], stack: &[u64]) -> AtlLanes {
-        let mut l = AtlLanes::default();
+    fn img(regs: &[u64], fp: &[u64], stack: &[u64]) -> Img {
+        let mut l = Img::default();
         l.regs[..regs.len()].copy_from_slice(regs);
         l.fp[..fp.len()].copy_from_slice(fp);
         l.stack[..stack.len()].copy_from_slice(stack);
@@ -1711,16 +1877,16 @@ mod aapcs32_tests {
             &[],
             &[F1_5],
         );
-        let a64 = up_lanes(AAPCS32, &guest, Some(&[I32, I64, Class::F32])).expect("fits");
+        let a64 = up(AAPCS32, &guest, Some(&[I32, I64, Class::F32])).expect("fits");
         assert_eq!(a64.regs[0] as u32, 0xFFFF_FFFF);
         assert_eq!(a64.regs[1], 0x1122_3344_5566_7788);
         assert_eq!(a64.fp[0], F1_5);
         let words: Vec<u64> = (1..=12).collect();
-        let raw = up_lanes(AAPCS32, &img(&[0x8000_0000, 2, 3, 4], &[], &words), None)
+        let raw = up(AAPCS32, &img(&[0x8000_0000, 2, 3, 4], &[], &words), None)
             .expect("sixteen words fit");
         assert_eq!(raw.regs[..8], [0x8000_0000, 2, 3, 4, 1, 2, 3, 4]);
         assert_eq!(raw.stack[..8], [5, 6, 7, 8, 9, 10, 11, 12]);
-        assert_eq!(up_lanes(AAPCS64, &guest, None), Some(guest));
+        assert_eq!(up(AAPCS64, &guest, None), Some(guest));
     }
 
     /// jni.h's narrow types as (class, a register holding junk above the value, x register an AArch64 compiler leaves, SysV register an x86_64 one does). AArch64 from NDK clang 21 -O2: a loaded or constant value of every narrow type is zero-extended (`ldrb w0`, `ldrh w0`, `mov w0, #255` for `(int8_t)-1`), the callee extends by its own type. SysV from the same compiler: the caller extends an argument by its type to 32 bits (`movsbl`, `movzwl`), its callee relies on it (`movslq %edi` of an `int8_t`).
@@ -1776,7 +1942,7 @@ mod aapcs32_tests {
             bits: 8,
             signed: true,
         };
-        let up = up_lanes(AAPCS64, &img(&[0x80], &[], &[]), Some(&[i8c])).expect("one register");
+        let up = up(AAPCS64, &img(&[0x80], &[], &[]), Some(&[i8c])).expect("one register");
         assert_eq!(up.regs[0] as u32, 0xFFFF_FF80);
     }
 
@@ -1816,7 +1982,7 @@ mod aapcs32_tests {
     #[test]
     fn ilp32_pointer_arguments_pass_below_4_gib_and_are_refused_above() {
         let _serial = REFUSED_LOCK.lock();
-        let mut host = AtlLanes::default();
+        let mut host = Img::default();
         host.regs[0] = 0xffff_ffff;
         // 2^32 + 0x10: truncated it would reach the guest as 0x10, another address
         host.regs[1] = 0x1_0000_0010;

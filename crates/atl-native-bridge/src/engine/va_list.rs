@@ -4,7 +4,7 @@
 //! The ARM (AAPCS32) guest's `va_list` ([`jvalues32`]): AAPCS32 B.1 `typedef struct __va_list { void *__ap; } va_list`, passed by value, so the lane holds `__ap` itself. Variadic calls use the base standard (AAPCS32 6.4.1 / 5.5: no VFP registers), and va_start spills r0-r3 contiguous with the stack arguments, so the list is one run of 4-byte words: a 4-byte type takes one, an 8-byte type (J, D, and F after promotion to double) the next 8-aligned pair (C.3 / C.12: doubleword-aligned arguments; clang `ARMABIInfo::EmitVAArg` rounds `__ap` up to the type's alignment).
 //! Types come from the shorty, as ART's own `CallXMethodV` and berberis `ConvertVAList` read them: Z B S C I promoted to an int slot, J and L a word, F promoted to double then narrowed, D a double. Guest addresses are host addresses (QEMU user mode, identity mapped).
 
-use atl_engine_api::AtlLanes;
+use atl_engine_api::{AtlLanes, LANE_STACK};
 
 /// AAPCS64 `va_list`.
 #[repr(C)]
@@ -45,6 +45,7 @@ pub(super) unsafe fn jvalues(va: usize, params: &[u8]) -> Result<Vec<u64>, Bad> 
 /// The `jvalue[]` of the arguments `params` of a `...` call, read from its lanes: `lanes` hold the call's registers and stack window as the callee's `va_start` saves them (AAPCS64 B.3). `fixed` counts the integer registers its named parameters take (JNI: env, object or class, methodID; one word each); the fp save area has no named slot. Stack arguments are read only inside the window, else [`Bad::Past`].
 pub(super) fn jvalues_lanes(
     lanes: &AtlLanes,
+    window: &[u64; LANE_STACK],
     fixed: usize,
     params: &[u8],
 ) -> Result<Vec<u64>, Bad> {
@@ -54,7 +55,7 @@ pub(super) fn jvalues_lanes(
     );
     let gr: [u64; GR_COUNT] = std::array::from_fn(|i| lanes.regs[i]);
     let vr: [u128; VR_COUNT] = std::array::from_fn(|i| u128::from(lanes.fp[i]));
-    let stack = lanes.stack.as_ptr() as usize;
+    let stack = window.as_ptr() as usize;
     let unnamed = (GR_COUNT - fixed) as i32;
     let mut v = VaList {
         stack,
@@ -63,8 +64,8 @@ pub(super) fn jvalues_lanes(
         gr_offs: -(unnamed * GR_SLOT),
         vr_offs: -(VR_COUNT as i32 * VR_SLOT),
     };
-    let end = stack + STACK_SLOT * lanes.stack.len();
-    // SAFETY: `gr` and `vr` are the save areas `gr_top` and `vr_top` end, so every slot `gp` / `fp` reads at `top + offs` lies in them; `end` bounds the stack reads to `lanes.stack`.
+    let end = stack + STACK_SLOT * window.len();
+    // SAFETY: `gr` and `vr` are the save areas `gr_top` and `vr_top` end, so every slot `gp` / `fp` reads at `top + offs` lies in them; `end` bounds the stack reads to `window`.
     unsafe { read(&mut v, end, params) }
 }
 
@@ -338,7 +339,7 @@ mod tests {
         l.regs[..5].copy_from_slice(&[0x1000, 0x2005, 0x41, 0x1_0000_0000, 7]);
         l.fp[0] = 2.5f64.to_bits();
         assert_eq!(
-            jvalues_lanes(&l, 3, b"JDI"),
+            jvalues_lanes(&l, &[0; LANE_STACK], 3, b"JDI"),
             Ok(vec![0x1_0000_0000, 2.5f64.to_bits(), 7])
         );
     }
@@ -359,9 +360,10 @@ mod tests {
         ]);
         l.fp[..8]
             .copy_from_slice(&[1.25, 0.5, 2.5, 1.75, 3.75, 2.25, 4.5, 3.125].map(f64::to_bits));
-        l.stack[..6].copy_from_slice(&[13, 0x7_0000_0004, 14, 5, 0xb02, 5.875f64.to_bits()]);
+        let mut window = [0; LANE_STACK];
+        window[..6].copy_from_slice(&[13, 0x7_0000_0004, 14, 5, 0xb02, 5.875f64.to_bits()]);
         assert_eq!(
-            jvalues_lanes(&l, 3, b"IDJFLIDJFIDJFIDJFLD"),
+            jvalues_lanes(&l, &window, 3, b"IDJFLIDJFIDJFIDJFLD"),
             Ok(vec![
                 11,
                 1.25f64.to_bits(),
@@ -389,9 +391,12 @@ mod tests {
     /// The stack window is `LANE_STACK` = 16 words: with x3..x7 taken by the first five longs, 21 longs read exactly the window; 22 are refused before the read past it. An unknown shorty character is refused too.
     #[test]
     fn aapcs64_variadic_lanes_window_bounds() {
-        let l = AtlLanes::default();
-        assert_eq!(jvalues_lanes(&l, 3, &[b'J'; 21]).map(|v| v.len()), Ok(21));
-        assert_eq!(jvalues_lanes(&l, 3, &[b'J'; 22]), Err(Bad::Past));
-        assert_eq!(jvalues_lanes(&l, 3, b"Q"), Err(Bad::Shorty(b'Q')));
+        let (l, w) = (AtlLanes::default(), [0; LANE_STACK]);
+        assert_eq!(
+            jvalues_lanes(&l, &w, 3, &[b'J'; 21]).map(|v| v.len()),
+            Ok(21)
+        );
+        assert_eq!(jvalues_lanes(&l, &w, 3, &[b'J'; 22]), Err(Bad::Past));
+        assert_eq!(jvalues_lanes(&l, &w, 3, b"Q"), Err(Bad::Shorty(b'Q')));
     }
 }

@@ -20,7 +20,7 @@ mod refused {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-        PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     use super::decode::{Access, decode, self_check};
@@ -171,7 +171,14 @@ mod refused {
         0
     }
 
-    unsafe extern "C" fn trap_ex(_: *mut c_void, _: u32, _: u32, _: *mut AtlLanes) {}
+    unsafe extern "C" fn trap_ex(
+        _: *mut c_void,
+        _: u32,
+        _: u32,
+        _: *mut AtlTrap,
+        _: *mut AtlLanes,
+    ) {
+    }
 
     unsafe extern "C" fn fault_report(_: *mut c_void, _: c_int, _: *mut c_void, _: *mut c_void) {}
 

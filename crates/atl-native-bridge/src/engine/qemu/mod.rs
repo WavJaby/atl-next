@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atl_engine_api::{
-    ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-    PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+    ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack, AtlTrap,
+    LANE_STACK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
 };
 
 use super::image::Image;
@@ -24,7 +24,7 @@ use super::{Config, HostThread, unsupported};
 mod arch;
 mod place;
 
-pub use super::dispatch::{Answer, OnTrap, Trap, on_trap};
+pub use super::dispatch::{Answer, Frame, OnTrap, Trap, on_trap};
 pub use arch::Arch;
 pub(super) use place::{DownSlot, down_abi};
 pub use place::{
@@ -217,51 +217,68 @@ unsafe extern "C" fn host_trap(_ctx: *mut c_void, kind: u32, _id: u32, regs: *co
     dispatch_trap(trap).x0
 }
 
-/// The engine's host trap for CALL and BIND (`atl_host.trap_ex`): the lanes in, the callback's answer out as `ret[0]`, `ret[1]` (a 32-bit guest's r1) and `fp[0]`.
+/// The stack arguments of one running CALL / BIND trap, asked from the engine (`atl_engine.stack_window`) only by a call that reads them.
+#[derive(Clone, Copy, Debug)]
+pub struct TrapStack(*mut AtlTrap);
+
+impl TrapStack {
+    /// The sixteen stack argument slots at the trapping guest's sp; a slot past its readable memory reads 0. Only inside the trap, on its thread.
+    pub fn words(self) -> [u64; LANE_STACK] {
+        let e = engine();
+        let window = e
+            .table
+            .stack_window
+            .unwrap_or_else(|| unsupported("engine table has no stack_window"));
+        let mut words = [0; LANE_STACK];
+        // SAFETY: handle is the engine's; the token is the running trap's (a TrapStack lives only in its Frame, whose lanes borrow ends with the trap); words holds LANE_STACK.
+        unsafe { window(e.handle, self.0, words.as_mut_ptr()) };
+        // break `qa_stack_off` (qemu-abi gate, `k`): stack word i arrives as word i+1
+        #[cfg(atl_qa_stack_off)]
+        let words = std::array::from_fn(|i| if i < 8 { words[(i + 1) % 8] } else { 0 });
+        words
+    }
+}
+
+/// The engine's host trap for CALL and BIND (`atl_host.trap_ex`): the lanes lent to the callback, its answer out as `ret[0]`, `ret[1]` (a 32-bit guest's r1) and `fp[0]`.
 ///
 /// # Safety
-/// The engine calls it with `lanes` pointing at one live `AtlLanes` (the ABI), read and answered before it returns.
-unsafe extern "C" fn host_trap_ex(_ctx: *mut c_void, kind: u32, id: u32, lanes: *mut AtlLanes) {
+/// The engine calls it with `lanes` pointing at one live, initialised `AtlLanes` it does not touch until this returns, and `trap` the token of the running trap (the ABI).
+unsafe extern "C" fn host_trap_ex(
+    _ctx: *mut c_void,
+    kind: u32,
+    id: u32,
+    trap: *mut AtlTrap,
+    lanes: *mut AtlLanes,
+) {
     const CALL: u32 = TrapKind::Call as u32;
     const BIND: u32 = TrapKind::Bind as u32;
-    // SAFETY: one AtlLanes at lanes, per the ABI.
-    let l = unsafe { lanes.read() };
+    // SAFETY: one AtlLanes at lanes, the host's alone until this returns, per the ABI.
+    let lanes = unsafe { &mut *lanes };
     // break `qa_v_lane` (qemu-abi gate, `v`): FP lane i arrives as lane i+1
     #[cfg(atl_qa_v_lane)]
-    let l = AtlLanes {
-        fp: std::array::from_fn(|i| if i < 8 { l.fp[(i + 1) % 8] } else { 0 }),
-        ..l
-    };
-    // break `qa_stack_off` (qemu-abi gate, `k`): stack word i arrives as word i+1
-    #[cfg(atl_qa_stack_off)]
-    let l = AtlLanes {
-        stack: std::array::from_fn(|i| if i < 8 { l.stack[(i + 1) % 8] } else { 0 }),
-        ..l
-    };
+    lanes.fp.rotate_left(1);
     // break `qa_x_lane` (qemu-abi gate, `x`): integer lanes 0 and 1 arrive swapped
     #[cfg(atl_qa_x_lane)]
-    let l = {
-        let mut l = l;
-        l.regs.swap(0, 1);
-        l
+    lanes.regs.swap(0, 1);
+    let frame = Frame {
+        lanes: &mut *lanes,
+        stack: TrapStack(trap),
     };
     let trap = match kind {
-        CALL => Trap::Call(l),
-        BIND => Trap::Bind { id, lanes: l },
+        CALL => Trap::Call(frame),
+        BIND => Trap::Bind { id, frame },
         other => unsupported(&format!(
             "qemu crossing: engine trap kind {other} on the CALL/BIND entry"
         )),
     };
     let answer = dispatch_trap(trap);
-    // SAFETY: lanes is the engine's and still live (the ABI); the engine sets the guest's result registers from these answers.
-    let out = unsafe { &mut *lanes };
-    out.ret[0] = answer.x0;
-    out.ret[1] = answer.x1;
-    out.fp[0] = answer.v0;
+    // the engine sets the guest's result registers from these
+    lanes.ret = [answer.x0, answer.x1];
+    lanes.fp[0] = answer.v0;
 }
 
 /// The callback [`boot`] installed, on one trap.
-fn dispatch_trap(trap: Trap) -> Answer {
+fn dispatch_trap(trap: Trap<'_>) -> Answer {
     let on_trap = ON_TRAP
         .get()
         .unwrap_or_else(|| unsupported("qemu crossing: a trap before boot installed its callback"));
@@ -386,7 +403,7 @@ pub fn run(
 }
 
 /// The trap callback of [`run`]: BOOT is the start, which `run` does itself, so it answers 0; the rest is [`on_trap`].
-fn on_boot(trap: Trap) -> Answer {
+fn on_boot(trap: Trap<'_>) -> Answer {
     match trap {
         Trap::Boot(_) => Answer::default(),
         other => on_trap(other),
@@ -632,8 +649,10 @@ mod tests {
         let id = u32::try_from((thunk - base) / THUNK_BYTES).expect("slot fits an id");
         // a * 100 + h with a = 1, h = 8 (x7: the seventh and eighth integer words reach the target from the stack)
         let mut lanes = atl_engine_api::AtlLanes::default();
-        lanes.regs[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(call_binding(Arch::Aarch64.rules(), id, &lanes).x0, 108);
+        lanes.regs.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        // no prototype: the stack window is asked for, its types unknown
+        let answer = call_binding(Arch::Aarch64.rules(), id, &mut lanes, || [0; LANE_STACK]);
+        assert_eq!(answer.x0, 108);
     }
 
     /// A binding bound with result class F64 answers its host function's fp result in v0, and x0 = 0. The target is a host double function of 5.0 halved (its one parameter is the first fp lane).
@@ -648,7 +667,7 @@ mod tests {
         let id = u32::try_from((thunk - base) / THUNK_BYTES).expect("slot fits an id");
         let mut lanes = atl_engine_api::AtlLanes::default();
         lanes.fp[0] = 5.0f64.to_bits();
-        let answer = call_binding(Arch::Aarch64.rules(), id, &lanes);
+        let answer = call_binding(Arch::Aarch64.rules(), id, &mut lanes, || [0; LANE_STACK]);
         assert_eq!((answer.x0, answer.v0), (0, 2.5f64.to_bits()));
     }
 
@@ -676,7 +695,8 @@ mod tests {
         let mut lanes = atl_engine_api::AtlLanes::default();
         lanes.regs[0] = 1;
         lanes.fp[0] = u64::from(3.0f32.to_bits());
-        let answer = call_binding(Arch::Aarch64.rules(), id, &lanes);
+        let no_stack = || panic!("a call without stack arguments asked for the stack");
+        let answer = call_binding(Arch::Aarch64.rules(), id, &mut lanes, no_stack);
         assert_eq!((answer.x0, answer.v0), (0, 0x4020_0000));
     }
 }
