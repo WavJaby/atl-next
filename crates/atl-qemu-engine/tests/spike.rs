@@ -503,11 +503,7 @@ mod spike {
         let code = page.cast::<u32>();
         // SAFETY: three words inside the page.
         unsafe { std::ptr::copy_nonoverlapping(CODE.as_ptr(), code, CODE.len()) };
-        g.map_pages(
-            page as usize,
-            4096,
-            page::READ | page::WRITE | page::EXEC,
-        )?;
+        g.map_pages(page as usize, 4096, page::READ | page::WRITE | page::EXEC)?;
         let r = hc_blocked(booted, page as u64, "rewrite behind the svc", || {
             // SAFETY: the page's second word; QEMU's write protection is lifted by its handler.
             unsafe { code.add(1).write_volatile(MOV_X0_2) };
