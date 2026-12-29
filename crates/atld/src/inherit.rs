@@ -105,7 +105,10 @@ pub fn inherit(stage: &Path, installed: &Path, package: &str) -> Result<Inherit>
         // inheritFileLocked: the APK's dex metadata (`<stem>.dm`) beside it, so the commit's pairing names both
         let dm = format!("{}.dm", name.trim_end_matches(".apk"));
         if installed.join(&dm).is_file() {
-            crate::stage_file(&installed.join(&dm), &stage.join(format!("{INHERITED}{dm}")))?;
+            crate::stage_file(
+                &installed.join(&dm),
+                &stage.join(format!("{INHERITED}{dm}")),
+            )?;
         }
         // inheritFileLocked: the digests of a carried APK and their signature, under the names the commit keeps (`<apk name>.digests`)
         let digests = format!("{}.digests", name.trim_end_matches(".apk"));
