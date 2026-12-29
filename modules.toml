@@ -352,3 +352,8 @@ exports = ["atl-wayland-wire"]
 crates = ["atl-labwc-setup"]
 exports = ["atl-labwc-setup"]
 uses = ["wayland-wire", "services-types"]
+
+# the one-shot dexopt helper atld starts in a sandbox of its own: AOSP's Artd (ART's profile, compile and needed checks) behind a cxx adapter (wrap/service.cpp); the protocol is services-types dexopt
+[artd]
+crates = ["atl-artd"]
+uses = ["generators", "services-types"]

@@ -171,6 +171,8 @@ pub fn runtime() -> Goals {
         // atld's zygote boots from the boot image (atld_run `Runtime::new` -> host_art.rs `use_boot_image`)
         "dex2oat",
         "profman",
+        // with those two, what atl-artd starts (host_art.rs ART_PROGRAMS)
+        "art_exec",
         // the APEX jars' JNI libraries (libframework-connectivity-tiramisu-jni: TrafficStats' static init aborts ZygoteInit without it)
         "platform-bootclasspath-jni",
         "libart",

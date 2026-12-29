@@ -503,7 +503,7 @@ fn select<'a>(
     (built, skipped)
 }
 
-/// The sonames DT_NEEDED of `package`'s executables must start with: its shared modules' file names (of `bin_needed` when given), in the order named.
+/// The sonames DT_NEEDED of `package`'s executables must start with: its shared modules' file names (of `bin_needed` when given), in the order named. A module linked by path (not `lib<name>.so`, atl-bridgegen converter.rs) is a link argument, after std's libraries: it leads nothing.
 fn leading_needed(package: &Package, graph: &Graph) -> Result<Vec<String>> {
     package
         .bin_needed
@@ -518,6 +518,7 @@ fn leading_needed(package: &Package, graph: &Graph) -> Result<Vec<String>> {
                 .map(str::to_owned)
                 .with_context(|| format!("{}: no file name", a.out.display()))
         })
+        .filter(|name| name.as_ref().map_or(true, |n| n.starts_with("lib")))
         .collect()
 }
 

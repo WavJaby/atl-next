@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "atl-artd"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "atl-artd"
+path = "src/main.rs"
+required-features = ["converter"]
+
+[package.metadata.atl]
+# artd: build.rs compiles its sources with its argv (links nothing). artd-aidl-ndk last: linked by path, after every -l
+converter = ["device/libartservice", "device/libarttools", "device/libart", "device/libartbase", "device/libdexfile", "device/libbase", "device/liblog", "device/libbinder_ndk", "device/libfstab", "device/libselinux", "device/artd", "device/artd-aidl-ndk"]
+
+[features]
+converter = []
+
+[dependencies]
+anyhow.workspace = true
+atl-services-types = { path = "../atl-services-types" }
+cxx.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+atl-bridgegen = { path = "../atl-bridgegen" }
+cxx-build.workspace = true
+
+[lints]
+workspace = true
