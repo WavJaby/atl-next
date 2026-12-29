@@ -16,7 +16,8 @@
 //! - `.lock`: held by the one atld using the root ([`lock`]), its pid inside.
 //! - `run/`: `atl run`'s own; `run/root` is the runtime root of the product's atld, its control socket inside ([`holder`]).
 //!
-//! Beside it, the cache root ([`cache_root`], `$XDG_CACHE_HOME/atl` for the user's data root): `apps/<package>/xdg-cache`, the package's host libraries' cache home ([`xdg_cache_dir`]). Deleting it loses only time.
+//! Beside it, the cache root ([`cache_root`], `$XDG_CACHE_HOME/atl` for the user's data root): `apps/<package>/xdg-cache`, the package's host libraries' cache home ([`xdg_cache_dir`]),
+//! and `apps/<package>/profiles/{cur,ref}`, its ART profiles ([`profile_cur_dir`], [`profile_ref_dir`]). Deleting it loses time, the current profile (made again by the app) and the reference profile (not made again: a cloud profile put there is lost).
 
 pub mod holder;
 
@@ -98,6 +99,37 @@ fn cache_root_in(
 /// One per package and in no other package's view: the package can write it, and its driver runs what it reads there.
 pub fn xdg_cache_dir(cache_root: &Path, package: &str) -> PathBuf {
     cache_root.join("apps").join(package).join("xdg-cache")
+}
+
+/// `apps/<package>/profiles/cur` under `cache_root`: the profile the app's ART saver writes while it runs, bound writable at `atl_android_paths::PROFILES_CUR/<package>`.
+/// AOSP's "clear cache" empties it; a new one is made by the saver, so deleting it loses only the profile.
+pub fn profile_cur_dir(cache_root: &Path, package: &str) -> PathBuf {
+    profiles_dir(cache_root, package).join("cur")
+}
+
+/// `apps/<package>/profiles/ref` under `cache_root`: the reference profile, written only by atld's compile step and bound read-only at `atl_android_paths::PROFILES_REF/<package>`.
+pub fn profile_ref_dir(cache_root: &Path, package: &str) -> PathBuf {
+    profiles_dir(cache_root, package).join("ref")
+}
+
+fn profiles_dir(cache_root: &Path, package: &str) -> PathBuf {
+    cache_root.join("apps").join(package).join("profiles")
+}
+
+/// Makes both profile dirs of `package` (mode 0700, as AOSP's `cur` dir is 0700 under the app uid) and returns them as (cur, ref).
+/// Called before the app starts: the saver opens `primary.prof` with `O_CREAT` but does not make its directory.
+pub fn prepare_profiles(cache_root: &Path, package: &str) -> Result<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let cur = profile_cur_dir(cache_root, package);
+    let rf = profile_ref_dir(cache_root, package);
+    for dir in [&cur, &rf] {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    Ok((cur, rf))
 }
 
 /// The tree not yet split per package: `device/data`, Android's /data minus the packages' dirs.
@@ -353,6 +385,34 @@ mod tests {
             root("/home/u/.local/share/atl", None),
             Path::new("/home/u/.local/share/atl/cache")
         );
+    }
+
+    /// Both profile dirs sit beside xdg-cache under the cache root, never in the data root; `prepare_profiles` makes them 0700 and is idempotent.
+    #[test]
+    fn profile_dirs_are_made_beside_xdg_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = scratch("profiles");
+        assert_eq!(
+            profile_cur_dir(&cache, "p.q"),
+            cache.join("apps/p.q/profiles/cur")
+        );
+        assert_eq!(
+            profile_ref_dir(&cache, "p.q"),
+            cache.join("apps/p.q/profiles/ref")
+        );
+        let (cur, rf) = prepare_profiles(&cache, "p.q").unwrap();
+        assert!(cur.is_dir() && rf.is_dir());
+        assert_eq!(
+            std::fs::metadata(&cur).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&rf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        prepare_profiles(&cache, "p.q").unwrap();
+        // the cur dir of another package is not this package's
+        assert!(!profile_cur_dir(&cache, "p.r").exists());
     }
 
     /// The old tree as app-data-xdg left it: each item moves to its apps/ name, content intact; staging is not a package and stays.

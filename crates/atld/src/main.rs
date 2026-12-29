@@ -41,8 +41,8 @@ use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::valid_package_name;
 use atl_android_paths::{
     DATA, DATA_APP, DATA_USER, DATA_USER_DE, DATA_XDG_CACHE, KEYSTORE_DB, METADATA, PROC_CPUINFO,
-    PRODUCT, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT,
-    SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
+    PRODUCT, PROFILES_CUR, PROFILES_REF, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE,
+    SYSTEM, SYSTEM_EXT, SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
 };
 use atl_broker::control::{
     self, ProcessGroup, Request, Response, ScanEnd, StagedName, StartRequest,
@@ -2215,6 +2215,8 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
         "--zygote".to_owned(),
         format!("-Xbootclasspath-locations:{boot}"),
         "-Xnoimage-dex2oat".to_owned(),
+        // AOSP AndroidRuntime.cpp startVm adds it unconditionally: the saver writes each app's profile to its cur dir (apps/<pkg>/profiles/cur)
+        "-Xjitsaveprofilinginfo".to_owned(),
         "com.android.internal.os.ZygoteInit".to_owned(),
         format!("--abi-list={abi_list}"),
         "--enable-lazy-preload".to_owned(),
@@ -2675,6 +2677,24 @@ impl Host {
         })
     }
 
+    /// The package's profile dirs under the cache root ([`atl_data_root::prepare_profiles`]), made here like [`Self::xdg_cache`]: `cur` writable at `PROFILES_CUR/<package>` (the app's saver
+    /// writes `primary.prof` there), `ref` read-only at `PROFILES_REF/<package>` (AOSP: the app reads the reference profile, never writes it). Both are the package's own; no other package sees them.
+    fn profiles(&self, package: &str) -> Result<[Mount; 2]> {
+        let (cur, rf) = atl_data_root::prepare_profiles(&self.root.cache_root, package)?;
+        Ok([
+            Mount {
+                host: cur,
+                at: PathBuf::from(format!("{PROFILES_CUR}/{package}")),
+                writable: true,
+            },
+            Mount {
+                host: rf,
+                at: PathBuf::from(format!("{PROFILES_REF}/{package}")),
+                writable: false,
+            },
+        ])
+    }
+
     /// A package's own external dirs (`apps/<package>/external/{data,obb}`), bound at Android/{data,obb}/<package> under the shared storage root, with /sdcard linked to that root: no permission needed,
     /// never the root itself (plan Storage/SAF).
     fn external_storage(&self, package: &str) -> ([Mount; 2], Link) {
@@ -2791,6 +2811,7 @@ impl Host {
         mounts.extend(external);
         mounts.extend(self.package_mounts(&req.package, system));
         mounts.push(self.xdg_cache(&req.package)?);
+        mounts.extend(self.profiles(&req.package)?);
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
         // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {

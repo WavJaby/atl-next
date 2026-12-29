@@ -126,6 +126,10 @@ pub const DATA_USER_DE: &str = "/data/user_de";
 /// resolved with no variable set, so their caches are where they were; fontconfig's writable cache is `fontconfig/` under it.
 /// An app on a device cannot list /data (0771 system:system) and finds nothing under this name.
 pub const DATA_XDG_CACHE: &str = "/data/.cache";
+/// The current profiles of user 0 (`Environment.getDataProfilesDeDirectory`): `<PROFILES_CUR>/<package>/primary.prof` is the app's own, written by its ART saver (AOSP LoadedApk.registerAppInfoToArt).
+pub const PROFILES_CUR: &str = "/data/misc/profiles/cur/0";
+/// The reference profiles (`Environment.getDataRefProfilesDePackageDirectory`): `<PROFILES_REF>/<package>`; read-only for the app (AOSP: group-readable, only the shared app gid reads it).
+pub const PROFILES_REF: &str = "/data/misc/profiles/ref";
 /// keystore2's database dir (keystore2.rc: `/system/bin/keystore2 /data/misc/keystore`), its argv[1].
 pub const KEYSTORE_DB: &str = "/data/misc/keystore";
 /// Host dir under a data root that atld binds at [`KEYSTORE_DB`] in keystore2's sandbox only: outside `device/data`, so no app sandbox's /data reaches it.

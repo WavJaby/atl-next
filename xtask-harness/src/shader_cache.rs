@@ -4,6 +4,7 @@
 //! - start 1: both find their cache dir empty and load nothing from it: `two` comes after `one` stored the same program, so a shared cache would answer it;
 //! - start 2: each loads the program from the cache (Mesa's own `cache_info` line), and finds only its own marker file beside it;
 //! - host side: each package's dir ([`atl_data_root::xdg_cache_dir`]) holds its own marker and no other;
+//! - host side: each package's `primary.prof` ([`atl_data_root::profile_cur_dir`]) is written when the fixture asks its ART for it (SIGUSR1; atld kills the app before an exit save), in AOSP's 015 format; its ref dir stays empty;
 //! - the app's environment names one cache, the app's own ([`DATA_XDG_CACHE`], which fontconfig finds no other way), never the desktop's, and no home, as on a device.
 //!
 //! [`RENDER_ENV`]: the software driver, on every host: WSL's d3d12 driver stores next to nothing. It is the test environment's choice, the product sets none of it.
@@ -90,6 +91,11 @@ fn stored(dir: &Path) -> bool {
         e.metadata()
             .is_ok_and(|m| m.is_dir() && stored(&e.path()) || m.is_file() && m.len() > DB_HEADER)
     })
+}
+
+/// `primary.prof` in `cur` starts with AOSP's profile header: magic `pro\0`, version `015\0` (profile_compilation_info.cc kProfileMagic, kProfileVersion).
+fn profile_ok(cur: &Path) -> bool {
+    std::fs::read(cur.join("primary.prof")).is_ok_and(|b| b.starts_with(b"pro\x00015\x00"))
 }
 
 /// The markers (Main.java: a file named as its package) directly in `dir`, by fixture name.
@@ -200,8 +206,18 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         )
         .every(LOOP_POLL);
         let outcome = until_child(&done, &mut atld);
+        // the saver answers the app's SIGUSR1 on its own thread: the profiles are waited for like the caches
+        let cache = atl_data_root::cache_root(&data_root);
+        let profiled = || {
+            NAMES
+                .iter()
+                .all(|n| profile_ok(&atl_data_root::profile_cur_dir(&cache, &package(n))))
+        };
         let until = Instant::now() + STORED;
-        while outcome.is_ok() && !dirs.iter().all(|d| stored(d)) && Instant::now() < until {
+        while outcome.is_ok()
+            && !(dirs.iter().all(|d| stored(d)) && profiled())
+            && Instant::now() < until
+        {
             std::thread::sleep(LOOP_POLL);
         }
         let ended = match &outcome {
@@ -260,6 +276,17 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         checks.push((
             format!("host: {name}'s dir holds entries and its own marker only"),
             stored(dir) && markers(dir) == [name],
+        ));
+    }
+    // cur: written by the save the fixture forced; ref stays empty until atld's compile step writes it
+    let cache = atl_data_root::cache_root(&data_root);
+    for name in NAMES {
+        let pkg = package(name);
+        checks.push((
+            format!("host: {name}'s profile is written in AOSP's 015 format, its ref dir empty"),
+            profile_ok(&atl_data_root::profile_cur_dir(&cache, &pkg))
+                && std::fs::read_dir(atl_data_root::profile_ref_dir(&cache, &pkg))
+                    .is_ok_and(|mut d| d.next().is_none()),
         ));
     }
     let rows: Vec<(&str, bool)> = checks.iter().map(|(w, ok)| (w.as_str(), *ok)).collect();
