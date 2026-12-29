@@ -11,6 +11,9 @@ flush and per-thread regions work as before, and there is no second
 allocator. The search data ends where the header begins, its length is
 kept in the header.
 
+Code blocks start at a 64-byte boundary, on riscv64 at 8: laid-out bytes
+cost more there than a shared line (measured on AX45MP).
+
 The header is now as far from its code as the region is large (up to
 1 GiB by default). Reach each host needs to the header:
 - x86_64: +-2 GiB, rel32 (unchanged).
@@ -30,16 +33,17 @@ Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
  accel/tcg/translate-all.c        | 16 +++++++++-------
- include/exec/translation-block.h |  7 ++++++-
- include/tcg/tcg.h                |  5 +++++
+ include/exec/translation-block.h |  4 +++-
+ include/tcg/tcg.h                | 10 ++++++++++
  tcg/aarch64/tcg-target.c.inc     | 33 +++++++++++++++++++++++---------
  tcg/loongarch64/tcg-target.c.inc | 28 +++++++++++++++++++--------
  tcg/region.c                     |  4 ++++
+ tcg/riscv64/tcg-target.h         |  3 +++
  tcg/tcg.c                        | 21 ++++++++++----------
- 7 files changed, 79 insertions(+), 35 deletions(-)
+ 8 files changed, 84 insertions(+), 35 deletions(-)
 
 diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
-index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..2f61e7265a25498340254858fabddbe0f92c89b4 100644
+index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..cee884a9bdedbab7ee5d33fc25ff152c050b579e 100644
 --- a/accel/tcg/translate-all.c
 +++ b/accel/tcg/translate-all.c
 @@ -137,7 +137,7 @@ static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
@@ -76,7 +80,7 @@ index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..2f61e7265a25498340254858fabddbe0
      qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
 -        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
 -                 CODE_GEN_ALIGN));
-+        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size, TB_CODE_ALIGN));
++        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size, TCG_TARGET_TB_CODE_ALIGN));
  
      /* init jump list */
      qemu_spin_init(&tb->jmp_lock);
@@ -94,7 +98,7 @@ index 2cc5cc18cc8ad1314bf3c04612d29376480d6358..2f61e7265a25498340254858fabddbe0
          return existing_tb;
      }
 diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
-index c86c413d95dbd4d48e91d0b96f77154efb1d1b57..eb4c1912557972750cc6cc980fc6e4823f46b6e8 100644
+index c86c413d95dbd4d48e91d0b96f77154efb1d1b57..f73da2cc9fc3e0329f6bf80ebe08d393b162f315 100644
 --- a/include/exec/translation-block.h
 +++ b/include/exec/translation-block.h
 @@ -132,6 +132,8 @@ struct TranslationBlock {
@@ -106,7 +110,7 @@ index c86c413d95dbd4d48e91d0b96f77154efb1d1b57..eb4c1912557972750cc6cc980fc6e482
      uintptr_t jmp_target_addr[2]; /* target address */
  
      /*
-@@ -156,9 +158,12 @@ struct TranslationBlock {
+@@ -156,7 +158,7 @@ struct TranslationBlock {
      uintptr_t jmp_dest[2];
  };
  
@@ -114,17 +118,24 @@ index c86c413d95dbd4d48e91d0b96f77154efb1d1b57..eb4c1912557972750cc6cc980fc6e482
 +/* The alignment of code_gen_buffer. */
  #define CODE_GEN_ALIGN  16
  
-+/* The alignment of each TB's first instruction. */
-+#define TB_CODE_ALIGN   64
-+
  /* Hide the qatomic_read to make code a little easier on the eyes */
- static inline uint32_t tb_cflags(const TranslationBlock *tb)
- {
 diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
-index fc564a1c12724ab29442942cca1e21a5c1792927..256a0267d7a59f9c7f3d0936fde00ac6d22019ff 100644
+index fc564a1c12724ab29442942cca1e21a5c1792927..cc7cd9cf87681d9ec635194bfe3d8bbef811f223 100644
 --- a/include/tcg/tcg.h
 +++ b/include/tcg/tcg.h
-@@ -392,6 +392,11 @@ struct TCGContext {
+@@ -81,6 +81,11 @@ typedef uint64_t tcg_insn_unit;
+ /* The port better have done this.  */
+ #endif
+ 
++/* Alignment of each TB's first instruction: a host's tcg-target.h may lower it. */
++#ifndef TCG_TARGET_TB_CODE_ALIGN
++#define TCG_TARGET_TB_CODE_ALIGN 64
++#endif
++
+ typedef struct TCGRelocation TCGRelocation;
+ struct TCGRelocation {
+     QSIMPLEQ_ENTRY(TCGRelocation) next;
+@@ -392,6 +397,11 @@ struct TCGContext {
      size_t code_gen_buffer_size;
      void *code_gen_ptr;
      void *data_gen_ptr;
@@ -294,8 +305,20 @@ index 1145f35085cf045d54ca8e2c54ebf00e6e96ad17..e6a833e89d037f238c839ca0d1a0ef81
          g_assert(size <= s->code_gen_buffer_size);
          total += size;
      }
+diff --git a/tcg/riscv64/tcg-target.h b/tcg/riscv64/tcg-target.h
+index 9c0bc5f8f6c578b9d7fc9d41479cf708bf762e26..8ee5a341cd65a067e130907f52f413c68846aac5 100644
+--- a/tcg/riscv64/tcg-target.h
++++ b/tcg/riscv64/tcg-target.h
+@@ -61,4 +61,7 @@ typedef enum {
+ 
+ #define TCG_REG_ZERO  TCG_REG_ZERO
+ 
++/* Measured on AX45MP: 8 is faster than 64, laid-out bytes count more. */
++#define TCG_TARGET_TB_CODE_ALIGN 8
++
+ #endif
 diff --git a/tcg/tcg.c b/tcg/tcg.c
-index 59cfdb0d1f10f7130d872e201dbfca6d4ba793d9..779bcd7cf5aec9b070c0bed9e23ef5749ba84cab 100644
+index 59cfdb0d1f10f7130d872e201dbfca6d4ba793d9..7430830abb4fffba861094628699b9fd68b43379 100644
 --- a/tcg/tcg.c
 +++ b/tcg/tcg.c
 @@ -1901,22 +1901,23 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
@@ -320,7 +343,7 @@ index 59cfdb0d1f10f7130d872e201dbfca6d4ba793d9..779bcd7cf5aec9b070c0bed9e23ef574
 -                qatomic_set(&s->code_gen_ptr, next);
 -                return tb;
 +        if (s->code_gen_ptr) {
-+            code = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, TB_CODE_ALIGN);
++            code = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, TCG_TARGET_TB_CODE_ALIGN);
 +            tb = (void *)ROUND_DOWN((uintptr_t)s->code_gen_tbdata
 +                                    - sizeof(TranslationBlock),
 +                                    __alignof__(TranslationBlock));
