@@ -59,6 +59,7 @@ use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
 use atl_platform_host::pipewire_context;
 use atl_platform_host::wayland_context::{self, AppContext};
+use atld::art_env;
 
 /// A process's desktop contexts ([`Host::contexts`]), held until it ends: the compositor and PipeWire serve its sockets exactly while it lives.
 type Held = (Option<AppContext>, Option<pipewire_context::AppContext>);
@@ -203,6 +204,9 @@ struct Args {
     /// The api-impl dex (its ParsingPackageUtils.Callback forwarder): the installer VM's `-Djava.class.path`.
     #[arg(long)]
     installer_class_path: PathBuf,
+    /// atl-artd executable: AOSP's dexopt service, one call per process, run in the broker's dexopt profile.
+    #[arg(long)]
+    artd: PathBuf,
     /// A device ABI with its instruction set (repeat, preferred first): `<abi>=<isa>` (arches.toml row key); only ABIs the tree can run: they are `ro.product.cpu.abilist*`, the zygote's `--abi-list` and, forwarded to the services, primaryCpuAbi's instruction sets.
     #[arg(long = "abi", required = true)]
     abis: Vec<String>,
@@ -2425,26 +2429,6 @@ impl End {
     }
 }
 
-/// ANDROID_ROOT & co. and the library path: the environment of an ART process (the converter's staged ART root `art`); app processes and the installer.
-fn art_env(
-    art: &Path,
-    lib: &(OsString, OsString),
-    log_tags: &OsString,
-) -> Vec<(OsString, OsString)> {
-    [
-        ("ANDROID_ROOT", art.to_path_buf()),
-        ("ANDROID_ART_ROOT", art.join("com.android.art")),
-        ("ANDROID_I18N_ROOT", art.join("com.android.i18n")),
-        ("ANDROID_TZDATA_ROOT", art.join("com.android.tzdata")),
-        ("ANDROID_DATA", PathBuf::from(DATA)),
-        ("LD_BIND_NOW", PathBuf::from("1")),
-    ]
-    .into_iter()
-    .map(|(k, v)| (OsString::from(k), v.into_os_string()))
-    .chain([lib.clone(), ("ANDROID_LOG_TAGS".into(), log_tags.clone())])
-    .collect()
-}
-
 impl Host {
     /// stdout + stderr of an app process: one pipe atld copies into `log/<name>.log` + its tail ring (appended) under [`Host::log_limits`] ([`applog`]); a drop also gives one atld line when the
     /// pipe ends.
@@ -4464,6 +4448,11 @@ fn run(a: &Args) -> Result<ExitCode> {
     let (night_arguments, night) = desktop_night(
         a.follow_desktop_theme,
         &atl_platform_host::PlatformColorScheme,
+    );
+    anyhow::ensure!(
+        a.artd.is_file(),
+        "--artd {}: no such file",
+        a.artd.display()
     );
     let installer_env: Vec<(OsString, OsString)> = art_env(&a.art_root, &lib, &a.log_tags)
         .into_iter()
