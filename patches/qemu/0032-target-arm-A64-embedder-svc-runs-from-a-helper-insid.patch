@@ -235,7 +235,7 @@ index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca
 +}
 +#endif
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index a02465444170ecd7713977bb2a875f50f0407a85..d862af51a78b777dcbcf3ae63a308b437f140b4d 100644
+index bdd9c7830398fe06d2941554e39b93be30d4075d..8c4a7aa890342088280c7c93152589be736bbe1c 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
 @@ -23,6 +23,9 @@
