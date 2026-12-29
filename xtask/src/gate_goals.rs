@@ -367,6 +367,8 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("native-activity", runtime_gralloc),
     // the WebView's activity renders through hwui
     ("host-proxy", runtime_gralloc),
+    // the same, through a WebView
+    ("block-ads", runtime_gralloc),
     ("composer", runtime_gralloc),
     ("compositor", || {
         Goals::host(&["servicemanager", "service", "libgui"]).with(native_load())

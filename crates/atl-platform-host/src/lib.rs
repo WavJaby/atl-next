@@ -34,6 +34,8 @@ pub use atl_platform_host_linux::cgroup_scope;
 /// The name this machine gives itself, as a native program reads it: `/etc/machine-info` `PRETTY_HOSTNAME`, else the static hostname in `/etc/hostname`; `None` where neither names it.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::device_name;
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::download;
 /// Both clocks read together, in ns, for atld: the alarm and sensor services' read. The app process reads its boot clock through `atl_platform_ui::boottime_ns`: each process group reads the clock through its own platform crate, so the two are not duplicates.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::now;

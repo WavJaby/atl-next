@@ -11,10 +11,31 @@ use atl_specialize::Landlock;
 use crate::table::{Input, KEYBOARD_FILES, keyboard_path};
 use crate::tree::{Error, Tree};
 
+/// The ad list atld keeps under the cache root (atld ad_block).
+pub const AD_LIST_FILE: &str = "ad-hosts.txt";
+
+/// `--block-ads` (atld ad_block): ad hosts answer 0.0.0.0 / :: to every app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BlockAds {
+    #[default]
+    Off,
+    On,
+}
+
+impl std::fmt::Display for BlockAds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BlockAds::Off => "off",
+            BlockAds::On => "on",
+        })
+    }
+}
+
 /// What one launch chooses beyond the tree: the product flags of atld, in the order [`atld_argv`] emits them.
 #[derive(Clone, Debug)]
 pub struct Session {
     /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, ATL ends with its last app (`--idle-exit`, the one that `atl start` turns off), the host network as Wi-Fi, dark mode following the desktop, held keys tilting the device (`auto`: only a host without an accelerometer).
+    /// `block_ads` (off by default) blocks ad hosts.
     pub mouse_touch: bool,
     pub esc_back: bool,
     pub idle_exit: IdleExitArg,
@@ -23,6 +44,7 @@ pub struct Session {
     pub tilt_keys: TiltKeys,
     /// The debug overlay's start state (`--debug-overlay`); the chord toggles it at run time either way.
     pub debug_overlay: OverlayMode,
+    pub block_ads: BlockAds,
     /// The runtime root atld builds (`--root`).
     pub root: PathBuf,
     pub data_root: PathBuf,
@@ -65,6 +87,7 @@ impl Session {
             follow_desktop_theme: true,
             tilt_keys: TiltKeys::Auto,
             debug_overlay: OverlayMode::Off,
+            block_ads: BlockAds::Off,
             root,
             data_root,
             desktop_home: None,
@@ -112,6 +135,8 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         os(&session.tilt_keys.to_string()),
         os("--debug-overlay"),
         os(&session.debug_overlay.to_string()),
+        os("--block-ads"),
+        os(&session.block_ads.to_string()),
     ]);
     for (host, at) in &tree.placed {
         a.push("--file".into());

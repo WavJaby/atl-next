@@ -330,6 +330,7 @@ fn atl_run_plans_the_product_launch() {
         ("--follow-desktop-theme", "true"),
         ("--tilt-keys", "auto"),
         ("--debug-overlay", "off"),
+        ("--block-ads", "off"),
         ("--ui", "gtk"),
         ("--landlock", "required"),
         ("--launch", "org.example.app"),
@@ -380,6 +381,18 @@ fn atl_run_plans_the_product_launch() {
             [mode.to_string()]
         );
     }
+    // `atl run --block-ads on` reaches atld
+    let (_, argv) = run::plan(
+        &root,
+        &data,
+        &run::StartSettings {
+            block_ads: crate::BlockAds::On,
+            ..run::StartSettings::default()
+        },
+        run::Launch::Run(&target),
+    )
+    .unwrap();
+    assert_eq!(values(&strings(argv), "--block-ads"), ["on"]);
     assert_eq!(
         std::fs::read_to_string(data.join(".format")).unwrap(),
         "1\n"

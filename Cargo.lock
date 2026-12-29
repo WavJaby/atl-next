@@ -660,6 +660,7 @@ dependencies = [
  "pipewire",
  "pkg-config",
  "rustix",
+ "soup3",
  "thiserror",
  "toml",
  "tracing",
