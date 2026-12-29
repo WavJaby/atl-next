@@ -574,6 +574,7 @@ fn main() -> Result<()> {
     state.set_autostart(&a.autostart);
     state.prune(|name| table.snapshot().by_name(name).is_some());
     installer.launcher_sync();
+    installer.dexopt_sync();
     if let Some(dir) = &a.system_dir {
         // a failed save is logged, not a start failure (package_state.rs: the state never fails a start); the next save replaces the file
         if let Err(e) = state.save() {

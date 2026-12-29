@@ -4,7 +4,37 @@
 use anyhow::{Context, Result, anyhow};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+/// Counts each package's code changes, so that files compiled beside the installed code are put in place only where that code is still the one they were compiled from.
+#[derive(Debug, Default)]
+pub struct CodeChanges(Mutex<BTreeMap<String, u64>>);
+
+impl CodeChanges {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, u64>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What [`CodeChanges::unchanged`] compares, taken before the code is read.
+    pub fn seen(&self, package: &str) -> u64 {
+        self.lock().get(package).copied().unwrap_or(0)
+    }
+
+    /// `package`'s code (and its view) changes while the returned guard lives.
+    pub fn change(&self, package: &str) -> MutexGuard<'_, BTreeMap<String, u64>> {
+        let mut changes = self.lock();
+        *changes.entry(package.to_owned()).or_insert(0) += 1;
+        changes
+    }
+
+    /// Runs `swap` with no code change under way, only if none happened since `seen`.
+    pub fn unchanged<T>(&self, package: &str, seen: u64, swap: impl FnOnce() -> T) -> Option<T> {
+        let changes = self.lock();
+        (changes.get(package).copied().unwrap_or(0) == seen).then(swap)
+    }
+}
 
 /// Puts the staged code dir `staged` at `code`. `code` exists: an atomic RENAME_EXCHANGE, and true = the old code is now at `staged`. Else `staged` is renamed to `code`, false.
 /// A filesystem without RENAME_EXCHANGE refuses the update, naming it; no second path: two renames would leave a state between the old code and the new.

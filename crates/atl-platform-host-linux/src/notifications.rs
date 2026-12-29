@@ -8,11 +8,16 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use atl_platform_host_api::{
     DesktopNotification, NotificationError, NotificationTier, Notifications, Posted, Urgency,
 };
+use zbus::connection::Builder;
 use zbus::{Connection, Variant};
+
+/// How long one call may wait for its answer: a running service answers in milliseconds, one the bus has to start within seconds. A hung one must hold neither atld's control lane nor its exit.
+const CALL_LIMIT: Duration = Duration::from_secs(5);
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -28,6 +33,11 @@ pub struct FdoNotifications {
     fdo: AtomicBool,
     /// key -> the id the service gave its notification
     ids: Mutex<HashMap<String, u32>>,
+}
+
+/// The connection of `builder`, each call on it given [`CALL_LIMIT`].
+fn limited(builder: Builder<'_>) -> Option<Connection> {
+    zbus::block_on(builder.method_timeout(CALL_LIMIT).build()).ok()
 }
 
 /// A call's outcome: answered, or refused because the name has no owner.
@@ -88,7 +98,7 @@ fn served(bus: &Connection) -> bool {
 
 impl Notifications for FdoNotifications {
     fn connect() -> Self {
-        let bus = zbus::block_on(Connection::session()).ok();
+        let bus = limited(Builder::session());
         let fdo = bus.as_ref().is_some_and(served);
         FdoNotifications {
             bus,
@@ -165,5 +175,41 @@ impl Notifications for FdoNotifications {
                 Ok(false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    /// A service that takes a call and never answers costs the caller [`CALL_LIMIT`], not its life.
+    #[test]
+    fn a_hung_service_does_not_hold_the_caller() {
+        let (client, server) = UnixStream::pair().expect("a socket pair");
+        let server = std::thread::spawn(move || {
+            zbus::block_on(
+                Builder::unix_stream(server)
+                    .server(zbus::Guid::generate())
+                    .p2p()
+                    .build(),
+            )
+        });
+        let service = FdoNotifications {
+            bus: limited(Builder::unix_stream(client).p2p()),
+            fdo: AtomicBool::new(true),
+            ids: Mutex::new(HashMap::new()),
+        };
+        // held to the end: it reads nothing and answers nothing
+        let _server = server.join().expect("its thread").expect("the server");
+        assert!(service.bus.is_some(), "no connection");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answered = service.call::<_, ()>("CloseNotification", &(1u32,));
+            tx.send(answered.map(|_| ()))
+        });
+        let answered = rx.recv_timeout(CALL_LIMIT * 2).expect("the call ends");
+        assert!(answered.is_err(), "{answered:?}");
     }
 }

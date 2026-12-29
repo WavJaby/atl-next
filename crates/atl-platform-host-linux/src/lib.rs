@@ -24,6 +24,7 @@ mod memory;
 mod network;
 mod notifications;
 pub mod pipewire_context;
+mod power;
 mod proxy;
 mod timezone;
 pub mod wayland_context;
@@ -39,6 +40,7 @@ pub use locale::ui_locale;
 pub use memory::HostMemoryInfo;
 pub use network::HostNetwork;
 pub use notifications::FdoNotifications;
+pub use power::on_mains;
 pub use timezone::time_zone;
 
 use std::marker::PhantomData;

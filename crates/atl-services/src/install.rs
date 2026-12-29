@@ -14,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 use atl_android_paths::{DATA_APP, DATA_SYSTEM, DATA_USER, DATA_USER_DE};
 use atl_broker::control::StagedName;
 use atl_parcelables::android::content::pm::{ApplicationInfo, PackageInfo};
+use atl_services_types::dexopt::QueueEntry;
 use atl_services_types::native_libs::{SupportedAbi, instruction_set};
 use atl_services_types::packages::Library;
 use atl_services_types::permission::TARGET_SDK_RUNTIME_PERMISSIONS;
@@ -315,6 +316,26 @@ impl Installer {
             self.control
                 .launcher_entries(p, launcher_entries::entries(&packages, p));
         }
+    }
+
+    /// Tells atld what the idle compile may work on: every /data package as installed now (system packages lie on read-only partitions).
+    pub fn dexopt_sync(&self) {
+        let Some(host) = self.config.abis.first() else {
+            return;
+        };
+        let packages = self.table.snapshot();
+        let queue = packages
+            .all()
+            .iter()
+            .filter(|r| r.app().flags & FLAG_SYSTEM == 0)
+            .filter_map(|r| {
+                Some(QueueEntry {
+                    package: r.name().to_owned(),
+                    plan: dexopt::plan(r, &packages, &host.isa)?,
+                })
+            })
+            .collect();
+        self.control.dexopt_queue(queue);
     }
 
     /// The boot's end: every package with launcher entries, then the list of them (atld drops the data root's entries of any other).
@@ -705,6 +726,7 @@ impl Installer {
         }
         // the freezes end last: a package starts again only once its version is recorded and its state saved (D6)
         drop(frozen);
+        self.dexopt_sync();
         Published {
             reports,
             audience: Audience {
@@ -2231,7 +2253,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["com.example.two"]
         );
-        assert_eq!(requests, ["Install", "Abandon", "Install", "Commit"]);
+        assert_eq!(
+            requests,
+            ["Install", "Abandon", "Install", "Commit", "DexoptQueue"]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -8,7 +8,11 @@
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="35" />
 
-    <application android:label="ATL dexopt">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <application android:label="ATL dexopt" android:hardwareAccelerated="false">
+        <service android:name=".Main$Hold" android:foregroundServiceType="specialUse" />
         <!-- no window, no hardware rendering: this gate stages no EGL driver -->
         <activity android:name=".Main" android:exported="true"
             android:hardwareAccelerated="false"

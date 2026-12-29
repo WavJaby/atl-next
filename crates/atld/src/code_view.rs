@@ -34,7 +34,7 @@ fn remove(dir: &Path) -> Result<()> {
 }
 
 /// `to`: a new dir holding `from`'s tree, each file a hard link.
-fn link_tree(from: &Path, to: &Path) -> Result<()> {
+pub fn link_tree(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     for entry in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let entry = entry?;
@@ -78,6 +78,17 @@ pub fn prepare(data_root: &Path, package: &str, code: &Path) -> Result<()> {
 pub fn publish(data_root: &Path, package: &str) -> Result<()> {
     let staged = staged(data_root, package);
     if code_swap::replace(&staged, &shown(data_root).join(package))? {
+        remove(&staged)?;
+    }
+    Ok(())
+}
+
+/// Shows `oat`, `package`'s new compiled files, in place of the view's `oat/`, in one syscall.
+pub fn replace_oat(data_root: &Path, package: &str, oat: &Path) -> Result<()> {
+    let staged = staged(data_root, package);
+    remove(&staged)?;
+    link_tree(oat, &staged)?;
+    if code_swap::replace(&staged, &shown(data_root).join(package).join("oat"))? {
         remove(&staged)?;
     }
     Ok(())

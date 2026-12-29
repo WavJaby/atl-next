@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The dexopt helper (atl-artd, `atl_services_types::dexopt`): one call ([`run`]) is a process in the broker's dexopt profile over one package's code and profile directories, its reply read back.
-//! [`compile`] is AOSP's install-time pass over a package (libartservice Dexopter): per APK the profile (the reference one if usable, else primary.prof of the `.dm`, else the embedded one), the filter and the compile.
+//! [`compile`] is AOSP's pass over a package, at install and when idle (libartservice Dexopter): per APK the profile (the reference one if usable, else primary.prof of the `.dm`, else the embedded one), the filter and the compile.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -46,6 +46,36 @@ pub struct Paths {
     pub log: PathBuf,
 }
 
+static HELPER_STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many helper processes [`run`] has started (the idle pass logs its own: the dexopt gate reads it).
+pub fn helper_starts() -> u64 {
+    HELPER_STARTS.load(Ordering::Relaxed)
+}
+
+/// The helper's `Reply::Err`: ART refused the one call (a profile it cannot read, say). Every other failure of [`run`] is the process's own.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "atl-artd: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A refused profile call: AOSP logs it and goes on without that profile (Utils.getOrInitReferenceProfile, Dexopter.mergeProfiles).
+fn or_noted(reply: Result<Reply>, what: &str, note: &dyn Fn(&str)) -> Result<Option<Reply>> {
+    match reply {
+        Err(e) if e.is::<Refused>() => {
+            note(&format!("{what}: {e}"));
+            Ok(None)
+        }
+        r => r.map(Some),
+    }
+}
+
 /// The path the sandbox shows `package`'s file `name` at: what a [`Command`]'s dex names.
 pub fn shown(package: &str, name: &str) -> String {
     format!("{DATA_APP}/{package}/{name}")
@@ -65,6 +95,7 @@ pub fn run(
     )?);
     let spawn = spawn_of(paths, command, reply.try_clone()?)?;
     let start = Instant::now();
+    HELPER_STARTS.fetch_add(1, Ordering::Relaxed);
     let mut process = broker
         .spawn_dexopt(spawn)
         .with_context(|| format!("starting {}", paths.helper.display()))?;
@@ -90,7 +121,7 @@ pub fn run(
         .next_back()
         .and_then(|l| serde_json::from_str::<Reply>(l).ok());
     match parsed {
-        Some(Reply::Err(why)) => bail!("atl-artd: {why}"),
+        Some(Reply::Err(why)) => Err(Refused(why).into()),
         Some(r) if status.success() => Ok(r),
         _ => {
             remove_partial(paths)?;
@@ -178,6 +209,26 @@ pub struct Pending {
     pub id: String,
 }
 
+/// Which pass [`compile`] makes.
+pub struct Job {
+    /// AOSP's compilation reason, written into the compiled file
+    pub reason: &'static str,
+    /// the idle pass: merge the app's own profile over the reference one first, and leave an APK whose compiled code is up to date
+    pub idle: bool,
+    /// say what would be compiled, run no dex2oat; no profile is left to commit
+    pub dry: bool,
+    /// an idle pass asks ART whether the compiled code is current; false (the dexopt gate's break) takes it for current
+    pub stale: bool,
+}
+
+/// The pass of an install.
+pub const INSTALL: Job = Job {
+    reason: "install",
+    idle: false,
+    dry: false,
+    stale: true,
+};
+
 /// Compiles the APKs of `plan` that hold code into `paths.oat_dir`, all within `limit` together: `speed-profile` where a profile is found (and the manifest allows compiled code), else `verify`.
 /// Err: the first failure; the caller removes `oat/`, the tmp profiles are removed here.
 /// The profile order is AOSP's (Utils.getOrInitReferenceProfile; `<apk>.prof` cannot be in a staging dir). `note` takes what AOSP logs and goes on from (an unusable external profile).
@@ -185,6 +236,7 @@ pub fn compile(
     broker: &Broker,
     paths: &Paths,
     plan: &Plan,
+    job: &Job,
     limit: Duration,
     cancel: &AtomicBool,
     note: &dyn Fn(&str),
@@ -197,6 +249,7 @@ pub fn compile(
             "the time limit of {} s is over",
             limit.as_secs()
         );
+        ensure!(!cancel.load(Ordering::Relaxed), "atl-artd cancelled");
         run(broker, paths, command, left, cancel)
     };
     // what a killed run left
@@ -222,16 +275,47 @@ pub fn compile(
                 Reply::Needed { .. } => {}
                 r => bail!("needed: {r:?}"),
             }
-            let profile = if plan.verify_only {
+            let mut profile = if plan.verify_only {
                 None
             } else {
                 reference_profile(&call, paths, &package, &dex, &apk.name, note)?
             };
+            let mut merged = false;
+            if job.idle && !plan.verify_only {
+                let reply = call(&Command::Merge {
+                    package: package.clone(),
+                    dex: dex.clone(),
+                    base: profile.clone(),
+                });
+                match or_noted(reply, "the app's profile is not merged", note)? {
+                    Some(Reply::Merge { tmp: Some(id) }) => {
+                        profile = Some(ProfileArg::Tmp(id));
+                        merged = true;
+                    }
+                    Some(Reply::Merge { tmp: None }) | None => {}
+                    Some(r) => bail!("merge: {r:?}"),
+                }
+            }
             let filter = if profile.is_some() {
                 "speed-profile"
             } else {
                 "verify"
             };
+            // no new profile information: compile only what ART would not load as it is (a new framework image, a lower filter, no file)
+            if job.idle && !merged {
+                if !job.stale {
+                    continue;
+                }
+                match call(&Command::Needed(target(filter)))? {
+                    Reply::Needed { needed: false, .. } => continue,
+                    Reply::Needed { .. } => {}
+                    r => bail!("needed: {r:?}"),
+                }
+            }
+            if job.dry {
+                done.filters.push((apk.name.clone(), filter));
+                continue;
+            }
             if let Some(ProfileArg::Tmp(id)) = &profile {
                 done.pending.push(Pending {
                     dex: dex.clone(),
@@ -247,7 +331,7 @@ pub fn compile(
                 // a `primary.vdex` in it saves the verification
                 dm,
                 input_vdex: false,
-                reason: "install".to_owned(),
+                reason: job.reason.to_owned(),
                 target_sdk: plan.target_sdk,
                 // AOSP ReasonMapping: everything but boot compiles at background priority
                 background: true,
@@ -261,10 +345,10 @@ pub fn compile(
         }
         Ok(())
     })();
-    if let Err(e) = result {
+    if result.is_err() || job.dry {
         remove_partial(paths)?;
-        return Err(e);
     }
+    result?;
     Ok(done)
 }
 
@@ -275,7 +359,8 @@ pub struct Compiled {
     pub pending: Vec<Pending>,
 }
 
-fn dm_name(apk: &str) -> String {
+/// The dex metadata file beside `apk`.
+pub fn dm_name(apk: &str) -> String {
     format!("{}.dm", apk.trim_end_matches(".apk"))
 }
 
@@ -288,13 +373,14 @@ fn reference_profile(
     note: &dyn Fn(&str),
 ) -> Result<Option<ProfileArg>> {
     // after an update the old one stands only if ART accepts it for the new dex
-    match call(&Command::Usable {
+    let reply = call(&Command::Usable {
         package: package.to_owned(),
         dex: dex.to_owned(),
-    })? {
-        Reply::Usable(true) => return Ok(Some(ProfileArg::Ref)),
-        Reply::Usable(false) => {}
-        r => bail!("usable: {r:?}"),
+    });
+    match or_noted(reply, "the reference profile is not used", note)? {
+        Some(Reply::Usable(true)) => return Ok(Some(ProfileArg::Ref)),
+        Some(Reply::Usable(false)) | None => {}
+        Some(r) => bail!("usable: {r:?}"),
     }
     let dm = paths.code.iter().any(|(n, _)| *n == dm_name(apk));
     for source in dm

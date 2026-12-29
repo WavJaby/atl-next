@@ -186,6 +186,12 @@ pub enum Request {
     LauncherSync {
         packages: Vec<String>,
     },
+    /// The installed /data packages the idle compile works on, as the package tables have them now: `replace` starts the list anew (a long one comes in several messages, the protocol's packet limit).
+    /// atld compiles them while nothing is in use. Answered [`Response::Noted`].
+    DexoptQueue {
+        replace: bool,
+        packages: Vec<atl_services_types::dexopt::QueueEntry>,
+    },
     /// `Process.setProcessGroup`: the CPU weight of the cgroup leaf of a process atld started, by host pid. Answered [`Response::Noted`], also where `cpu` is not delegated (nothing changes then).
     SetProcessGroup {
         pid: i32,
@@ -307,6 +313,7 @@ impl Request {
             | Request::Withdraw { .. }
             | Request::LauncherEntries { .. }
             | Request::LauncherSync { .. }
+            | Request::DexoptQueue { .. }
             | Request::Use { .. }
             | Request::Network
             | Request::DiskSpace

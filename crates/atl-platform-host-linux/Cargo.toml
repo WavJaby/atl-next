@@ -38,3 +38,7 @@ pkg-config.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# a peer-to-peer connection stands for a hung notification service
+zbus = { workspace = true, features = ["p2p"] }

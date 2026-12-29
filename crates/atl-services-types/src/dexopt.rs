@@ -130,6 +130,13 @@ pub struct Plan {
     pub libraries: Vec<String>,
 }
 
+/// One installed package the idle compile may work on (control `DexoptQueue`): its plan as an install would make it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub package: String,
+    pub plan: Plan,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanApk {
     pub name: String,

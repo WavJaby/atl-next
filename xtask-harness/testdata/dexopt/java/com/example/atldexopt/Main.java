@@ -2,6 +2,17 @@
 package com.example.atldexopt;
 
 import android.app.Activity;
+import android.app.AlarmManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -25,17 +36,22 @@ public class Main extends Activity {
         super.onCreate(savedInstanceState);
         File oat = new File(new File(getApplicationInfo().sourceDir).getParentFile(), "oat");
         TreeSet<String> mapped = new TreeSet<>();
+        String inode = "none";
         try (BufferedReader maps = new BufferedReader(new FileReader("/proc/self/maps"))) {
             for (String line = maps.readLine(); line != null; line = maps.readLine()) {
                 int at = line.indexOf(oat.getPath() + "/");
                 if (at >= 0) {
                     mapped.add(line.substring(line.lastIndexOf('/') + 1));
+                    if (line.endsWith("/base.odex")) {
+                        inode = line.split(" +")[4];
+                    }
                 }
             }
         } catch (IOException e) {
             Log.e(TAG, "maps", e);
         }
         Log.i(TAG, "oat=" + oat.exists() + " mapped=" + String.join(",", mapped));
+        Log.i(TAG, "odex-inode=" + inode);
         // JIT activity: the methods get profiling info, and the saved profile names them
         long sum = 0;
         for (int i = 0; i < CALLS; i++) {
@@ -54,7 +70,39 @@ public class Main extends Activity {
         } catch (ErrnoException e) {
             Log.e(TAG, "kill", e);
         }
+        useLaterIfTold();
         finish();
+    }
+
+    /** The gate's idle stage: with `files/use` there, an alarm starts a foreground service once the app has gone -- a use no control request announces. */
+    private void useLaterIfTold() {
+        if (!new File(getFilesDir(), "use").delete()) {
+            return;
+        }
+        PendingIntent start = PendingIntent.getForegroundService(this, 0, new Intent(this, Hold.class), PendingIntent.FLAG_IMMUTABLE);
+        // long enough for the idle compile to be under way
+        getSystemService(AlarmManager.class)
+                .set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 5000, start);
+    }
+
+    /** In use for a moment. */
+    public static class Hold extends Service {
+        @Override
+        public int onStartCommand(Intent intent, int flags, int startId) {
+            NotificationChannel channel = new NotificationChannel(TAG, TAG, NotificationManager.IMPORTANCE_LOW);
+            getSystemService(NotificationManager.class).createNotificationChannel(channel);
+            Notification shown = new Notification.Builder(this, TAG)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .build();
+            startForeground(1, shown, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            new Handler(getMainLooper()).postDelayed(this::stopSelf, 500);
+            return START_NOT_STICKY;
+        }
+
+        @Override
+        public IBinder onBind(Intent intent) {
+            return null;
+        }
     }
 
     /** "denied (cause)" when this app cannot create the file: a read-only or absent directory, or another app's. */

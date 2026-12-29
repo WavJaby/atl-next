@@ -35,7 +35,7 @@ use std::process::{Child, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::valid_package_name;
@@ -89,6 +89,7 @@ mod code_swap;
 mod code_view;
 mod desktop;
 mod exit;
+mod idle_dexopt;
 use exit::{IdleClock, Usage};
 mod host_props;
 mod inherit;
@@ -413,6 +414,9 @@ struct Args {
     /// How long one install's compile may take, ms, all APKs together; the default is artd's own limit for one dex2oat (installs wait on one lane).
     #[arg(long, default_value_t = DEXOPT_LIMIT_MS)]
     dexopt_limit_ms: u64,
+    /// Test only: the idle compile misbehaves (the dexopt gate's breaks).
+    #[arg(long, value_enum)]
+    break_idle_dexopt: Option<idle_dexopt::Break>,
     /// How long, ms, each system process (the services, gralloc, servicemanager, binderd) gets at the run's end between its stop request (SIGTERM; binderd: its admin connection closed) and
     /// SIGKILL: what it takes to write its exit totals (`diag: total`) and end. App processes are SIGKILLed, as AOSP kills them. The C4 config's CLI layer: no TOML layer exists yet.
     #[arg(long, default_value_t = STOP_GRACE_MS)]
@@ -1361,6 +1365,8 @@ struct Installd {
     boot_jars: Vec<PathBuf>,
     break_dexopt_context: bool,
     dexopt_limit: Duration,
+    /// what the idle compile may not swap over
+    code_changes: code_swap::CodeChanges,
     /// every installer run's options (`installer_options`): the desktop adaptation switches, then the VM options + `-Djava.class.path` (the api-impl dex)
     options: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
@@ -1800,6 +1806,7 @@ impl Host {
                 &self.broker,
                 &paths,
                 &plan,
+                &dexopt::INSTALL,
                 i.dexopt_limit,
                 &AtomicBool::new(false),
                 &|note| log(format_args!("install session {session}: {package}: {note}")),
@@ -1931,6 +1938,8 @@ impl Host {
             .data()
             .join("app")
             .join(atl_broker::control::staging_name(session));
+        // held to the end: the code, its view and the reference profiles change together
+        let _changing = i.code_changes.change(package);
         let swap = (|| -> Result<bool> {
             ensure!(
                 valid_package_name(package),
@@ -2250,6 +2259,7 @@ impl Host {
             "{package:?}: not a package name"
         );
         let dir = self.root.package(package, atl_data_root::Item::Apk);
+        let _changing = self.installd.code_changes.change(package);
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
             log(format_args!("removed code of {package}"));
@@ -2569,6 +2579,8 @@ struct Host {
     app_logs: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// The desktop's notification service: the services' `Notify` / `Withdraw` requests land here (notifications plan N2: the sandboxed services have no session bus).
     notifications: PlatformNotifications,
+    /// The idle compile's queue and cancel flag.
+    idle_dexopt: idle_dexopt::IdleDexopt,
     /// The desktop's launcher entries of this data root's apps.
     desktop: desktop::Desktop,
     /// test only: false = `LauncherSync` removes nothing
@@ -2894,6 +2906,12 @@ impl Host {
     /// writes `primary.prof` there), `ref` read-only at `PROFILES_REF/<package>` (AOSP: the app reads the reference profile, never writes it). Both are the package's own; no other package sees them.
     fn profiles(&self, package: &str) -> Result<[Mount; 2]> {
         let (cur, rf) = self.profile_dirs(package)?;
+        // the idle compile's order: the last used first
+        let used = atl_data_root::dexopt_used_file(&self.root.cache_root, package);
+        if let Err(e) = std::fs::File::create(&used).and_then(|f| f.set_modified(SystemTime::now()))
+        {
+            log(format_args!("{}: {e}", used.display()));
+        }
         Ok([
             Mount {
                 host: cur,
@@ -3172,7 +3190,12 @@ impl Host {
             Some(h) => log(format_args!("in use: {h}")),
             None => log(format_args!("{}", idle_line(clock.policy()))),
         }
-        clock.used(holder, Instant::now());
+        if holder.is_some() {
+            self.idle_dexopt.used();
+        }
+        if clock.used(holder, Instant::now()) {
+            self.idle_dexopt.idle_began(&mut clock);
+        }
     }
 
     /// The main loop's question: the policy when the run ends now. From a Some on, the run is ending.
@@ -3200,9 +3223,13 @@ impl Host {
                 return ENDING.to_owned();
             }
             clock.begin_request(Instant::now());
+            self.idle_dexopt.cancel();
         }
         let reply = answer();
-        self.clock().end_request(Instant::now());
+        let mut clock = self.clock();
+        if clock.end_request(Instant::now()) {
+            self.idle_dexopt.idle_began(&mut clock);
+        }
         reply
     }
 
@@ -3596,6 +3623,10 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             } => host
                 .launcher_entries(&package, (category, flags), entries)
                 .map(|()| Response::Noted),
+            Request::DexoptQueue { replace, packages } => {
+                host.dexopt_queue(replace, packages);
+                Ok(Response::Noted)
+            }
             Request::LauncherSync { packages } => if host.desktop_sync {
                 host.desktop.sync(&packages)
             } else {
@@ -4803,6 +4834,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             desktop
         },
         desktop_sync: !a.no_desktop_sync,
+        idle_dexopt: idle_dexopt::IdleDexopt::new(a.break_idle_dexopt),
         unshown: Mutex::new(BTreeSet::new()),
         unmigrated,
         installd: Installd {
@@ -4812,6 +4844,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             boot_jars: a.boot_jars.clone(),
             break_dexopt_context: a.break_dexopt_context,
             dexopt_limit: Duration::from_millis(a.dexopt_limit_ms),
+            code_changes: code_swap::CodeChanges::default(),
             options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
             env: installer_env,
@@ -4873,6 +4906,12 @@ fn run(a: &Args) -> Result<ExitCode> {
                 let _ = control_ended.send(());
             })?;
     }
+    let idle_job = {
+        let host = Arc::clone(&host);
+        std::thread::Builder::new()
+            .name("idle-dexopt".into())
+            .spawn(move || idle_dexopt::run(host))?
+    };
     // the services install the sessions at their start (atl_services::install): the files through the control socket, the rest by argument
     let mut services_args: Vec<OsString> = session_args;
     for abi in &a.abis {
@@ -5084,13 +5123,20 @@ fn run(a: &Args) -> Result<ExitCode> {
             Err(RecvTimeoutError::Disconnected) => bail!("the run's end channel closed"),
         }
     };
-    // the run's end has begun: from here an app's death is the teardown's (kill_apps below)
-    host.ending.store(true, Ordering::Release);
+    // the run's end has begun: from here an app's death is the teardown's (kill_apps below), and the idle compile stops
+    {
+        let clock = host.clock();
+        host.ending.store(true, Ordering::Release);
+        host.idle_dexopt.quit(&clock);
+    }
     // the services' night and network waits hold a control lane each: end them, else the teardown waits the whole grace for the connection
     if let Some(night) = &host.night {
         night.close();
     }
     host.network.close();
+    if idle_job.join().is_err() {
+        log(format_args!("idle dexopt: its thread panicked"));
+    }
     // why the run ends, one line on every exit path (an error's is main's): run-apk forwards it
     log(format_args!("{RUN_ENDS}{}", end.reason()));
     // a daemon that died after the last poll still gets its verdict, and is not stopped below

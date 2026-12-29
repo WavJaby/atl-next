@@ -264,6 +264,22 @@ impl ControlSocket {
         );
     }
 
+    /// `packages` are all the idle compile may work on, sent in packets under the protocol's limit.
+    pub fn dexopt_queue(&self, packages: Vec<atl_services_types::dexopt::QueueEntry>) {
+        const PACKET: usize = 16;
+        let mut chunks = packages.chunks(PACKET);
+        let first = chunks.next().unwrap_or_default();
+        for (i, chunk) in std::iter::once(first).chain(chunks).enumerate() {
+            self.noted(
+                "dexopt queue",
+                &Request::DexoptQueue {
+                    replace: i == 0,
+                    packages: chunk.to_vec(),
+                },
+            );
+        }
+    }
+
     /// `packages` are all that have entries.
     pub fn launcher_sync(&self, packages: Vec<String>) {
         self.noted("launcher sync", &Request::LauncherSync { packages });

@@ -2,20 +2,25 @@
 //! `xtask test dexopt`: the dexopt helper atl-artd as atld runs it (`atld::dexopt::run`: the broker's dexopt profile and its seccomp filter), over a fixture package (a generated class, [`METHODS`] methods; no signature needed).
 //! needed(verify) -> merge of the app's own profile -> dexopt verify -> not needed; needed(speed-profile) -> rewrite from the `.dm` -> dexopt speed-profile (no reference profile before the commit) -> commit -> not needed.
 //! Each odex's compiler filter is the asked one, and the profile-compiled one holds more code than the `verify` one (dex2oat silently drops to `verify` on an unusable profile).
+//! A truncated `cur` and `ref` profile, which profman rejects, are noted and passed over by `atld::dexopt::compile`, at install and when idle.
 //! Then the install half, under atld ([`install`]): the fixture app (testdata/dexopt) says which files of its `oat/` ART mapped -- with an embedded profile `speed-profile`, without one `verify`, `base.odex` mapped in both; dex2oat
 //! refusing its command line (`dalvik.vm.dex2oat-flags`) and a time limit too short (`--dexopt-limit-ms`) each leave the app installed and running without an `oat/`.
 //! Then the profile half ([`profile_saved`], A5): the app saves `primary.prof` in its `cur` dir while it runs; profman's dump names a method the fixture ran; the app sees only its own profile dirs and may not write `ref` or another app's `cur`.
-//! Breaks: `context` (atld `--break-dexopt-context`: a class loader context no app has, so ART does not take the odex); `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); `profile-option` (atld `--break-profile-option`: no `-Xjitsaveprofilinginfo`) and `profile-readonly` (atld `--break-profile-readonly`: `cur` read-only); each must be red.
+//! Breaks: `context` (atld `--break-dexopt-context`: a class loader context no app has, so ART does not take the odex); `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); `profile-option` (atld `--break-profile-option`: no `-Xjitsaveprofilinginfo`) and `profile-readonly` (atld `--break-profile-readonly`: `cur` read-only); the idle stages' own breaks (atld `--break-idle-dexopt`: `no-job`, `no-stale`, `no-cancel`, `no-use-cancel`); each must be red.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_broker::Broker;
-use atl_services_types::dexopt::{Command as Call, Location, Profile, Reply, Source, Target};
+use atl_services_types::dexopt::{
+    Command as Call, Location, Plan, PlanApk, Profile, Reply, Source, Target,
+};
 use atld::dexopt::{self, Paths};
 
 use crate::atld_run::{self, Package, Runtime};
@@ -53,7 +58,7 @@ pub struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Deliberate break that must turn the gate red: `syscall`, `no-dex2oat`, `context`.
-    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context", "profile-option", "profile-readonly"])]
+    #[arg(long, value_parser = ["no-job", "no-stale", "no-cancel", "no-use-cancel", "syscall", "no-dex2oat", "context", "profile-option", "profile-readonly"])]
     r#break: Option<String>,
     /// Print each reply.
     #[arg(long)]
@@ -192,6 +197,78 @@ impl Run<'_> {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// A boot classpath other than the one the files were compiled against: ART wants them made again (what a new framework image is to the idle compile).
+    fn stale(&mut self) -> Result<()> {
+        self.needed("speed-profile", false)?;
+        let jar = self.paths.boot.pop().context("no boot jar")?;
+        let answer = self.needed("speed-profile", true);
+        self.paths.boot.push(jar);
+        answer.context("another boot classpath")?;
+        println!("{CMD}: another boot classpath: the compiled files are stale");
+        Ok(())
+    }
+
+    /// A `cur` and a `ref` profile cut short, which profman rejects: each is noted and passed over, at install and when idle, and the package still compiles.
+    fn rejected_profiles(&self) -> Result<()> {
+        let reference = self.paths.ref_dir.join("primary.prof");
+        let whole = std::fs::read(&reference)?;
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(&reference, cut)?;
+        std::fs::write(self.paths.cur_dir.join("primary.prof"), cut)?;
+        let plan = Plan {
+            isa: self.isa.clone(),
+            target_sdk: TARGET_SDK,
+            debuggable: false,
+            verify_only: false,
+            apks: vec![PlanApk {
+                name: "base.apk".to_owned(),
+                context: "PCL[]".to_owned(),
+            }],
+            libraries: Vec::new(),
+        };
+        let idle = dexopt::Job {
+            reason: "bg-dexopt",
+            idle: true,
+            dry: false,
+            stale: true,
+        };
+        for (job, noted) in [
+            (&dexopt::INSTALL, &["the reference profile is not used"][..]),
+            (
+                &idle,
+                &[
+                    "the reference profile is not used",
+                    "the app's profile is not merged",
+                ],
+            ),
+        ] {
+            let notes = RefCell::new(String::new());
+            dexopt::compile(
+                self.broker,
+                &self.paths,
+                &plan,
+                job,
+                LIMIT,
+                &AtomicBool::new(false),
+                &|note| {
+                    notes.borrow_mut().push_str(note);
+                    notes.borrow_mut().push('\n');
+                },
+            )
+            .with_context(|| format!("truncated profiles, the {} compile", job.reason))?;
+            let notes = notes.into_inner();
+            for want in noted {
+                ensure!(
+                    notes.contains(want),
+                    "truncated profiles, the {} compile: no {want:?} note: {notes}",
+                    job.reason
+                );
+            }
+        }
+        println!("{CMD}: truncated cur and ref profiles: noted, the package compiles");
         Ok(())
     }
 
@@ -343,7 +420,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .to_owned();
     let log = work.join("artd.log");
     let (broker, _binderd) = binder::start_binderd(root, &out, &work.join("binderd.log"))?;
-    let run = Run {
+    let mut run = Run {
         broker: &broker,
         paths: Paths {
             helper,
@@ -374,6 +451,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         Ok(())
     } else {
         run.scenario()
+            .and_then(|()| run.stale())
+            .and_then(|()| run.rejected_profiles())
     };
     let fails: Vec<String> = helper_half
         .and_then(|()| {
@@ -598,6 +677,12 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
         let rt = rt.with_atld_args(&["--break-dexopt-context"]);
         return compiled("context", &rt, &profiled, "speed-profile");
     }
+    // the idle compile's breaks run its stages alone, expected red
+    if let Some(broken @ ("no-job" | "no-stale" | "no-cancel" | "no-use-cancel")) =
+        args.r#break.as_deref()
+    {
+        return idle_compile(runtime()?, &work, &fixture, Some(broken));
+    }
     // A5: the breaks run the profile half alone, expected red
     let saver_rt = runtime()?;
     let profile_break = match args.r#break.as_deref() {
@@ -623,5 +708,314 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
     uncompiled("dex2oat-fails", &failing, "dex2oat")?;
     // shorter than one helper process's start
     let limited = runtime()?.with_atld_args(&["--dexopt-limit-ms", "20"]);
-    uncompiled("time-limit", &limited, "time limit")
+    uncompiled("time-limit", &limited, "time limit")?;
+    idle_compile(runtime()?, &work, &fixture, None)
+}
+
+/// The filler methods of the idle stages' APK: what profman needs a profile to name (100 new ones or more) and more.
+const FILLER: usize = 400;
+
+/// The APK of the idle stages (the fixture with a class of [`FILLER`] methods it never calls) and a profile naming them, as the app's own use would leave one.
+fn filler(rt: &Runtime, work: &Path, fixture: &Path) -> Result<(PathBuf, PathBuf)> {
+    let copy = work.join("idle-fixture");
+    let java = copy.join("java/com/example/atldexopt");
+    std::fs::create_dir_all(&java)?;
+    for file in [
+        "AndroidManifest.xml",
+        "java/com/example/atldexopt/Main.java",
+    ] {
+        std::fs::copy(fixture.join(file), copy.join(file))?;
+    }
+    let methods: String = (0..FILLER)
+        .map(|i| {
+            format!("static int m{i}(int[] v) {{ int t = {i}; for (int x : v) {{ t = t * 31 + x; }} return t; }}\n")
+        })
+        .collect();
+    std::fs::write(
+        java.join("Filler.java"),
+        format!("package com.example.atldexopt;\nclass Filler {{\n{methods}}}\n"),
+    )?;
+    let apk = rt
+        .apk
+        .build(&copy, &work.join("apk-idle"), &[], None, None)?;
+    let class = "Lcom/example/atldexopt/Filler;";
+    let text = work.join("filler-profile.txt");
+    let lines: String = (0..FILLER)
+        .map(|i| format!("HSP{class}->m{i}([I)I\n"))
+        .collect();
+    std::fs::write(&text, format!("{lines}{class}\n"))?;
+    let profile = work.join("filler.prof");
+    let made = Command::new(rt.art.art.join("bin/profman"))
+        .env("LD_LIBRARY_PATH", &rt.art.lib_path)
+        .env("ANDROID_ROOT", &rt.art.art)
+        .env("ANDROID_LOG_TAGS", "*:e")
+        .arg(format!("--create-profile-from={}", text.display()))
+        .arg(format!("--apk={}", apk.display()))
+        .arg("--dex-location=base.apk")
+        .arg(format!("--reference-profile-file={}", profile.display()))
+        .output()
+        .context("running profman")?;
+    ensure!(made.status.success(), "profman: {}", made.status);
+    Ok((apk, profile))
+}
+
+/// The host pid of a `dex2oat64` below process `ancestor`.
+fn dex2oat_below(ancestor: u32) -> Option<u32> {
+    let parent = |pid: u32| -> Option<(String, u32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (head, tail) = stat.rsplit_once(") ")?;
+        let comm = head.split_once('(')?.1.to_owned();
+        Some((comm, tail.split(' ').nth(1)?.parse().ok()?))
+    };
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|&pid| {
+            let Some((comm, mut up)) = parent(pid) else {
+                return false;
+            };
+            if !comm.starts_with("dex2oat") {
+                return false;
+            }
+            while up > 1 && up != ancestor {
+                up = parent(up).map_or(0, |(_, next)| next);
+            }
+            up == ancestor
+        })
+}
+
+/// A running dex2oat below atld, stopped where it is so that it cannot end by itself.
+struct HeldDex2oat(u32, rustix::process::Pid);
+
+impl HeldDex2oat {
+    /// Waits for one and stops it, checking its nice value.
+    fn stop_next(atld: u32) -> Result<Self> {
+        let dex2oat = awaited("dex2oat", IDLE_LIMIT, || dex2oat_below(atld))?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(dex2oat)?).context("pid 0")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::STOP)?;
+        let stat = std::fs::read_to_string(format!("/proc/{dex2oat}/stat"))?;
+        let nice = stat
+            .rsplit_once(") ")
+            .and_then(|(_, t)| t.split(' ').nth(16))
+            .context("no nice")?;
+        ensure!(nice == "10", "idle: dex2oat runs at nice {nice}");
+        Ok(Self(dex2oat, pid))
+    }
+
+    /// Its end, at most [`FRONT_LIMIT`] from now; milliseconds. Left running again where it does not end.
+    fn gone(&self) -> Result<u128> {
+        let start = Instant::now();
+        let gone = awaited("end of dex2oat", FRONT_LIMIT, || {
+            (!Path::new(&format!("/proc/{}", self.0)).exists()).then(|| start.elapsed())
+        });
+        if gone.is_err() {
+            let _ = rustix::process::kill_process(self.1, rustix::process::Signal::CONT);
+        }
+        Ok(gone?.as_millis())
+    }
+}
+
+/// Two builds of one boot jar with different classes: an APK is a jar ART reads.
+fn boot_jars(rt: &Runtime, work: &Path) -> Result<(PathBuf, PathBuf)> {
+    let build = |name: &str| -> Result<PathBuf> {
+        let source = work.join(name);
+        let java = source.join("java/atl/gate");
+        std::fs::create_dir_all(&java)?;
+        std::fs::write(
+            source.join("AndroidManifest.xml"),
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"atl.gate.boot\"><uses-sdk android:minSdkVersion=\"21\" /><application android:hasCode=\"true\" /></manifest>\n",
+        )?;
+        std::fs::write(
+            java.join("Boot.java"),
+            format!(
+                "package atl.gate;\npublic class Boot {{ public static void {name}() {{}} }}\n"
+            )
+            .replace('-', "_"),
+        )?;
+        rt.apk
+            .build(&source, &work.join(format!("apk-{name}")), &[], None, None)
+    };
+    Ok((build("boot-one")?, build("boot-two")?))
+}
+
+/// Waits until `get` answers, at most `limit`.
+fn awaited<T>(what: &str, limit: Duration, mut get: impl FnMut() -> Option<T>) -> Result<T> {
+    let until = Instant::now() + limit;
+    loop {
+        if let Some(found) = get() {
+            return Ok(found);
+        }
+        ensure!(Instant::now() < until, "idle: no {what} within {limit:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The `index`-th line of `log` holding `part`, once it is there.
+fn nth_line(log: &Path, part: &str, index: usize) -> Result<String> {
+    awaited(
+        &format!("{part:?} line in {}", log.display()),
+        IDLE_LIMIT,
+        || {
+            atl_diag::logfiles::read(log)
+                .lines()
+                .filter(|l| l.contains(part))
+                .nth(index)
+                .map(str::to_owned)
+        },
+    )
+}
+
+/// How long the idle compile may take to say what it did.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// How long a running dex2oat may outlive the start of an app.
+const FRONT_LIMIT: Duration = Duration::from_secs(1);
+
+/// The idle compile: (1) installed without a profile (`verify`), run, idle with a profile of its own -> `speed-profile`; (2) a start while dex2oat runs ends it at once, and so does a use only the services report (the app, from the
+/// background, starts a foreground service); (3) the next run starts no helper for the unchanged package; (4) a boot jar with other content -> compiled again; (5) the run after maps the new base.odex; (6) compiled code gone -> made again.
+fn idle_compile(rt: Runtime, work: &Path, fixture: &Path, broken: Option<&str>) -> Result<()> {
+    let (apk, profile) = filler(&rt, work, fixture)?;
+    let data = work.join("idle-data");
+    // a data root keeps AOSP's modes, which a plain removal refuses
+    if data.exists() {
+        xtask::out::remove_tree(&data)?;
+    }
+    // one boot jar of this gate's own, so that its content can change between runs
+    let (boot_jar, changed_jar) = boot_jars(&rt, work)?;
+    let jar = work.join("atl-gate-boot.jar");
+    std::fs::copy(&boot_jar, &jar)?;
+    let jar_arg = jar.to_string_lossy().into_owned();
+    let mut atld_args = vec!["--boot-jar", jar_arg.as_str()];
+    if let Some(broken) = broken {
+        atld_args.extend(["--break-idle-dexopt", broken]);
+    }
+    let rt = rt.with_atld_args(&atld_args).with_data_root(&data);
+    let odex = atl_data_root::package_dir(&data, APP, atl_data_root::Item::Apk)
+        .join("oat")
+        .join(std::env::consts::ARCH)
+        .join("base.odex");
+    let inode = || std::fs::metadata(&odex).map(|m| m.ino());
+    let run = |name: &str, launch: bool| atld_run::Run {
+        root: work.join(name).join("root"),
+        scratch: work.join(name).join("scratch"),
+        launch: launch.then(|| APP.to_owned()),
+        packages: vec![Package::base(apk.clone())],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let compiled = format!("idle dexopt: {APP} compiled");
+
+    let first = run("idle", true);
+    let mut atld = rt.start_atld(&first)?;
+    let outcome = (|| -> Result<u64> {
+        nth_line(&first.log(APP), "AtlDexopt: oat=", 0)?;
+        ensure!(
+            nth_line(&first.atld_log(), "compiled in", 0)?.contains("base.apk verify"),
+            "idle: not installed as verify"
+        );
+        let installed = inode()?;
+        let cur = atl_data_root::profile_cur_dir(&atl_data_root::cache_root(&data), APP);
+        std::fs::copy(&profile, cur.join("primary.prof"))?;
+        // a new idle period: the app comes and goes
+        first.control(&format!("start {APP}"))?;
+        let held = HeldDex2oat::stop_next(atld.id())?;
+        let ms = std::thread::scope(|s| {
+            let asked = s.spawn(|| first.control(&format!("start {APP}")));
+            let gone = held.gone();
+            asked
+                .join()
+                .map_err(|_| anyhow::anyhow!("idle: the start"))??;
+            gone
+        })
+        .context("an app in front left dex2oat running")?;
+        println!(
+            "{CMD}: idle: an app in front, dex2oat (nice 10) gone {ms} ms after the start was asked"
+        );
+        // no control request: told by a file, the app sets an alarm that starts a foreground service after it has gone
+        let files = atl_data_root::package_dir(&data, APP, atl_data_root::Item::Data).join("files");
+        std::fs::write(files.join("use"), "")
+            .with_context(|| format!("writing {}", files.join("use").display()))?;
+        first.control(&format!("start {APP}"))?;
+        let held = HeldDex2oat::stop_next(atld.id())?;
+        nth_line(&first.atld_log(), "in use: foreground service", 0)?;
+        let ms = held
+            .gone()
+            .context("a use the services reported left dex2oat running")?;
+        println!(
+            "{CMD}: idle: a foreground service from the background, dex2oat gone {ms} ms after"
+        );
+        // the app has gone again: the job takes the package up anew
+        let line = nth_line(&first.atld_log(), &compiled, 0)?;
+        ensure!(line.contains("base.apk speed-profile"), "idle: {line}");
+        ensure!(
+            inode()? != installed,
+            "idle: base.odex is the installed one"
+        );
+        println!(
+            "{CMD}: idle: {}",
+            line.split_once("idle dexopt: ").map_or("", |p| p.1)
+        );
+        Ok(inode()?)
+    })();
+    let _ = atld.kill();
+    atld.wait()?;
+    let new = outcome.with_context(|| format!("atld log {}", first.atld_log().display()))?;
+
+    let unchanged = run("idle-unchanged", false);
+    let mut atld = rt.start_atld(&unchanged)?;
+    let surveyed = nth_line(&unchanged.atld_log(), "idle dexopt: surveyed", 0);
+    let _ = atld.kill();
+    atld.wait()?;
+    let surveyed = surveyed?;
+    ensure!(
+        surveyed.ends_with(" 0 helper starts, 0 to compile"),
+        "idle: a second look at an unchanged package: {surveyed}"
+    );
+    println!("{CMD}: idle: the next run starts no helper for the unchanged package");
+
+    std::fs::copy(&changed_jar, &jar)?;
+    let changed = run("idle-new-boot", false);
+    let mut atld = rt.start_atld(&changed)?;
+    let outcome = (|| -> Result<u64> {
+        let surveyed = nth_line(&changed.atld_log(), "idle dexopt: surveyed", 0)?;
+        ensure!(
+            surveyed.ends_with(" 1 to compile"),
+            "idle: another boot jar, and the survey finds nothing stale: {surveyed}"
+        );
+        let line = nth_line(&changed.atld_log(), &compiled, 0)?;
+        ensure!(
+            inode()? != new,
+            "idle: base.odex is the one for the old boot jar: {line}"
+        );
+        println!("{CMD}: idle: a changed boot jar, the package is compiled again");
+        Ok(inode()?)
+    })();
+    let _ = atld.kill();
+    atld.wait()?;
+    let new = outcome.with_context(|| format!("atld log {}", changed.atld_log().display()))?;
+
+    let second = run("idle-again", true);
+    let mut atld = rt.start_atld(&second)?;
+    let outcome = (|| -> Result<()> {
+        let mapped = nth_line(&second.log(APP), "AtlDexopt: odex-inode=", 0)?;
+        ensure!(
+            mapped.trim_end().ends_with(&format!("odex-inode={new}")),
+            "idle: the next start does not map the new base.odex (inode {new}): {mapped}"
+        );
+        let surveyed = nth_line(&second.atld_log(), "idle dexopt: surveyed", 0)?;
+        ensure!(surveyed.ends_with(" 0 to compile"), "idle: {surveyed}");
+        println!(
+            "{CMD}: idle: the next run maps it; {}",
+            surveyed.split_once("idle dexopt: ").map_or("", |p| p.1)
+        );
+        std::fs::remove_file(&odex)?;
+        second.control(&format!("start {APP}"))?;
+        let line = nth_line(&second.atld_log(), &compiled, 0)?;
+        ensure!(odex.is_file(), "idle: no base.odex again: {line}");
+        println!("{CMD}: idle: a removed base.odex is made again");
+        Ok(())
+    })();
+    let _ = atld.kill();
+    atld.wait()?;
+    outcome.with_context(|| format!("atld log {}", second.atld_log().display()))
 }

@@ -39,6 +39,9 @@ pub use atl_platform_host_linux::download;
 /// Both clocks read together, in ns, for atld: the alarm and sensor services' read. The app process reads its boot clock through `atl_platform_ui::boottime_ns`: each process group reads the clock through its own platform crate, so the two are not duplicates.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::now;
+/// False only where a battery powers the machine now (`/sys/class/power_supply`), read on demand.
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::on_mains;
 /// Per-app-process PipeWire security contexts + atld as their permission manager; probed into tiers (enforced / write-restricted), `Probe::Unavailable` without SecurityContext or when the probe proves no restriction.
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::pipewire_context;

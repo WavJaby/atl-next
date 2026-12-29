@@ -112,6 +112,16 @@ pub fn profile_ref_dir(cache_root: &Path, package: &str) -> PathBuf {
     profiles_dir(cache_root, package).join("ref")
 }
 
+/// `apps/<package>/used` under `cache_root`: empty, its modification time = when the app was last started (AOSP PackageUsage), the idle compile's order.
+pub fn dexopt_used_file(cache_root: &Path, package: &str) -> PathBuf {
+    cache_root.join("apps").join(package).join("used")
+}
+
+/// `apps/<package>/dexopt-seen` under `cache_root`: what the idle compile's last finished look at the package ran on, compiled, nothing to do or failed, so it looks again only once that changes.
+pub fn dexopt_record_file(cache_root: &Path, package: &str) -> PathBuf {
+    cache_root.join("apps").join(package).join("dexopt-seen")
+}
+
 fn profiles_dir(cache_root: &Path, package: &str) -> PathBuf {
     cache_root.join("apps").join(package).join("profiles")
 }

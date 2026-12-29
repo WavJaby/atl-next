@@ -13,6 +13,8 @@ use atl_flock::{Flock, Mode};
 pub const CONTROL_SOCKET: &str = "control.sock";
 /// The control socket's answer to `start` once the run's end has begun: the root is about to be free, so the client waits for the lock and starts an atld of its own. A word, not an `error <why>`: a refusal is final, this is not.
 pub const ENDING: &str = "ending";
+/// The holder `status` names once the idle time is over and only the idle compile keeps atld: without that job it would have ended.
+pub const OPTIMISING: &str = "optimising apps";
 
 /// When atld ends by itself (atld `--idle-exit`, control `idle-exit <value>`): how long it stays with nothing in use (a window, a foreground service, an install, an instrumentation run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

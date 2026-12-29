@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use atl_data_root::holder::{
-    BIND_WAIT, ENDING, IdleExit, IdleExitArg, RELEASE_WAIT, REPLY_WAIT, holder, stop_command,
+    BIND_WAIT, ENDING, IdleExit, IdleExitArg, OPTIMISING, RELEASE_WAIT, REPLY_WAIT, holder,
+    stop_command,
 };
 
 use crate::run::Target;
@@ -61,6 +62,12 @@ pub fn attach(data_root: &Path, target: &Target, given: &[String], waits: Waits)
         };
         let held = held(data_root, &pid);
         if let Target::Apk { .. } = target {
+            // past its idle time and kept only by its idle compile: gone without the job, so it is ended
+            if matches!(status(data_root, waits)?, Status::Running { usage: Usage::InUse(by), .. } if by == OPTIMISING)
+            {
+                stop(data_root, waits)?;
+                continue;
+            }
             bail!(
                 "{held}: installing an APK needs a free data root (end it with {}); an installed app joins by its package name",
                 stop_command(data_root)
@@ -528,13 +535,15 @@ mod tests {
         let given = ["--landlock".to_owned(), "--tilt-keys".to_owned()];
         assert_eq!(attach(&root.0, &apk, &given, WAITS).unwrap(), Attach::Free);
         let _lock = atl_data_root::lock(&root.0).unwrap();
-        let listener = root.bind();
-        listener.set_nonblocking(true).unwrap();
+        let got = serve(root.bind(), Some("ok 2h 0 idle 60"));
         let e = text(attach(&root.0, &apk, &[], WAITS));
         assert!(
             e.contains("installing an APK needs a free data root"),
             "{e}"
         );
+        assert_eq!(got.recv().unwrap(), "status\n");
+        let listener = root.bind();
+        listener.set_nonblocking(true).unwrap();
         let e = text(attach(&root.0, &target(PACKAGE), &given, WAITS));
         assert!(
             e.contains("--landlock, --tilt-keys is set when atld starts"),
@@ -545,6 +554,33 @@ mod tests {
             "{e}"
         );
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    /// Past its idle time and only optimising: without that job there would be no atld, so it is ended and the root is free.
+    #[test]
+    fn an_atld_only_optimising_makes_way_for_an_apk() {
+        let root = Root::new("optimising");
+        let apk = Target::Apk {
+            files: vec!["/x/base.apk".into()],
+            package: PACKAGE.into(),
+        };
+        let lock = atl_data_root::lock(&root.0).unwrap();
+        let listener = root.bind();
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| attach(&root.0, &apk, &[], WAITS));
+            for (want, reply) in [
+                ("status\n", "ok 2h 0 in-use optimising apps"),
+                ("stop\n", "ok"),
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).unwrap();
+                assert_eq!(line, want);
+                writeln!(conn, "{reply}").unwrap();
+            }
+            drop(lock);
+            assert_eq!(asked.join().unwrap().unwrap(), Attach::Free);
+        });
     }
 
     /// `atl stop` sends `stop` and returns once the lock is free; a lock that stays is an error naming the pid; a free root is not an error.
