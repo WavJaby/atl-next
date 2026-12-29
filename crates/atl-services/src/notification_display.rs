@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A posted Notification's desktop form (notifications plan N4, the baseline tier's columns): what the desktop's notification service shows for it, and which Android fields it leaves out.
 //! Text: EXTRA_TITLE (EXTRA_TITLE_BIG under BigTextStyle) is the summary; EXTRA_TEXT (EXTRA_BIG_TEXT under BigTextStyle) the body, EXTRA_SUB_TEXT and EXTRA_INFO_TEXT appended on their own lines.
-//! Spans are not interpreted (a span-carrying text ends the extras walk: refused, counted). Importance: the channel's (PreferencesHelper), LOW/MIN quiet, DEFAULT and above the ordinary banner;
+//! Spanned texts read as plain text (spans dropped). A value the extras walk cannot pass keeps the texts before it; the rest is counted as `extras (cause)`. An all-empty post shows the app label as summary. Importance: the channel's (PreferencesHelper), LOW/MIN quiet, DEFAULT and above the ordinary banner;
 //! NONE is never posted (blocked, NotificationManagerService checkDisqualifyingFeatures). Ongoing / no-clear / foreground service: resident (fixNotification). Sound: none for a channel without one,
 //! for LOW/MIN, and for an update of an only-alert-once notification. Left out and named per post: large icon, progress, inbox lines, messages, big picture, actions, content intent, a custom sound.
 
@@ -41,13 +41,18 @@ pub fn content(
     n: &Notification,
     channel: &NotificationChannel,
     update: bool,
-) -> (NotificationContent, Vec<&'static str>) {
+) -> (NotificationContent, Vec<String>) {
     let mut left_out = Vec::new();
     let texts = match n.extras.as_ref().map(|e| e.texts()) {
         None => Vec::new(),
-        Some(Ok(t)) => t,
+        Some(Ok(t)) => {
+            if let Some(lost) = t.lost {
+                left_out.push(format!("extras ({lost})"));
+            }
+            t.entries
+        }
         Some(Err(_)) => {
-            left_out.push("extras");
+            left_out.push("extras".to_owned());
             Vec::new()
         }
     };
@@ -79,17 +84,17 @@ pub fn content(
     }
     for (key, name) in LEFT_OUT_EXTRAS {
         if texts.iter().any(|(k, _)| k == key) {
-            left_out.push(name);
+            left_out.push(name.to_owned());
         }
     }
     if n.has_large_icon {
-        left_out.push("large_icon");
+        left_out.push("large_icon".to_owned());
     }
     if n.actions > 0 {
-        left_out.push("actions");
+        left_out.push("actions".to_owned());
     }
     if n.has_content_intent {
-        left_out.push("content_intent");
+        left_out.push("content_intent".to_owned());
     }
     let quiet = channel.importance <= IMPORTANCE_LOW;
     let custom_sound = channel
@@ -97,7 +102,7 @@ pub fn content(
         .as_ref()
         .is_some_and(|u| u.0 != DEFAULT_NOTIFICATION_URI);
     if custom_sound && !quiet {
-        left_out.push("custom_sound");
+        left_out.push("custom_sound".to_owned());
     }
     let content = NotificationContent {
         summary,
@@ -111,6 +116,13 @@ pub fn content(
         silent: quiet || channel.sound.is_none() || (update && n.flags & FLAG_ONLY_ALERT_ONCE != 0),
     };
     (content, left_out)
+}
+
+/// A post with neither title nor text shows the app's label as its summary (SystemUI's header shows the app name; the desktop has none).
+pub fn label_fallback(c: &mut NotificationContent, label: &str) {
+    if c.summary.is_empty() && c.body.is_empty() {
+        c.summary = label.to_owned();
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +229,17 @@ mod tests {
         let n = notification(&[], FLAG_ONLY_ALERT_ONCE);
         assert!(!content(&n, &channel(3), false).0.silent);
         assert!(content(&n, &channel(3), true).0.silent);
+    }
+
+    /// A post with no title and no text shows the app label; one with a text keeps its body and no label.
+    #[test]
+    fn empty_post_shows_the_app_label() {
+        let (mut c, _) = content(&notification(&[], 0), &channel(3), false);
+        label_fallback(&mut c, "Calendar");
+        assert_eq!(c.summary, "Calendar");
+        let (mut d, _) = content(&notification(&[(EXTRA_TEXT, "x")], 0), &channel(3), false);
+        label_fallback(&mut d, "Calendar");
+        assert_eq!((d.summary.as_str(), d.body.as_str()), ("", "x"));
     }
 
     /// What the baseline tier does not show is named: progress, actions, content intent, a custom sound.

@@ -715,8 +715,9 @@ impl ContentService {
     ) -> binder::Result<()> {
         let uid = ThreadState::get_calling_uid();
         let exempt = extras.is_some_and(|b| {
-            b.texts().is_ok_and(|keys| {
-                keys.iter()
+            b.texts().is_ok_and(|t| {
+                t.entries
+                    .iter()
                     .any(|(k, _)| k == SYNC_VIRTUAL_EXTRAS_EXEMPTION_FLAG)
             })
         });

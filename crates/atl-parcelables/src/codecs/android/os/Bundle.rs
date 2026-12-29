@@ -194,6 +194,12 @@ const VAL_CHARSEQUENCEARRAY: i32 = 24;
 const VAL_DOUBLEARRAY: i32 = 28;
 const VAL_CHAR: i32 = 29;
 const VAL_FLOATARRAY: i32 = 32;
+const VAL_SPARSEBOOLEANARRAY: i32 = 22;
+const VAL_PERSISTABLEBUNDLE: i32 = 25;
+const VAL_SIZE: i32 = 26;
+const VAL_SIZEF: i32 = 27;
+const VAL_SHORTARRAY: i32 = 30;
+const VAL_CHARARRAY: i32 = 31;
 
 /// String.hashCode: the order of an ArrayMap's entries, which Parcel.readArrayMap appends in the order written (Parcel.java:5688-5689, `sorted`).
 fn java_hash(s: &str) -> i32 {
@@ -788,33 +794,55 @@ impl Bundle {
         Ok(())
     }
 
-    /// The text entries in map order: VAL_STRING and plain VAL_CHARSEQUENCE values as text, every other key with `None` (Notification extras: title and text among app info, flags and arrays).
-    /// Other values are walked past by their wire form (Parcel.writeValue), length-prefixed kinds by their prefix; a kind whose form is not modelled (binder, Size, a span-carrying CharSequence...) ends
-    /// the walk: refused and counted. A body with binder or file descriptor objects has no bytes: refused as [`Bundle::entries`] refuses it.
-    pub fn texts(&self) -> Result<Vec<(String, Option<String>)>> {
+    /// The text entries in map order: VAL_STRING and CharSequence values as their plain text (spans dropped), every other key with `None`.
+    /// A value the walk cannot pass (a kind with no modelled form, an unknown span, a bad length) stops it: the entries before it stay in
+    /// `entries`, and `lost` names its key and kind. The refusal is counted by `refuse`. A body with binder or file descriptor objects has no bytes: `Err`.
+    pub fn texts(&self) -> Result<Texts> {
         if self.body.lock().get_data_size() == 0 {
-            return Ok(Vec::new());
+            return Ok(Texts::default());
         }
         let bytes = self.body_bytes()?;
         let mut w = Words(&bytes);
         let n = w.i32()?;
-        let mut out = Vec::new();
-        for _ in 0..n.max(0) {
-            let key = w
-                .string()?
-                .ok_or_else(|| crate::refuse("android.os.Bundle (null key)"))?;
-            let text = match w.i32()? {
-                VAL_STRING => w.string()?,
-                VAL_CHARSEQUENCE => Some(w.char_sequence()?).flatten(),
-                kind => {
-                    w.skip_value(kind)?;
-                    None
+        let mut out = Texts::default();
+        for i in 0..n.max(0) {
+            let mut at = format!("entry {i}");
+            match read_text_entry(&mut w, &mut at) {
+                Ok(entry) => out.entries.push(entry),
+                Err(status) => {
+                    out.lost = Some(format!("{at}: {status:?}"));
+                    break;
                 }
-            };
-            out.push((key, text));
+            }
         }
         Ok(out)
     }
+}
+
+/// What [`Bundle::texts`] read.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Texts {
+    pub entries: Vec<(String, Option<String>)>,
+    /// `key K kind N: status` of the value that stopped the walk; the entries from it on are not in `entries`.
+    pub lost: Option<String>,
+}
+
+/// One entry of the map (writeArrayMapInternal): key String16, then the value's writeValue. `at` is set to the key and kind as soon as they are read.
+fn read_text_entry(w: &mut Words<'_>, at: &mut String) -> Result<(String, Option<String>)> {
+    let key = w
+        .string()?
+        .ok_or_else(|| crate::refuse("android.os.Bundle (null key)"))?;
+    let kind = w.i32()?;
+    *at = format!("key {key} kind {kind}");
+    let text = match kind {
+        VAL_STRING => w.string()?,
+        VAL_CHARSEQUENCE => w.char_sequence()?,
+        kind => {
+            w.skip_value(kind)?;
+            None
+        }
+    };
+    Ok((key, text))
 }
 
 impl Words<'_> {
@@ -869,8 +897,8 @@ impl Words<'_> {
                     .map_err(|_| crate::refuse("android.os.Bundle (value length)"))?;
                 self.skip(n)
             }
-            // writeBundle: length (-1 null, 0 empty), then magic, the body and mHasIntent
-            VAL_BUNDLE => match self.i32()? {
+            // writeBundle, writePersistableBundle (both BaseBundle.writeToParcelInner): length (-1 null, 0 empty), then magic, the body and mHasIntent
+            VAL_BUNDLE | VAL_PERSISTABLEBUNDLE => match self.i32()? {
                 n if n > 0 => self.skip(4 + n as usize + 4),
                 _ => Ok(()),
             },
@@ -891,8 +919,12 @@ impl Words<'_> {
                 let n = self.count()?.unwrap_or(0);
                 self.skip(n.next_multiple_of(4))
             }
-            VAL_INTARRAY | VAL_BOOLEANARRAY | VAL_FLOATARRAY => self.skip_array(4),
+            VAL_INTARRAY | VAL_BOOLEANARRAY | VAL_FLOATARRAY | VAL_SHORTARRAY | VAL_CHARARRAY => self.skip_array(4),
             VAL_LONGARRAY | VAL_DOUBLEARRAY => self.skip_array(8),
+            // writeSparseBooleanArray: count (-1 null), then an int key and an int-sized byte per entry
+            VAL_SPARSEBOOLEANARRAY => self.skip_array(8),
+            // writeSize: two ints; writeSizeF: two floats
+            VAL_SIZE | VAL_SIZEF => self.skip(8),
             _ => Err(crate::refuse("android.os.Bundle (value type)")),
         }
     }
@@ -1064,7 +1096,7 @@ mod tests {
         };
         let some = |s: &str| Some(s.to_owned());
         assert_eq!(
-            b.texts().expect("texts"),
+            b.texts().expect("texts").entries,
             vec![
                 ("android.title".to_owned(), some("ATL test")),
                 ("android.showWhen".to_owned(), None),
@@ -1075,19 +1107,118 @@ mod tests {
         );
     }
 
-    /// A value kind with no modelled form (VAL_IBINDER 15) ends the walk: refused, not guessed.
-    #[test]
-    fn texts_refuses_an_unmodelled_kind() {
+    /// Bundle with the given entries (key, kind, payload bytes written by the caller) as a body.
+    fn bundle_of(entries: &[(&str, i32, Vec<u8>)]) -> Bundle {
         let mut body = Vec::new();
-        word(&mut body, 1);
-        put_string(&mut body, &Some("k".into()));
-        word(&mut body, 15);
-        let b = Bundle {
+        word(&mut body, entries.len() as i32);
+        for (key, kind, payload) in entries {
+            put_string(&mut body, &Some((*key).into()));
+            word(&mut body, *kind);
+            body.extend_from_slice(payload);
+        }
+        Bundle {
             magic: BUNDLE_MAGIC,
             body: Body::new(Bundle::parcel_of(&body)),
             has_intent: false,
-        };
-        assert!(b.texts().is_err());
+        }
+    }
+
+    /// A Spanned CharSequence (TextUtils.writeToParcel): kind 0, the String8, then per span its id, payload, start, end and flags; 0 ends.
+    fn spanned(text: &str, spans: &[(i32, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        word(&mut out, 0);
+        string8(&mut out, text);
+        for (id, payload) in spans {
+            word(&mut out, *id);
+            out.extend_from_slice(payload);
+            for w in [0, 4, 0] {
+                word(&mut out, w);
+            }
+        }
+        word(&mut out, 0);
+        out
+    }
+
+    fn payload(words: &[i32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for w in words {
+            word(&mut out, *w);
+        }
+        out
+    }
+
+    /// Spanned title: the plain text comes back, the spans (StyleSpan 7, ForegroundColorSpan 2, URLSpan 11 with its String16, two in one text) are read past.
+    #[test]
+    fn spanned_text_reads_as_plain_text() {
+        let mut url = Vec::new();
+        put_string(&mut url, &Some("https://x".into()));
+        let b = bundle_of(&[
+            (
+                "android.title",
+                VAL_CHARSEQUENCE,
+                spanned("Hello", &[(7, payload(&[1, 0])), (2, payload(&[0xff0000]))]),
+            ),
+            ("android.text", VAL_CHARSEQUENCE, spanned("link", &[(11, url)])),
+            ("android.subText", VAL_CHARSEQUENCE, spanned("bold", &[(7, payload(&[1, 0]))])),
+        ]);
+        let t = b.texts().expect("texts");
+        assert_eq!(t.lost, None);
+        assert_eq!(
+            t.entries,
+            vec![
+                ("android.title".to_owned(), Some("Hello".to_owned())),
+                ("android.text".to_owned(), Some("link".to_owned())),
+                ("android.subText".to_owned(), Some("bold".to_owned())),
+            ]
+        );
+    }
+
+    /// An unmodelled kind (VAL_IBINDER 15) after the title: the title stays, the rest is lost and the cause names key and kind.
+    #[test]
+    fn unreadable_value_keeps_the_texts_before_it() {
+        let b = bundle_of(&[
+            ("android.title", VAL_STRING, {
+                let mut p = Vec::new();
+                put_string(&mut p, &Some("T".into()));
+                p
+            }),
+            ("k", 15, Vec::new()),
+            ("android.text", VAL_STRING, Vec::new()),
+        ]);
+        let t = b.texts().expect("texts");
+        assert_eq!(t.entries, vec![("android.title".to_owned(), Some("T".to_owned()))]);
+        let lost = t.lost.expect("a lost value");
+        assert!(lost.starts_with("key k kind 15: "), "{lost}");
+    }
+
+    /// Hostile lengths (negative, past the body) stop the walk as refusals, not panics.
+    #[test]
+    fn hostile_length_is_refused_not_panicked() {
+        for len in [-5, i32::MAX] {
+            let b = bundle_of(&[("k", VAL_SERIALIZABLE, payload(&[len]))]);
+            let t = b.texts().expect("texts");
+            assert!(t.entries.is_empty(), "len {len}");
+            assert!(t.lost.is_some(), "len {len}");
+        }
+    }
+
+    /// Kinds with a fixed or counted form are skipped by it: a Size, a SizeF, a sparse boolean array, a short array and a PersistableBundle
+    /// (same wire form as a Bundle) all pass, so the title after them is read.
+    #[test]
+    fn fixed_and_counted_kinds_are_skipped() {
+        let mut title = Vec::new();
+        put_string(&mut title, &Some("T".into()));
+        let b = bundle_of(&[
+            ("size", 26, payload(&[1, 2])),
+            ("sizef", 27, payload(&[0x3f800000, 0x40000000])),
+            ("sparse", 22, payload(&[2, 1, 1, 3, 0])),
+            ("shorts", 30, payload(&[2, 5, 6])),
+            ("pb", 25, payload(&[0])),
+            ("android.title", VAL_STRING, title),
+        ]);
+        let t = b.texts().expect("texts");
+        assert_eq!(t.lost, None);
+        assert_eq!(t.entries.last(), Some(&("android.title".to_owned(), Some("T".to_owned()))));
     }
 
     /// A Parcelable value reads back as the type it was written from, only under its own class; `put` replaces the key and keeps mHasIntent.
