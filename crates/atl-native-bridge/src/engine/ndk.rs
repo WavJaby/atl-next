@@ -127,7 +127,12 @@ pub(super) fn call_mapped(
                     .down(lanes[i], super::Down::Handle(ty), Some(shorty))
                     .unwrap_or_else(|e| unsupported(&format!("{symbol}: callback lane {i}: {e}")));
             }
-            LaneMap::Down(_) | LaneMap::DownHandle(..) => {}
+            LaneMap::ReadAt(shorty) if lanes[i] != 0 => {
+                lanes[i] = super::active()
+                    .down(lanes[i], super::Down::ReadAt, Some(shorty))
+                    .unwrap_or_else(|e| unsupported(&format!("{symbol}: callback lane {i}: {e}")));
+            }
+            LaneMap::Down(_) | LaneMap::ReadAt(_) | LaneMap::DownHandle(..) => {}
         }
     }
     // the ending call's address may be reused by the host once it frees the object: unlink it now so `to_guest` cannot hand out the dying handle
@@ -195,6 +200,72 @@ pub(super) fn call_mapped(
             );
             0
         }),
+    }
+}
+
+/// NdkImageReader.h `AImageReader_ImageListener` / `AImageReader_BufferRemovedListener`: a context and the callback it is passed to.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Listener {
+    context: usize,
+    callback: usize,
+}
+
+// equal-model tables only bind these rows (an ILP32 row traps first), so the layout is the LP64 guest's and the host's
+const _: () = {
+    let layout = [
+        std::mem::size_of::<Listener>() as u64,
+        std::mem::offset_of!(Listener, context) as u64,
+        std::mem::offset_of!(Listener, callback) as u64,
+    ];
+    let mut i = 0;
+    while i < 3 {
+        assert!(layout[i] == bindings::qemu_arm64::IMAGE_LISTENER_LAYOUT[i]);
+        assert!(layout[i] == bindings::qemu_arm64::BUFFER_REMOVED_LISTENER_LAYOUT[i]);
+        i += 1;
+    }
+};
+
+/// Calls host `symbol(reader, listener)` with the guest's record, its callback a down shell of `shorty`. AOSP copies the record during the call (NdkImageReader.cpp `FrameListener::setImageListener`), so it lives on this stack; NULL (unregister) stays NULL, as does a NULL callback.
+///
+/// # Safety
+/// `listener` is NULL or a readable [`Listener`].
+unsafe fn set_listener(symbol: &str, reader: usize, listener: usize, shorty: &[u8]) -> i32 {
+    let f = bindings::system_symbol("libmediandk.so", symbol)
+        .unwrap_or_else(|| unsupported(&format!("{symbol}: no libmediandk.so in SYSTEM_LIB")));
+    let host = (listener != 0).then(|| {
+        // SAFETY: the caller's record.
+        let mut l = unsafe { (listener as *const Listener).read_unaligned() };
+        if l.callback != 0 {
+            l.callback = super::active()
+                .down(l.callback, super::Down::Plain, Some(shorty))
+                .unwrap_or_else(|e| unsupported(&format!("{symbol}: callback: {e}")));
+        }
+        l
+    });
+    // SAFETY: NdkImageReader.h `media_status_t f(AImageReader*, <listener record>*)`.
+    let f: unsafe extern "C" fn(usize, *const Listener) -> i32 = unsafe { std::mem::transmute(f) };
+    let at = host.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: the host export with its own arguments; `at` is NULL or this stack's record.
+    unsafe { f(reader, at) }
+}
+
+/// The guest's `AImageReader_setImageListener`: the callback `void (*)(void* context, AImageReader* reader)`.
+pub(super) unsafe extern "C" fn set_image_listener(reader: usize, listener: usize) -> i32 {
+    // SAFETY: the guest's argument, as the NDK function takes it.
+    unsafe { set_listener("AImageReader_setImageListener", reader, listener, b"VLL") }
+}
+
+/// The guest's `AImageReader_setBufferRemovedListener`: the callback `void (*)(void* context, AImageReader* reader, AHardwareBuffer* buffer)`.
+pub(super) unsafe extern "C" fn set_buffer_removed_listener(reader: usize, listener: usize) -> i32 {
+    // SAFETY: the guest's argument, as the NDK function takes it.
+    unsafe {
+        set_listener(
+            "AImageReader_setBufferRemovedListener",
+            reader,
+            listener,
+            b"VLLL",
+        )
     }
 }
 

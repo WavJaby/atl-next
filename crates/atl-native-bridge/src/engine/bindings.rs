@@ -125,6 +125,8 @@ pub enum LaneMap {
     Env,
     /// a guest function pointer -> a host-callable down shell ([`Active::down`], plain kind) whose lanes follow this shorty; NULL stays NULL
     Down(&'static [u8]),
+    /// [`LaneMap::Down`] of `AMediaDataSourceReadAt`, whose buffer a window stands in for (`Down::ReadAt`)
+    ReadAt(&'static [u8]),
     /// ILP32: [`LaneMap::Down`] whose callback's first argument is a host object of this handle type -> its handle for the callback's duration (`Down::Handle`)
     DownHandle(&'static [u8], &'static str),
     /// ILP32: a guest pointer to this record in the guest's layout -> a host temporary in the host's (convert.rs); `true`: converted back after the call. NULL stays NULL.
@@ -362,6 +364,11 @@ fn shim(name: &str) -> Option<usize> {
         // libnativehelper's invocation API (build.rs `PROXY_SHIMS`): the VM and env out-parameters are the guest's (jni.rs)
         "JNI_GetCreatedJavaVMs" => super::jni::get_created_java_vms as *const () as usize,
         "JNI_CreateJavaVM" => super::jni::create_java_vm as *const () as usize,
+        // libmediandk (build.rs `PROXY_SHIMS`): the listener record's function pointer a down shell
+        "AImageReader_setImageListener" => super::ndk::set_image_listener as *const () as usize,
+        "AImageReader_setBufferRemovedListener" => {
+            super::ndk::set_buffer_removed_listener as *const () as usize
+        }
         // net-bp: both engines (build.rs `SHIMS`)
         "getaddrinfo" => super::netdb::getaddrinfo as *const () as usize,
         "freeaddrinfo" => super::netdb::freeaddrinfo as *const () as usize,

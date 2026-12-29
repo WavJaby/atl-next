@@ -65,6 +65,8 @@ pub enum Down {
     Itf(objects::TableId),
     /// ILP32 callback (build.rs `ILP32_CALLBACKS`): its first argument a host object of this handle type -> the guest's handle for it ([`handles::scoped`]), freed when the callback returns if issued for it. QEMU only: identity guests are LP64 and never get this kind.
     Handle(&'static str),
+    /// `AMediaDataSourceReadAt(userdata, offset, buffer, size)` (NdkMediaDataSource.h): the third argument is the host's buffer, which a translated guest cannot hand to a syscall (not in QEMU's page table) and a 32-bit one cannot address: the guest fills a window buffer, copied back (dispatch.rs `ReadBuffer`). Identity: host memory is guest memory, so [`Down::Plain`] ([`Active::down`]).
+    ReadAt,
     /// a NativeActivity's create function: its first argument the host `ANativeActivity*` -> the guest's copy (native_activity.rs `adopt`); a 32-bit guest's saved state, the second, -> a copy it can address
     Activity,
 }
@@ -73,7 +75,7 @@ impl Down {
     /// Rewrites the host argument words `first` and `sixth` of a down call of this kind to the guest's objects for them. Both engines' crossings call it before the guest runs ([`Down::Handle`] is [`Down::host_object`]'s, made before placement).
     pub(in crate::engine) fn guest_args(self, first: &mut usize, sixth: &mut usize) {
         match self {
-            Down::Plain | Down::Handle(_) => {}
+            Down::Plain | Down::Handle(_) | Down::ReadAt => {}
             Down::Env => *first = jni::guest_env(*first),
             Down::Vm => *first = jni::guest_vm(*first),
             Down::Itf(t) => sles::down_args(t, first, sixth),
@@ -467,7 +469,14 @@ impl Active {
         }
         let at = match self {
             #[cfg(atl_nb_identity)]
-            Active::Identity => identity::down(target, kind)?,
+            Active::Identity => identity::down(
+                target,
+                if kind == Down::ReadAt {
+                    Down::Plain
+                } else {
+                    kind
+                },
+            )?,
             Active::Qemu(_) => qemu::down(target, kind, shorty)?,
         };
         #[cfg(atl_nb_sles_no_dedup)]
