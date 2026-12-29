@@ -6,8 +6,10 @@ import android.os.Bundle;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.TreeSet;
 
 /**
@@ -32,6 +34,48 @@ public class Main extends Activity {
             Log.e(TAG, "maps", e);
         }
         Log.i(TAG, "oat=" + oat.exists() + " mapped=" + String.join(",", mapped));
+        // JIT activity: each compile notifies ART's profile saver (ProfileSaver::NotifyJitActivity); the saved profile names these methods
+        long sum = 0;
+        for (int i = 0; i < CALLS; i++) {
+            sum += hot0(i) + hot1(i) + hot2(i) + hot3(i) + hot4(i) + hot5(i)
+                    + hot6(i) + hot7(i) + hot8(i) + hot9(i) + hot10(i) + hot11(i);
+        }
+        // the saver loop starts once startup is complete (Activity.reportFullyDrawn -> VMRuntime.notifyStartupCompleted)
+        reportFullyDrawn();
+        String pkg = getPackageName();
+        Log.i(TAG, "profile sum=" + sum
+                + " cur=" + list("/data/misc/profiles/cur/0")
+                + " ref=" + denied("/data/misc/profiles/ref/" + pkg + "/primary.prof")
+                + " other=" + denied("/data/misc/profiles/cur/0/com.example.other/primary.prof"));
         finish();
     }
+
+    /** "denied" when this app cannot create the file: a read-only or absent directory, or another app's. */
+    private static String denied(String path) {
+        try (FileOutputStream out = new FileOutputStream(path)) {
+            return "written";
+        } catch (IOException e) {
+            return "denied";
+        }
+    }
+
+    private static String list(String dir) {
+        String[] names = new File(dir).list();
+        return names == null ? "none" : String.join(",", new TreeSet<>(Arrays.asList(names)));
+    }
+
+    private static final int CALLS = 20000;
+
+    private static int hot0(int x) { return x * 3 + 1; }
+    private static int hot1(int x) { return x * 5 + 2; }
+    private static int hot2(int x) { return x * 7 + 3; }
+    private static int hot3(int x) { return x * 11 + 4; }
+    private static int hot4(int x) { return x * 13 + 5; }
+    private static int hot5(int x) { return x * 17 + 6; }
+    private static int hot6(int x) { return x * 19 + 7; }
+    private static int hot7(int x) { return x * 23 + 8; }
+    private static int hot8(int x) { return x * 29 + 9; }
+    private static int hot9(int x) { return x * 31 + 10; }
+    private static int hot10(int x) { return x * 37 + 11; }
+    private static int hot11(int x) { return x * 41 + 12; }
 }
