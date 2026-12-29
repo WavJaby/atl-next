@@ -59,7 +59,7 @@ use atl_gralloc::node::{self, AllocatorTier, NodeSource, UDMABUF_DEVICE};
 use atl_gralloc::vintf;
 use atl_platform_host::pipewire_context;
 use atl_platform_host::wayland_context::{self, AppContext};
-use atld::art_env;
+use atld::{art_env, dexopt};
 
 /// A process's desktop contexts ([`Host::contexts`]), held until it ends: the compositor and PipeWire serve its sockets exactly while it lives.
 type Held = (Option<AppContext>, Option<pipewire_context::AppContext>);
@@ -71,6 +71,7 @@ use atl_platform_host::{
 };
 use atl_property_service::{LinearTier, Property};
 use atl_services_types::compositor_registry::{self, OverlayMode, TiltKeys};
+use atl_services_types::dexopt::Plan;
 use atl_services_types::display_model::{Declaration, DisplayModel};
 use atl_services_types::native_libs::LIB_DIR_NAME;
 use atl_services_types::permission::SYSTEM_PROCESS;
@@ -395,6 +396,12 @@ struct Args {
     /// Test only: apps start with `--break-mix` (their AudioFlinger's mixer plays silence), the audio gate's third break.
     #[arg(long)]
     break_mix: bool,
+    /// Test only: the install compile writes a class loader context no app has, so ART rejects the compiled code (the dexopt gate's break).
+    #[arg(long)]
+    break_dexopt_context: bool,
+    /// How long one install's compile may take, ms, all APKs together; the default is artd's own limit for one dex2oat (installs wait on one lane).
+    #[arg(long, default_value_t = DEXOPT_LIMIT_MS)]
+    dexopt_limit_ms: u64,
     /// How long, ms, each system process (the services, gralloc, servicemanager, binderd) gets at the run's end between its stop request (SIGTERM; binderd: its admin connection closed) and
     /// SIGKILL: what it takes to write its exit totals (`diag: total`) and end. App processes are SIGKILLed, as AOSP kills them. The C4 config's CLI layer: no TOML layer exists yet.
     #[arg(long, default_value_t = STOP_GRACE_MS)]
@@ -1338,6 +1345,11 @@ struct Installd {
     /// session i's files, base first (`--package` i)
     sessions: Vec<Vec<PackageFile>>,
     installer: PathBuf,
+    /// atl-artd and the boot classpath's jars it compiles against
+    artd: PathBuf,
+    boot_jars: Vec<PathBuf>,
+    break_dexopt_context: bool,
+    dexopt_limit: Duration,
     /// every installer run's options (`installer_options`): the desktop adaptation switches, then the VM options + `-Djava.class.path` (the api-impl dex)
     options: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
@@ -1365,7 +1377,11 @@ struct Installd {
 #[derive(Clone, PartialEq, Eq)]
 struct Staged {
     in_place: Option<String>,
+    /// reference profiles its compile wrote, committed after the code swap
+    profiles: Vec<dexopt::Pending>,
 }
+
+const DEXOPT_LIMIT_MS: u64 = 570_000;
 
 /// One committed package: its uid, whether its code lies in a partition (a system scan) rather than /data/app, and that code dir's Android path.
 #[derive(Clone)]
@@ -1525,10 +1541,13 @@ impl Host {
         })();
         match staged {
             Ok(answer @ Response::Staged { .. }) => {
-                i.staged
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(session, Staged { in_place });
+                i.staged.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                    session,
+                    Staged {
+                        in_place,
+                        profiles: Vec::new(),
+                    },
+                );
                 Ok(answer)
             }
             // the installer's verdict: nothing is staged any more
@@ -1710,11 +1729,19 @@ impl Host {
         Ok(())
     }
 
-    /// Request `Commit`: session `session` becomes `/data/app/<package>` as uid `uid` (PackageInstallerSession's rename), with its data dirs (installd createAppData) and external dirs.
-    /// The swap ([`code_swap::replace`]) is the commit point. An error before it leaves the installed code, the table and the permissions as they were: the staging dir and the staged entry go.
-    /// An update waits until every process of the package is reaped (`Processes::wait_gone`): a `Kill` only signals.
-    /// Order: wait_gone -> rename -> create_app_data -> swap. No unit test (Host has no seam for installd); the broadcast gate covers it.
-    fn commit(&self, session: u32, package: &str, uid: u32, names: &[StagedName]) -> Result<()> {
+    /// Request `Dexopt`: compiles staged session `session` into its staging dir's `oat/` ([`dexopt::compile`]), the files shown under the names the commit gives them. A session parsed in place is installed code already.
+    /// A failure or the time limit is one log line and no `oat/`: the install goes on.
+    fn dexopt(
+        &self,
+        session: u32,
+        package: &str,
+        names: &[StagedName],
+        mut plan: Plan,
+    ) -> Result<()> {
+        ensure!(
+            valid_package_name(package),
+            "{package:?}: not a package name"
+        );
         let i = &self.installd;
         let in_place = match i
             .staged
@@ -1722,7 +1749,170 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .get(&session)
         {
-            Some(s) => s.in_place.clone(),
+            Some(s) => s.in_place.is_some(),
+            None => bail!("session {session}: not staged"),
+        };
+        if in_place {
+            return Ok(());
+        }
+        if i.break_dexopt_context {
+            for apk in &mut plan.apks {
+                apk.context = "DLC[]".to_owned();
+            }
+        }
+        let stage = self
+            .root
+            .data()
+            .join("app")
+            .join(atl_broker::control::staging_name(session));
+        let start = Instant::now();
+        let compiled = (|| -> Result<dexopt::Compiled> {
+            let code = names
+                .iter()
+                .map(|n| (n.staged.clone(), n.name.clone()))
+                .chain(dex_metadata(&stage, names))
+                .map(|(from, to)| {
+                    ensure!(
+                        Path::new(&from).file_name() == Some(from.as_ref()),
+                        "{from:?}: not a file name"
+                    );
+                    Ok((to, stage.join(from)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let libraries = plan
+                .libraries
+                .iter()
+                .map(|at| Ok((self.shown_file(at)?, at.clone())))
+                .collect::<Result<Vec<_>>>()?;
+            let paths = self.dexopt_paths(package, code, stage.join("oat"), libraries)?;
+            dexopt::compile(
+                &self.broker,
+                &paths,
+                &plan,
+                i.dexopt_limit,
+                &AtomicBool::new(false),
+                &|note| log(format_args!("install session {session}: {package}: {note}")),
+            )
+        })();
+        match compiled {
+            Ok(done) => {
+                let filters: Vec<String> = done
+                    .filters
+                    .iter()
+                    .map(|(apk, filter)| format!("{apk} {filter}"))
+                    .collect();
+                log(format_args!(
+                    "install session {session}: {package} compiled in {} ms: {}",
+                    start.elapsed().as_millis(),
+                    filters.join(", ")
+                ));
+                if let Some(s) = i
+                    .staged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&session)
+                {
+                    s.profiles = done.pending;
+                }
+            }
+            Err(e) => {
+                log(format_args!(
+                    "install session {session}: {package} not compiled ahead: {e:#}"
+                ));
+                match std::fs::remove_dir_all(stage.join("oat")) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).context("removing the half-written oat/");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The host file behind Android path `at` of a partition (a shared library's jar), as the system scan's view shows it.
+    fn shown_file(&self, at: &str) -> Result<PathBuf> {
+        self.installd
+            .scan_mounts
+            .iter()
+            .find_map(|m| Some(m.host.join(Path::new(at).strip_prefix(&m.at).ok()?)))
+            .with_context(|| format!("{at}: in no partition"))
+    }
+
+    /// The dexopt helper's host files for `package` ([`dexopt::Paths`]).
+    fn dexopt_paths(
+        &self,
+        package: &str,
+        code: Vec<(String, PathBuf)>,
+        oat_dir: PathBuf,
+        libraries: Vec<(PathBuf, String)>,
+    ) -> Result<dexopt::Paths> {
+        let i = &self.installd;
+        let (cur_dir, ref_dir) = atl_data_root::prepare_profiles(&self.root.cache_root, package)?;
+        Ok(dexopt::Paths {
+            helper: i.artd.clone(),
+            art_root: self.art_root.clone(),
+            lib: self.lib.clone(),
+            log_tags: self.log_tags.clone(),
+            boot: i.boot_jars.clone(),
+            property_area: self.root.properties(),
+            package: package.to_owned(),
+            code,
+            oat_dir,
+            libraries,
+            ref_dir,
+            cur_dir,
+            log: self.root.log(&format!("dexopt-{package}")),
+        })
+    }
+
+    /// Makes the profiles `package`'s install compiled by its reference ones, after the code swap: a crash between the two leaves the old reference profile (ART refuses it where it no longer matches) and a tmp file the
+    /// next compile removes. A failure is a log line.
+    fn commit_profiles(&self, package: &str, profiles: Vec<dexopt::Pending>) {
+        for p in profiles {
+            let done = self
+                .dexopt_paths(
+                    package,
+                    Vec::new(),
+                    self.root
+                        .package(package, atl_data_root::Item::Apk)
+                        .join("oat"),
+                    Vec::new(),
+                )
+                .and_then(|paths| {
+                    dexopt::run(
+                        &self.broker,
+                        &paths,
+                        &atl_services_types::dexopt::Command::Commit {
+                            package: package.to_owned(),
+                            dex: p.dex,
+                            id: p.id,
+                        },
+                        self.installd.dexopt_limit,
+                        &AtomicBool::new(false),
+                    )
+                });
+            if let Err(e) = done {
+                log(format_args!(
+                    "installed {package}: its reference profile is not kept: {e:#}"
+                ));
+            }
+        }
+    }
+
+    /// Request `Commit`: session `session` becomes `/data/app/<package>` as uid `uid` (PackageInstallerSession's rename), with its data dirs (installd createAppData) and external dirs.
+    /// The swap ([`code_swap::replace`]) is the commit point. An error before it leaves the installed code, the table and the permissions as they were: the staging dir and the staged entry go.
+    /// An update waits until every process of the package is reaped (`Processes::wait_gone`): a `Kill` only signals.
+    /// Order: wait_gone -> rename -> create_app_data -> swap. No unit test (Host has no seam for installd); the broadcast gate covers it.
+    fn commit(&self, session: u32, package: &str, uid: u32, names: &[StagedName]) -> Result<()> {
+        let i = &self.installd;
+        let (in_place, profiles) = match i
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+        {
+            Some(s) => (s.in_place.clone(), s.profiles.clone()),
             None => bail!("session {session}: not staged"),
         };
         let staged_dir = self
@@ -1801,6 +1991,7 @@ impl Host {
                 "installed {package}: other apps do not see its new code: {e:#}"
             ));
         }
+        self.commit_profiles(package, profiles);
         // the swap is done: the replaced code, if there was any, is at the staging dir
         if replaced {
             std::fs::remove_dir_all(&staged_dir).unwrap_or_else(|e| {
@@ -3325,6 +3516,14 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
             } => host
                 .commit(session, &package, uid, &names)
                 .map(|()| Response::Committed),
+            Request::Dexopt {
+                session,
+                package,
+                names,
+                plan,
+            } => host
+                .dexopt(session, &package, &names, plan)
+                .map(|()| Response::Dexopted),
             Request::Abandon { session, refusal } => host
                 .abandon(session, &refusal)
                 .map(|()| Response::Abandoned),
@@ -4552,6 +4751,10 @@ fn run(a: &Args) -> Result<ExitCode> {
         installd: Installd {
             sessions,
             installer: a.installer.clone(),
+            artd: a.artd.clone(),
+            boot_jars: a.boot_jars.clone(),
+            break_dexopt_context: a.break_dexopt_context,
+            dexopt_limit: Duration::from_millis(a.dexopt_limit_ms),
             options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
             env: installer_env,

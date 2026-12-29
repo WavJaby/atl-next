@@ -2,7 +2,9 @@
 //! `xtask test dexopt`: the dexopt helper atl-artd as atld runs it (`atld::dexopt::run`: the broker's dexopt profile and its seccomp filter), over a fixture package (a generated class, [`METHODS`] methods; no signature needed).
 //! needed(verify) -> merge of the app's own profile -> dexopt verify -> not needed; needed(speed-profile) -> rewrite from the `.dm` -> dexopt speed-profile (no reference profile before the commit) -> commit -> not needed.
 //! Each odex's compiler filter is the asked one, and the profile-compiled one holds more code than the `verify` one (dex2oat silently drops to `verify` on an unusable profile).
-//! Breaks: `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); each must be red.
+//! Then the install half, under atld ([`install`]): the fixture app (testdata/dexopt) says which files of its `oat/` ART mapped -- with an embedded profile `speed-profile`, without one `verify`, `base.odex` mapped in both; dex2oat
+//! refusing its command line (`dalvik.vm.dex2oat-flags`) and a time limit too short (`--dexopt-limit-ms`) each leave the app installed and running without an `oat/`.
+//! Breaks: `context` (atld `--break-dexopt-context`: a class loader context no app has, so ART does not take the odex); `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); each must be red.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,9 +17,11 @@ use atl_broker::Broker;
 use atl_services_types::dexopt::{Command as Call, Location, Profile, Reply, Source, Target};
 use atld::dexopt::{self, Paths};
 
+use crate::atld_run::{self, Package, Runtime};
 use crate::binder;
 use crate::host_art::HostArt;
 use crate::verdict;
+use crate::wait::{LOOP_POLL, Wait, until_child};
 use crate::zygote::dex_jar;
 
 const CMD: &str = "dexopt";
@@ -29,6 +33,10 @@ const METHODS: usize = 200;
 /// How long one call may run: a wedged helper fails the gate, it does not hang it.
 const LIMIT: Duration = Duration::from_secs(300);
 const TARGET_SDK: i32 = 35;
+const FIXTURE: &str = "xtask-harness/testdata/dexopt";
+const APP: &str = "com.example.atldexopt";
+/// The fixture app's cold start, as `xtask test app`'s limit.
+const APP_LIMIT: Duration = Duration::from_secs(180);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -41,8 +49,8 @@ pub struct Args {
     /// Native build directory (default: this checkout's build dir).
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Deliberate break that must turn the gate red: `syscall`, `no-dex2oat`.
-    #[arg(long, value_parser = ["syscall", "no-dex2oat"])]
+    /// Deliberate break that must turn the gate red: `syscall`, `no-dex2oat`, `context`.
+    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context"])]
     r#break: Option<String>,
     /// Print each reply.
     #[arg(long)]
@@ -117,6 +125,8 @@ impl Run<'_> {
             reason: "install".to_owned(),
             target_sdk: TARGET_SDK,
             background: false,
+            debuggable: false,
+            app_image: filter == "speed-profile",
         })?;
         ensure!(
             matches!(
@@ -128,12 +138,7 @@ impl Run<'_> {
             ),
             "dexopt({filter}): {reply:?}"
         );
-        let odex = self
-            .paths
-            .code_dir
-            .join("oat")
-            .join(&self.isa)
-            .join("base.odex");
+        let odex = self.paths.oat_dir.join(&self.isa).join("base.odex");
         let data = std::fs::read(&odex).with_context(|| format!("reading {}", odex.display()))?;
         let (got, code) =
             xtask::isa_gate::oat_summary(&data).with_context(|| format!("{}", odex.display()))?;
@@ -142,6 +147,49 @@ impl Run<'_> {
             "dexopt({filter}): the odex's compiler filter is {got:?}"
         );
         Ok(code)
+    }
+
+    /// A call past its limit is killed, and no `*.tmp` stays.
+    fn killed_at_the_limit(&self) -> Result<()> {
+        let command = Call::Dexopt {
+            target: self.target("speed"),
+            package: PACKAGE.to_owned(),
+            profile: None,
+            dm: false,
+            input_vdex: false,
+            reason: "install".to_owned(),
+            target_sdk: TARGET_SDK,
+            background: false,
+            debuggable: false,
+            app_image: false,
+        };
+        let why = dexopt::run(
+            self.broker,
+            &self.paths,
+            &command,
+            Duration::from_millis(1),
+            &AtomicBool::new(false),
+        )
+        .err()
+        .map(|e| format!("{e:#}"));
+        ensure!(
+            why.as_deref().is_some_and(|w| w.contains("time limit")),
+            "a 1 ms limit: {why:?}"
+        );
+        for dir in [
+            self.paths.oat_dir.join(&self.isa),
+            self.paths.ref_dir.clone(),
+        ] {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                ensure!(
+                    path.extension().is_none_or(|e| e != "tmp"),
+                    "{} is left after the kill",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     fn scenario(&self) -> Result<()> {
@@ -171,11 +219,18 @@ impl Run<'_> {
         ensure!(!reference.exists(), "a reference profile before the commit");
         let committed = self.call(&Call::Commit {
             package: PACKAGE.to_owned(),
+            dex: dexopt::shown(PACKAGE, "base.apk"),
             id,
         })?;
         ensure!(committed == Reply::Commit, "commit: {committed:?}");
         ensure!(reference.is_file(), "no reference profile after the commit");
         self.needed("speed-profile", false)?;
+        let usable = self.call(&Call::Usable {
+            package: PACKAGE.to_owned(),
+            dex: dexopt::shown(PACKAGE, "base.apk"),
+        })?;
+        ensure!(usable == Reply::Usable(true), "usable: {usable:?}");
+        self.killed_at_the_limit()?;
         ensure!(
             speed > verify,
             "speed-profile odex holds {speed} bytes of code, the verify one {verify}"
@@ -298,7 +353,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             boot: host.boot.clone(),
             property_area: PathBuf::from(&fixture.area.1),
             package: PACKAGE.to_owned(),
-            code_dir,
+            code: ["base.apk", "base.dm"]
+                .into_iter()
+                .map(|n| (n.to_owned(), code_dir.join(n)))
+                .collect(),
+            oat_dir: code_dir.join("oat"),
+            libraries: Vec::new(),
             ref_dir: work.join("ref"),
             cur_dir,
             log: log.clone(),
@@ -307,8 +367,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         kill_fchmod: args.r#break.as_deref() == Some("syscall"),
         verbose: args.verbose,
     };
-    let fails: Vec<String> = run
-        .scenario()
+    let helper_half = if args.r#break.as_deref() == Some("context") {
+        Ok(())
+    } else {
+        run.scenario()
+    };
+    let fails: Vec<String> = helper_half
+        .and_then(|()| {
+            drop(_binderd);
+            install(root, args, &out)
+        })
         .err()
         .map(|e| format!("{e:#}"))
         .into_iter()
@@ -320,4 +388,141 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         println!("{CMD}: log {}", log.display());
         ExitCode::FAILURE
     })
+}
+
+/// One install of `apk` on a fresh root and the app's own report: its `AtlDexopt:` line and atld's line about the compile.
+fn installed(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<(String, String)> {
+    let run = atld_run::Run {
+        root: work.join(name).join("root"),
+        scratch: work.join(name).join("scratch"),
+        launch: Some(APP.to_owned()),
+        packages: vec![Package::base(apk.to_owned())],
+        shell: None,
+        log_tags: "*:i".into(),
+    };
+    let mut atld = rt.start_atld(&run)?;
+    let log = run.log(APP);
+    let said = |t: &str| t.contains("AtlDexopt: oat=");
+    let done = Wait::log(
+        "dexopt-app",
+        format!("{name}: no AtlDexopt line within {APP_LIMIT:?}"),
+        APP_LIMIT,
+        &log,
+        &said,
+    )
+    .every(LOOP_POLL);
+    let outcome = until_child(&done, &mut atld);
+    let _ = atld.kill();
+    atld.wait()?;
+    let atld_log = atl_diag::logfiles::read(&run.atld_log());
+    if let Err(miss) = outcome {
+        bail!("{name}: {miss:?}; atld log {}", run.atld_log().display());
+    }
+    let line = |text: &str, part: &str| {
+        text.lines()
+            .find(|l| l.contains(part))
+            .map(str::to_owned)
+            .with_context(|| format!("{name}: no {part:?} line"))
+    };
+    Ok((
+        line(&atl_diag::logfiles::read(&log), "AtlDexopt: oat=")?,
+        line(&atld_log, &format!("{APP} ")).and_then(|_| line(&atld_log, "compiled"))?,
+    ))
+}
+
+/// The install half.
+fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
+    let runtime = || {
+        Runtime::new(
+            root,
+            CMD,
+            &args.host,
+            args.out.as_deref(),
+            args.java_out.as_deref(),
+            CMD,
+            args.verbose,
+        )
+    };
+    let rt = runtime()?;
+    // not below the helper half's work dir, which each run wipes: atld's roots hold dirs only atld's own clearing removes
+    let work = out.join(format!("{CMD}-install"));
+    let fixture = root.join(FIXTURE);
+    // the APK dirs are not the runs' ( names those by scenario)
+    let plain = rt
+        .apk
+        .build(&fixture, &work.join("apk-plain"), &[], None, None)?;
+    // the same classes.dex, so the profile made from the plain APK names the profiled one's code
+    let assets = work.join("assets");
+    std::fs::create_dir_all(assets.join("art-profile"))?;
+    let text = work.join("app-profile.txt");
+    let class = "Lcom/example/atldexopt/Main;";
+    std::fs::write(
+        &text,
+        format!("HSP{class}->onCreate(Landroid/os/Bundle;)V\n{class}\n"),
+    )?;
+    let out_profile = assets.join("art-profile/baseline.prof");
+    let made = Command::new(rt.art.art.join("bin/profman"))
+        .env("LD_LIBRARY_PATH", &rt.art.lib_path)
+        .env("ANDROID_ROOT", &rt.art.art)
+        .env("ANDROID_LOG_TAGS", "*:e")
+        .arg(format!("--create-profile-from={}", text.display()))
+        .arg(format!("--apk={}", plain.display()))
+        .arg("--dex-location=base.apk")
+        .arg(format!(
+            "--reference-profile-file={}",
+            out_profile.display()
+        ))
+        .output()
+        .context("running profman")?;
+    ensure!(
+        made.status.success(),
+        "profman: {}: {}",
+        made.status,
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let profiled = rt.apk.build(
+        &fixture,
+        &work.join("apk-profiled"),
+        &[],
+        None,
+        Some(&assets),
+    )?;
+
+    let compiled = |name: &str, rt: &Runtime, apk: &Path, filter: &str| -> Result<()> {
+        let (app, atld) = installed(rt, &work, name, apk)?;
+        ensure!(
+            atld.contains(&format!("base.apk {filter}")),
+            "{name}: want {filter}: {atld}"
+        );
+        ensure!(
+            app.contains("oat=true") && app.contains("base.odex"),
+            "{name}: base.odex is not mapped: {app}"
+        );
+        println!("{CMD}: {name}: {filter}, mapped");
+        Ok(())
+    };
+    let uncompiled = |name: &str, rt: &Runtime, why: &str| -> Result<()> {
+        let (app, atld) = installed(rt, &work, name, &profiled)?;
+        ensure!(
+            atld.contains("not compiled ahead") && atld.contains(why),
+            "{name}: want a compile that failed with {why:?}: {atld}"
+        );
+        ensure!(app.contains("oat=false"), "{name}: an oat/ is left: {app}");
+        println!("{CMD}: {name}: installed and run without oat/");
+        Ok(())
+    };
+    if args.r#break.as_deref() == Some("context") {
+        let rt = rt.with_atld_args(&["--break-dexopt-context"]);
+        return compiled("context", &rt, &profiled, "speed-profile");
+    }
+    compiled("profiled", &rt, &profiled, "speed-profile")?;
+    compiled("plain", &rt, &plain, "verify")?;
+    let failing = runtime()?.with_build_prop_line(
+        &work.join("flags"),
+        "dalvik.vm.dex2oat-flags=--atl-no-such-flag",
+    )?;
+    uncompiled("dex2oat-fails", &failing, "dex2oat")?;
+    // shorter than one helper process's start
+    let limited = runtime()?.with_atld_args(&["--dexopt-limit-ms", "20"]);
+    uncompiled("time-limit", &limited, "time limit")
 }

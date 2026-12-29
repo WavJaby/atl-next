@@ -35,33 +35,45 @@ FsPermission permission(bool dir) {
   return p;
 }
 
-ProfilePath::PrimaryRefProfilePath ref_path(const std::string& package) {
+// AOSP PrimaryDexUtils.getProfileName: base.apk -> "primary", split_<name>.apk -> "<name>.split"
+std::string profile_name(rust::Str dex) {
+  const std::string path = str(dex);
+  std::string file = path.substr(path.rfind('/') + 1);
+  if (file.rfind("split_", 0) == 0 && file.size() > 10) {
+    return file.substr(6, file.size() - 10) + ".split";
+  }
+  return "primary";
+}
+
+ProfilePath::PrimaryRefProfilePath ref_path(const std::string& package, rust::Str dex) {
   ProfilePath::PrimaryRefProfilePath p;
   p.packageName = package;
-  p.profileName = "primary";
+  p.profileName = profile_name(dex);
   p.isPreReboot = false;
   return p;
 }
 
-ProfilePath::WritableProfilePath writable(const std::string& package) {
+ProfilePath::WritableProfilePath writable(const std::string& package, rust::Str dex) {
   return ProfilePath::WritableProfilePath::make<ProfilePath::WritableProfilePath::forPrimary>(
-      ref_path(package));
+      ref_path(package, dex));
 }
 
-ProfilePath::TmpProfilePath tmp_path(const std::string& package, const std::string& id) {
+ProfilePath::TmpProfilePath tmp_path(const std::string& package, rust::Str dex,
+                                     const std::string& id) {
   ProfilePath::TmpProfilePath p;
-  p.finalPath = writable(package);
+  p.finalPath = writable(package, dex);
   p.id = id;
   return p;
 }
 
-std::optional<ProfilePath> profile_path(const ProfileRef& profile) {
+std::optional<ProfilePath> profile_path(const ProfileRef& profile, rust::Str dex) {
   switch (profile.kind) {
     case ProfileKind::Ref:
-      return ProfilePath::make<ProfilePath::primaryRefProfilePath>(ref_path(str(profile.package)));
+      return ProfilePath::make<ProfilePath::primaryRefProfilePath>(
+          ref_path(str(profile.package), dex));
     case ProfileKind::Tmp:
       return ProfilePath::make<ProfilePath::tmpProfilePath>(
-          tmp_path(str(profile.package), str(profile.id)));
+          tmp_path(str(profile.package), dex, str(profile.id)));
     default:
       return std::nullopt;
   }
@@ -73,9 +85,9 @@ ProfilePath metadata_path(rust::Str dex) {
   return ProfilePath::make<ProfilePath::dexMetadataPath>(p);
 }
 
-OutputProfile output_profile(rust::Str package) {
+OutputProfile output_profile(rust::Str package, rust::Str dex) {
   OutputProfile out;
-  out.profilePath.finalPath = writable(str(package));
+  out.profilePath.finalPath = writable(str(package), dex);
   out.fsPermission = permission(false);
   return out;
 }
@@ -133,12 +145,16 @@ rust::String dexopt(const Service& service, const Compile& args, Compiled& out) 
   DexoptOptions options;
   options.compilationReason = str(args.reason);
   options.targetSdkVersion = args.target_sdk;
+  options.debuggable = args.debuggable;
+  options.generateAppImage = args.app_image;
+  // apps only: a platform package is never compiled here
+  options.hiddenApiPolicyEnabled = true;
   std::shared_ptr<IArtdCancellationSignal> signal;
   CHECK_STATUS(service.artd->createCancellationSignal(&signal));
   ArtdDexoptResult r;
   CHECK_STATUS(service.artd->dexopt(
       output, str(target.dex), str(target.isa), str(target.context), str(target.filter),
-      profile_path(args.profile), input_vdex, dm,
+      profile_path(args.profile, target.dex), input_vdex, dm,
       args.background ? PriorityClass::BACKGROUND : PriorityClass::INTERACTIVE, options, signal,
       &r));
   out.cancelled = r.cancelled;
@@ -154,11 +170,11 @@ rust::String merge_profiles(const Service& service, rust::Str dex, rust::Str pac
   ProfilePath::PrimaryCurProfilePath cur;
   cur.userId = 0;
   cur.packageName = str(package);
-  cur.profileName = "primary";
-  OutputProfile output = output_profile(package);
+  cur.profileName = profile_name(dex);
+  OutputProfile output = output_profile(package, dex);
   bool merged = false;
   CHECK_STATUS(service.artd->mergeProfiles(
-      {ProfilePath::make<ProfilePath::primaryCurProfilePath>(cur)}, profile_path(base), &output,
+      {ProfilePath::make<ProfilePath::primaryCurProfilePath>(cur)}, profile_path(base, dex), &output,
       {str(dex)}, MergeProfileOptions{}, &merged));
   if (merged) out.id = text(output.profilePath.id);
   return rust::String();
@@ -166,7 +182,7 @@ rust::String merge_profiles(const Service& service, rust::Str dex, rust::Str pac
 
 rust::String rewrite_profile(const Service& service, rust::Str dex, rust::Str package,
                              RewriteSource source, Rewritten& out) {
-  OutputProfile output = output_profile(package);
+  OutputProfile output = output_profile(package, dex);
   CopyAndRewriteProfileResult r;
   if (source == RewriteSource::Embedded) {
     CHECK_STATUS(service.artd->copyAndRewriteEmbeddedProfile(&output, str(dex), &r));
@@ -174,7 +190,7 @@ rust::String rewrite_profile(const Service& service, rust::Str dex, rust::Str pa
     ProfilePath from = source == RewriteSource::Dm
                            ? metadata_path(dex)
                            : ProfilePath::make<ProfilePath::primaryRefProfilePath>(
-                                 ref_path(str(package)));
+                                 ref_path(str(package), dex));
     CHECK_STATUS(service.artd->copyAndRewriteProfile(from, &output, str(dex), &r));
   }
   out.status = static_cast<int32_t>(r.status);
@@ -185,8 +201,16 @@ rust::String rewrite_profile(const Service& service, rust::Str dex, rust::Str pa
   return rust::String();
 }
 
-rust::String commit_profile(const Service& service, rust::Str package, rust::Str id) {
-  CHECK_STATUS(service.artd->commitTmpProfile(tmp_path(str(package), str(id))));
+rust::String profile_usable(const Service& service, rust::Str dex, rust::Str package, bool& usable) {
+  CHECK_STATUS(service.artd->isProfileUsable(
+      ProfilePath::make<ProfilePath::primaryRefProfilePath>(ref_path(str(package), dex)), str(dex),
+      &usable));
+  return rust::String();
+}
+
+rust::String commit_profile(const Service& service, rust::Str dex, rust::Str package,
+                            rust::Str id) {
+  CHECK_STATUS(service.artd->commitTmpProfile(tmp_path(str(package), dex, str(id))));
   return rust::String();
 }
 

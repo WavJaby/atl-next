@@ -2,7 +2,8 @@
 //! `cargo xtask test dist --host <h>`: the install tree `cargo xtask dist` writes holds what a copy to another machine needs and nothing of this one (plan remote-install RI2a).
 //! [`verify`] reads the written tree back and fails on any of: a file holding a path of this machine (the home directory, the workspace, the checkout), an absolute run path or one not `$ORIGIN`-relative, a `GLIBC_` newer than arches.toml `glibc_floor`, an ELF that still has `.symtab` or `.debug_*`, a link that is absolute (but `atl::ABSOLUTE_LINKS`), leaves the tree or dangles, a NEEDED soname that neither the tree nor the build machine's system libraries provide, and any difference between the tree and its `install.manifest` (files, digests, sizes, modes, links, `need` and `glibc` rows).
 //! A cross row's tree (`riscv64`, `riscv64-gc`) is also held to its row: the manifest names the row's arch and isa, every ELF outside [`FILES_DIR`] is RISC-V, every riscv64 ELF anywhere (the guest files too) claims only the row's ISA (isa-tiers.toml lets a tier module's product claim more), and a needed soname is judged against the riscv64 sysroot's libraries. Its runtime half is skipped: riscv64 code cannot run here.
-//! `--break unstripped|abs-link|leak|isa` damages the written tree the one way each check exists for: the gate must go red naming the damage. `--break idle-exit` is the runtime half's: a running atld is not told to stay.
+//! `--break unstripped|abs-link|leak|isa` damages the written tree the one way each check exists for: the gate must go red naming the damage. `--break idle-exit|art-program` are the runtime half's: a running atld is not told to stay; the ART programs are started without the tree's ART libraries.
+//! The runtime half also starts each program atl-artd execs (`lib/atl/art/bin/`) from the tree: they run only at an app's install, so a library missing for one of them shows in no other step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,8 @@ enum Break {
     Isa,
     /// Runtime half: the atld started by `atl run` gets no `atl start`, so its window's close ends it.
     IdleExit,
+    /// Runtime half: the ART programs get no library path.
+    ArtProgram,
 }
 
 /// What [`verify`] judges a tree by.
@@ -169,7 +172,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             }
         );
         // a deliberately damaged tree is judged by the read-back alone
-        if args.r#break.is_some_and(|b| b != Break::IdleExit) {
+        if args
+            .r#break
+            .is_some_and(|b| !matches!(b, Break::IdleExit | Break::ArtProgram))
+        {
             return Ok(ExitCode::SUCCESS);
         }
         if cross {
@@ -178,6 +184,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 args.host
             );
             return Ok(ExitCode::SUCCESS);
+        }
+        if let Err(e) = art_programs(&built.dest, args.r#break == Some(Break::ArtProgram)) {
+            println!("dist: runtime FAILED {e:#}");
+            return Ok(ExitCode::FAILURE);
         }
         let verdict = dist_run::run(root, &built, args.r#break == Some(Break::IdleExit))?;
         if verdict.ok {
@@ -196,6 +206,35 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         built.dest.display()
     );
     Ok(ExitCode::FAILURE)
+}
+
+/// Starts each program of the tree's ART `bin/` with no argument and every symbol bound at load: each then refuses its command line, which it reaches only with all its libraries found.
+fn art_programs(tree: &Path, no_libraries: bool) -> Result<()> {
+    let art = tree.join("lib/atl/art");
+    let lib = if no_libraries {
+        PathBuf::new()
+    } else {
+        art.join("lib64")
+    };
+    for program in ["art_exec", "dex2oat64", "profman"] {
+        let out = Command::new(art.join("bin").join(program))
+            .env_clear()
+            .envs([("ANDROID_ROOT", &art), ("LD_LIBRARY_PATH", &lib)])
+            .env("ANDROID_ART_ROOT", art.join("com.android.art"))
+            .env("ANDROID_I18N_ROOT", art.join("com.android.i18n"))
+            .env("ANDROID_TZDATA_ROOT", art.join("com.android.tzdata"))
+            .env("LD_BIND_NOW", "1")
+            .output()
+            .with_context(|| format!("starting the tree's {program}"))?;
+        let text = String::from_utf8_lossy(&out.stderr);
+        // 127 is ld.so's own exit
+        ensure!(
+            out.status.code() != Some(127),
+            "the tree's {program} does not load: {}",
+            text.trim()
+        );
+    }
+    Ok(())
 }
 
 /// The deliberate damage of `--break`.
@@ -217,7 +256,7 @@ fn damage(built: &Built, brk: Break) -> Result<()> {
             let path = built.dest.join("lib/atl/break-leak.txt");
             std::fs::write(path, built.rt.out.display().to_string())?;
         }
-        Break::IdleExit => {}
+        Break::IdleExit | Break::ArtProgram => {}
         Break::Isa => {
             let mut files = Vec::new();
             files_below(&built.dest, &built.dest, &mut files)?;

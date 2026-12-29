@@ -73,6 +73,8 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("dalvik.vm.dex2oat64.enabled", "true"),
     ("dalvik.vm.dex2oat-Xms", "64m"),
     ("dalvik.vm.dex2oat-Xmx", "512m"),
+    // the app image's compression (runtime_libart.mk:100); artd passes it as --image-format
+    ("dalvik.vm.appimageformat", "lz4"),
 ];
 
 /// DisplayMetrics.getDeviceDensity reads it (after `qemu.sf.lcd_density`) into DENSITY_DEVICE / DENSITY_DEVICE_STABLE; SurfaceFlinger likewise. A device's vendor build.prop states its panel's; here the host display's dpi (DisplayModel), the density the services report.
