@@ -68,7 +68,7 @@ deny = [
     { crate = "webkit6-sys", reason = "platform layer only", wrappers = ["webkit6"] },
     { crate = "javascriptcore6", reason = "platform layer only", wrappers = ["webkit6"] },
     { crate = "javascriptcore6-sys", reason = "platform layer only", wrappers = ["javascriptcore6", "webkit6-sys"] },
-    { crate = "soup3", reason = "platform layer only", wrappers = ["webkit6"] },
+    { crate = "soup3", reason = "platform layer only: the WebView's HTTP library, also atl-platform-host-linux's one HTTPS download", wrappers = ["webkit6", "atl-platform-host-linux"] },
     { crate = "soup3-sys", reason = "platform layer only", wrappers = ["soup3", "webkit6-sys"] },
     # xtask-harness: the notification gate's fake desktop server on a private bus (test code, never shipped; notifications plan Gates)
     { crate = "zbus", reason = "platform layer only", wrappers = ["atl-platform-host-linux", "xtask-harness"] },

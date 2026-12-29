@@ -1545,7 +1545,7 @@ pub(crate) fn stop_apps(atld: u32) {
 }
 
 /// Ime stage: atld outlived the killed app (maintainer decision 2026-11-06: an app's death is an event, not the run's end) and ended on the control socket's `stop` with status 0. In atld's
-/// log (main.rs): the first app's `process <pid> ended`, then the relaunch's `control: start ...: ok`, then `control: stop`; `stopped` is atld's exit after the gate stopped it.
+/// log (main.rs): the first app's `process <pid> ended` and the relaunch's `control: start ...: ok` (the probe sends it after the services told the death; atld reaps the process on its own thread, so either line may come first), then `control: stop`; `stopped` is atld's exit after the gate stopped it.
 fn run_survives_check(
     atld_log: &str,
     stopped: Option<std::process::ExitStatus>,
@@ -1557,7 +1557,7 @@ fn run_survives_check(
     let at = |needle: &str| atld_log.find(needle);
     let died = pid.and_then(|pid| at(&format!("process {pid} ended")));
     let order = (died, at("control: start "), at("control: stop"));
-    let in_order = matches!(order, (Some(d), Some(s), Some(e)) if d < s && s < e)
+    let in_order = matches!(order, (Some(d), Some(s), Some(e)) if d < e && s < e)
         && atld_log.contains(": ok am: start ");
     match (in_order, stopped) {
         (true, Some(s)) if s.success() => Ok(format!(
@@ -1565,7 +1565,7 @@ fn run_survives_check(
             pid.unwrap_or(0)
         )),
         _ => Err(format!(
-            "want the first app's end, then an ok `control: start`, then `control: stop` and a successful exit; offsets {order:?}, exit {stopped:?}"
+            "want the first app's end and an ok `control: start`, then `control: stop` and a successful exit; offsets {order:?}, exit {stopped:?}"
         )),
     }
 }
