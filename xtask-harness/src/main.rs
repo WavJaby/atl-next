@@ -229,7 +229,7 @@ enum Test {
     NbIsa(nb_isa::Args),
     /// AOSP's ZygoteInit on host ART under atl-app-launcher `--zygote` (prefork plan P1): two app children forked through ATL's Zygote natives, each specialized by atl-specialize from the plan channel, reach a test main through AOSP's child path with the native bridge kept; prints request->main per child. `--break thread` (a thread before fork) must be refused by ART. Logs: <out>/zygote.
     Zygote(zygote::Args),
-    /// The dexopt helper atl-artd in the broker's dexopt profile on a fixture package: verify, then speed-profile from a `.dm`, each then "up to date". `--break syscall|no-dex2oat` must each turn it red.
+    /// The dexopt helper atl-artd in the broker's dexopt profile on a fixture package: verify, then speed-profile from a `.dm`, each then "up to date"; then a fixture app installed by atld with its compiled code mapped. `--break syscall|no-dex2oat|context` must each turn it red.
     Dexopt(dexopt_gate::Args),
     /// The installer process (atl-installer, plan item 4b M1-M5): AOSP's ApkLiteParseUtils, ParsingPackageUtils and NativeLibraryHelper over a package dir on host ART, every run through the broker's installer profile (its own uid, read-only runtime and package, one output dir, no network, the measured seccomp filter); package, versionCode, splits, components and natives equal aapt2 and the zip. Prints the VM start, parse and natives times and the seccomp denials of the run. `--break` names each turn the gate red with the refusal named (installer.rs).
     Installer(installer::Args),
