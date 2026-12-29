@@ -10,6 +10,9 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.File;
@@ -45,6 +48,12 @@ public class Main extends Activity {
             Log.i(TAG, "marker " + new File(CACHE, getPackageName()).createNewFile());
         } catch (IOException e) {
             Log.i(TAG, "marker " + e.getMessage());
+        }
+        // ART's signal catcher answers SIGUSR1 with ProfileSaver::ForceProcessProfiles: the profile is written now. A process atld kills never reaches its exit save.
+        try {
+            Os.kill(Os.getpid(), OsConstants.SIGUSR1);
+        } catch (ErrnoException e) {
+            Log.i(TAG, "profile " + e);
         }
         if (getPackageName().equals(BASE + "one")) {
             startActivity(new Intent().setClassName(BASE + "two", BASE + "Main"));
