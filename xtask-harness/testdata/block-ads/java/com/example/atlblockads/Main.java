@@ -59,10 +59,10 @@ public class Main extends Activity {
         runOnUiThread(this::load);
     }
 
-    /** Port 1: nothing listens, so a name that resolves is a refused connection. */
+    /** A port nobody has in the run's namespace and WebKit does not restrict (it does 1): a name that resolves is a refused connection. */
     private void load() {
         if (next < NAMES.length) {
-            web.loadUrl("http://" + NAMES[next] + ":1/");
+            web.loadUrl("http://" + NAMES[next] + ":81/");
         } else {
             Log.i(TAG, "done");
         }
