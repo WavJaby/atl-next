@@ -23,6 +23,7 @@ use anyhow::{Context, Result, ensure};
 use crate::ndk::NdkTarget;
 use crate::qemu::{self, Build, GUEST_API};
 use crate::qemu_a64int;
+use crate::qemu_rvc;
 use crate::verdict::{Failure, Verdict};
 
 /// The hello program: a repo fixture, a stand-in for an NDK-built app executable (CLAUDE.md, C/C++ test fixtures).
@@ -150,9 +151,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen and a64int where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen, a64int and rvc where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 4 + 7 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 4 + 8 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -165,6 +166,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if aarch64 {
         if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
             fails.push(Failure::step("tbinval", format!("{e:#}")));
+        }
+        match qemu_rvc::run(root, &b, &gate) {
+            Ok(line) => println!("rvc: {line}"),
+            Err(e) => fails.push(Failure::step("rvc", format!("{e:#}"))),
         }
         match qemu_a64int::run(root, &b, &exe, &gate) {
             Ok(line) => println!("a64int: {line}"),
