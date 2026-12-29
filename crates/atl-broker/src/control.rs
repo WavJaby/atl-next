@@ -115,6 +115,15 @@ pub enum Request {
         session: u32,
         package: String,
     },
+    /// Compile staged session `session`'s code ahead into its staging dir's `oat/` (AOSP's install-time dexopt; atl-artd), before the services freeze the package and send [`Request::Commit`]: the commit swaps code and
+    /// compiled files together. The files are still under their session names; `names` says what each becomes. A failed or timed-out compile is no error: no `oat/` is left and the install goes on. A new reference
+    /// profile is committed by the `Commit`, after the swap. Answered [`Response::Dexopted`].
+    Dexopt {
+        session: u32,
+        package: String,
+        names: Vec<StagedName>,
+        plan: atl_services_types::dexopt::Plan,
+    },
     /// Rename each staged file to the name its parsed split gives (`names`: PackageInstallerSession's uniform naming, ApkLiteParseUtils.splitNameToFileName), then the staged dir to
     /// `/data/app/<package>`, and create the package's data dirs (installd createAppData): the services decoded the frames and accepted them. `names` covers every staged file once.
     /// `uid` (the package's uid, chosen by the services after the parse) must be above the installer's own ([`crate::INSTALLER_UID`]).
@@ -281,6 +290,7 @@ impl Request {
             | Request::Inherit { .. }
             | Request::ScanMany { .. }
             | Request::Commit { .. }
+            | Request::Dexopt { .. }
             | Request::ScanCommit { .. }
             | Request::RemoveCode { .. }
             | Request::ClearCodeCache { .. }
@@ -373,6 +383,8 @@ pub enum Response {
     Inherited,
     /// The package is in place.
     Committed,
+    /// [`Request::Dexopt`] is over, compiled or not.
+    Dexopted,
     /// The refused session's staged entry is gone ([`Request::Abandon`]).
     Abandoned,
     /// The /data package's code is gone ([`Request::RemoveCode`]); absent code is not an error.

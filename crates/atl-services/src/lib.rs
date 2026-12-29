@@ -103,6 +103,8 @@ pub mod device_idle;
 #[cfg(feature = "converter")]
 pub mod device_policy;
 #[cfg(feature = "converter")]
+pub mod dexopt;
+#[cfg(feature = "converter")]
 pub mod display;
 #[cfg(feature = "converter")]
 pub mod domain_verification;

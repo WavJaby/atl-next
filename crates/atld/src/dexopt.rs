@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! One call of the dexopt helper (atl-artd, `atl_services_types::dexopt`): started in the broker's dexopt profile over one package's code and profile directories, its reply read back.
-//! The caller owns the policy; here are the sandbox's view, the time limit and cancel (kill the sandbox), and the removal of what a killed compile leaves.
+//! The dexopt helper (atl-artd, `atl_services_types::dexopt`): one call ([`run`]) is a process in the broker's dexopt profile over one package's code and profile directories, its reply read back.
+//! [`compile`] is AOSP's install-time pass over a package (libartservice Dexopter): per APK the profile (the reference one if usable, else primary.prof of the `.dm`, else the embedded one), the filter and the compile.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::{
     DATA_APP, PROFILES_CUR, PROFILES_REF, PROPERTY_AREA, PROPERTY_AREA_ENV, SYSTEM_FRAMEWORK,
 };
 use atl_broker::{BinderPids, Broker, INSTALLER_UID, Mount, Profile, Spawn, seccomp_death};
-use atl_services_types::dexopt::{Command, Reply};
+use atl_services_types::dexopt::{Command, Plan, Profile as ProfileArg, Reply, Source, Target};
 
 /// How often a running call looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
@@ -32,8 +32,12 @@ pub struct Paths {
     pub boot: Vec<PathBuf>,
     pub property_area: PathBuf,
     pub package: String,
-    /// The package's code dir (its APKs), shown read-only at `/data/app/<package>`, its `oat/` writable.
-    pub code_dir: PathBuf,
+    /// The package's files as [`Command`]s name them (`base.apk`, `base.dm`) and where each lies, each shown read-only in `/data/app/<package>`.
+    pub code: Vec<(String, PathBuf)>,
+    /// The dir shown writable at `/data/app/<package>/oat`: the outputs' `<isa>/`.
+    pub oat_dir: PathBuf,
+    /// Java shared libraries the class loader contexts name: (host file, Android path), read-only.
+    pub libraries: Vec<(PathBuf, String)>,
     /// The reference profile's dir, writable.
     pub ref_dir: PathBuf,
     /// User 0's current profile dir (the app's ART writes it), read-only.
@@ -99,8 +103,7 @@ pub fn run(
 
 fn spawn_of(paths: &Paths, command: &Command, stdout: File) -> Result<Spawn> {
     let package = &paths.package;
-    let oat = paths.code_dir.join("oat");
-    for dir in [&oat, &paths.ref_dir, &paths.cur_dir] {
+    for dir in [&paths.oat_dir, &paths.ref_dir, &paths.cur_dir] {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let mount = |host: &Path, at: String, writable| Mount {
@@ -122,9 +125,14 @@ fn spawn_of(paths: &Paths, command: &Command, stdout: File) -> Result<Spawn> {
         mounts.push(mount(&host, at.clone(), false));
         classpath.push(at);
     }
+    for (host, at) in &paths.libraries {
+        mounts.push(mount(host, at.clone(), false));
+    }
+    for (name, host) in &paths.code {
+        mounts.push(mount(host, format!("{code_at}/{name}"), false));
+    }
     mounts.extend([
-        mount(&paths.code_dir, code_at.clone(), false),
-        mount(&oat, format!("{code_at}/oat"), true),
+        mount(&paths.oat_dir, format!("{code_at}/oat"), true),
         mount(&paths.ref_dir, format!("{PROFILES_REF}/{package}"), true),
         mount(&paths.cur_dir, format!("{PROFILES_CUR}/{package}"), false),
     ]);
@@ -163,10 +171,157 @@ fn spawn_of(paths: &Paths, command: &Command, stdout: File) -> Result<Spawn> {
     })
 }
 
+/// A reference profile written for a package and not yet made the reference one: [`Command::Commit`]'s `dex` and `id`. The caller commits it after its code is in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub dex: String,
+    pub id: String,
+}
+
+/// Compiles the APKs of `plan` that hold code into `paths.oat_dir`, all within `limit` together: `speed-profile` where a profile is found (and the manifest allows compiled code), else `verify`.
+/// Err: the first failure; the caller removes `oat/`, the tmp profiles are removed here.
+/// The profile order is AOSP's (Utils.getOrInitReferenceProfile; `<apk>.prof` cannot be in a staging dir). `note` takes what AOSP logs and goes on from (an unusable external profile).
+pub fn compile(
+    broker: &Broker,
+    paths: &Paths,
+    plan: &Plan,
+    limit: Duration,
+    cancel: &AtomicBool,
+    note: &dyn Fn(&str),
+) -> Result<Compiled> {
+    let deadline = Instant::now() + limit;
+    let call = |command: &Command| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !left.is_zero(),
+            "the time limit of {} s is over",
+            limit.as_secs()
+        );
+        run(broker, paths, command, left, cancel)
+    };
+    // what a killed run left
+    fs::create_dir_all(&paths.ref_dir)?;
+    fs::create_dir_all(&paths.oat_dir)?;
+    remove_partial(paths)?;
+    let mut done = Compiled::default();
+    let result = (|| -> Result<()> {
+        let package = paths.package.clone();
+        for apk in &plan.apks {
+            let dex = shown(&package, &apk.name);
+            let target = |filter: &str| Target {
+                dex: dex.clone(),
+                isa: plan.isa.clone(),
+                filter: filter.to_owned(),
+                context: apk.context.clone(),
+            };
+            match call(&Command::Needed(target("verify")))? {
+                Reply::Needed {
+                    has_dex_code: false,
+                    ..
+                } => continue,
+                Reply::Needed { .. } => {}
+                r => bail!("needed: {r:?}"),
+            }
+            let profile = if plan.verify_only {
+                None
+            } else {
+                reference_profile(&call, paths, &package, &dex, &apk.name, note)?
+            };
+            let filter = if profile.is_some() {
+                "speed-profile"
+            } else {
+                "verify"
+            };
+            if let Some(ProfileArg::Tmp(id)) = &profile {
+                done.pending.push(Pending {
+                    dex: dex.clone(),
+                    id: id.clone(),
+                });
+            }
+            let dm = paths.code.iter().any(|(n, _)| *n == dm_name(&apk.name));
+            match call(&Command::Dexopt {
+                target: target(filter),
+                package: package.clone(),
+                app_image: profile.is_some(),
+                profile,
+                // a `primary.vdex` in it saves the verification
+                dm,
+                input_vdex: false,
+                reason: "install".to_owned(),
+                target_sdk: plan.target_sdk,
+                // AOSP ReasonMapping: everything but boot compiles at background priority
+                background: true,
+                debuggable: plan.debuggable,
+            })? {
+                Reply::Dexopt {
+                    cancelled: false, ..
+                } => done.filters.push((apk.name.clone(), filter)),
+                r => bail!("dexopt of {}: {r:?}", apk.name),
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        remove_partial(paths)?;
+        return Err(e);
+    }
+    Ok(done)
+}
+
+/// What [`compile`] did: each compiled APK's filter, and the profiles to commit.
+#[derive(Debug, Default)]
+pub struct Compiled {
+    pub filters: Vec<(String, &'static str)>,
+    pub pending: Vec<Pending>,
+}
+
+fn dm_name(apk: &str) -> String {
+    format!("{}.dm", apk.trim_end_matches(".apk"))
+}
+
+fn reference_profile(
+    call: &dyn Fn(&Command) -> Result<Reply>,
+    paths: &Paths,
+    package: &str,
+    dex: &str,
+    apk: &str,
+    note: &dyn Fn(&str),
+) -> Result<Option<ProfileArg>> {
+    // after an update the old one stands only if ART accepts it for the new dex
+    match call(&Command::Usable {
+        package: package.to_owned(),
+        dex: dex.to_owned(),
+    })? {
+        Reply::Usable(true) => return Ok(Some(ProfileArg::Ref)),
+        Reply::Usable(false) => {}
+        r => bail!("usable: {r:?}"),
+    }
+    let dm = paths.code.iter().any(|(n, _)| *n == dm_name(apk));
+    for source in dm
+        .then_some(Source::Dm)
+        .into_iter()
+        .chain([Source::Embedded])
+    {
+        match call(&Command::Rewrite {
+            package: package.to_owned(),
+            dex: dex.to_owned(),
+            source,
+        })? {
+            Reply::Rewrite(id) => return Ok(Some(ProfileArg::Tmp(id))),
+            Reply::NoProfile => {}
+            Reply::BadProfile(why) => {
+                note(&format!("{apk}: the {source:?} profile is not used: {why}"))
+            }
+            r => bail!("rewrite: {r:?}"),
+        }
+    }
+    Ok(None)
+}
+
 /// Removes the `*.tmp` files a killed call leaves: artd writes each output beside its place and renames it there.
 fn remove_partial(paths: &Paths) -> Result<()> {
     let mut dirs = vec![paths.ref_dir.clone()];
-    for entry in fs::read_dir(paths.code_dir.join("oat"))? {
+    for entry in fs::read_dir(&paths.oat_dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             dirs.push(entry.path());

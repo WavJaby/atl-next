@@ -269,6 +269,7 @@ dependencies = [
  "atl-android-paths",
  "atl-binderd",
  "atl-diag",
+ "atl-services-types",
  "atl-specialize",
  "atl-thread-tier",
  "libc",

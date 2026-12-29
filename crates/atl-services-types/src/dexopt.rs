@@ -52,7 +52,12 @@ pub enum Command {
         target_sdk: i32,
         /// background priority, else interactive
         background: bool,
+        debuggable: bool,
+        /// write an app image (`base.art`), as AOSP does for a profile-guided filter
+        app_image: bool,
     },
+    /// `isProfileUsable` of the dex's reference profile: it exists and matches the dex.
+    Usable { package: String, dex: String },
     /// Merges the current profile of user 0 (and `base`) into a tmp profile.
     Merge {
         package: String,
@@ -65,8 +70,12 @@ pub enum Command {
         dex: String,
         source: Source,
     },
-    /// Makes the tmp profile `id` the reference profile.
-    Commit { package: String, id: String },
+    /// Makes the tmp profile `id` the dex's reference profile.
+    Commit {
+        package: String,
+        dex: String,
+        id: String,
+    },
 }
 
 /// `ArtifactsLocation.aidl`.
@@ -104,7 +113,28 @@ pub enum Reply {
     /// `rewrite`: the source's profile does not fit the dex.
     BadProfile(String),
     Commit,
+    Usable(bool),
     Err(String),
+}
+
+/// What the services know of an install that the helper's caller (atld) cannot read from the files: the compile of one package ahead of its commit. Names are the commit's (`base.apk`, `split_<name>.apk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub isa: String,
+    pub target_sdk: i32,
+    pub debuggable: bool,
+    /// the manifest or the platform forbids compiled code (debuggable, VM safe mode, embedded dex): `verify` whatever the profile
+    pub verify_only: bool,
+    pub apks: Vec<PlanApk>,
+    /// the Java shared libraries the contexts name (Android paths), dex2oat reads them
+    pub libraries: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanApk {
+    pub name: String,
+    /// class loader context (AOSP PrimaryDexUtils.computeClassLoaderContexts)
+    pub context: String,
 }
 
 #[cfg(test)]
@@ -136,6 +166,8 @@ mod tests {
             reason: "install\nx".into(),
             target_sdk: 35,
             background: false,
+            debuggable: false,
+            app_image: true,
         });
         round_trip(Command::Merge {
             package: "a.b".into(),
@@ -147,8 +179,13 @@ mod tests {
             dex: "base.apk".into(),
             source: Source::Dm,
         });
+        round_trip(Command::Usable {
+            package: "a.b".into(),
+            dex: "base.apk".into(),
+        });
         round_trip(Command::Commit {
             package: "a.b".into(),
+            dex: "base.apk".into(),
             id: "7".into(),
         });
         round_trip(Reply::Needed {

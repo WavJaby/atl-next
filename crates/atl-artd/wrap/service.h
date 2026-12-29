@@ -32,6 +32,8 @@ rust::String merge_profiles(const Service& service, rust::Str dex, rust::Str pac
                             const ProfileRef& base, Merged& out);
 rust::String rewrite_profile(const Service& service, rust::Str dex, rust::Str package,
                              RewriteSource source, Rewritten& out);
-rust::String commit_profile(const Service& service, rust::Str package, rust::Str id);
+rust::String profile_usable(const Service& service, rust::Str dex, rust::Str package, bool& usable);
+rust::String commit_profile(const Service& service, rust::Str dex, rust::Str package,
+                            rust::Str id);
 
 }  // namespace atl::artd

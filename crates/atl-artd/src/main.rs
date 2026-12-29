@@ -38,6 +38,8 @@ mod ffi {
         reason: String,
         target_sdk: i32,
         background: bool,
+        debuggable: bool,
+        app_image: bool,
     }
 
     enum RewriteSource {
@@ -97,7 +99,9 @@ mod ffi {
             source: RewriteSource,
             out: &mut Rewritten,
         ) -> String;
-        fn commit_profile(service: &Service, package: &str, id: &str) -> String;
+        fn profile_usable(service: &Service, dex: &str, package: &str, usable: &mut bool)
+        -> String;
+        fn commit_profile(service: &Service, dex: &str, package: &str, id: &str) -> String;
     }
 }
 
@@ -194,6 +198,8 @@ fn call(service: &ffi::Service, command: Command) -> Result<Reply> {
             reason,
             target_sdk,
             background,
+            debuggable,
+            app_image,
         } => {
             let args = ffi::Compile {
                 target: dex(target),
@@ -203,6 +209,8 @@ fn call(service: &ffi::Service, command: Command) -> Result<Reply> {
                 reason,
                 target_sdk,
                 background,
+                debuggable,
+                app_image,
             };
             let mut out = ffi::Compiled {
                 cancelled: false,
@@ -255,8 +263,13 @@ fn call(service: &ffi::Service, command: Command) -> Result<Reply> {
                 other => bail!("unknown CopyAndRewriteProfileResult status {other}"),
             }
         }
-        Command::Commit { package, id } => {
-            status(ffi::commit_profile(service, &package, &id))?;
+        Command::Usable { package, dex } => {
+            let mut usable = false;
+            status(ffi::profile_usable(service, &dex, &package, &mut usable))?;
+            Reply::Usable(usable)
+        }
+        Command::Commit { package, dex, id } => {
+            status(ffi::commit_profile(service, &dex, &package, &id))?;
             Reply::Commit
         }
     })

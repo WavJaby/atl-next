@@ -117,6 +117,8 @@ impl Run<'_> {
             reason: "install".to_owned(),
             target_sdk: TARGET_SDK,
             background: false,
+            debuggable: false,
+            app_image: filter == "speed-profile",
         })?;
         ensure!(
             matches!(
@@ -128,12 +130,7 @@ impl Run<'_> {
             ),
             "dexopt({filter}): {reply:?}"
         );
-        let odex = self
-            .paths
-            .code_dir
-            .join("oat")
-            .join(&self.isa)
-            .join("base.odex");
+        let odex = self.paths.oat_dir.join(&self.isa).join("base.odex");
         let data = std::fs::read(&odex).with_context(|| format!("reading {}", odex.display()))?;
         let (got, code) =
             xtask::isa_gate::oat_summary(&data).with_context(|| format!("{}", odex.display()))?;
@@ -142,6 +139,49 @@ impl Run<'_> {
             "dexopt({filter}): the odex's compiler filter is {got:?}"
         );
         Ok(code)
+    }
+
+    /// A call past its limit is killed, and no `*.tmp` stays.
+    fn killed_at_the_limit(&self) -> Result<()> {
+        let command = Call::Dexopt {
+            target: self.target("speed"),
+            package: PACKAGE.to_owned(),
+            profile: None,
+            dm: false,
+            input_vdex: false,
+            reason: "install".to_owned(),
+            target_sdk: TARGET_SDK,
+            background: false,
+            debuggable: false,
+            app_image: false,
+        };
+        let why = dexopt::run(
+            self.broker,
+            &self.paths,
+            &command,
+            Duration::from_millis(1),
+            &AtomicBool::new(false),
+        )
+        .err()
+        .map(|e| format!("{e:#}"));
+        ensure!(
+            why.as_deref().is_some_and(|w| w.contains("time limit")),
+            "a 1 ms limit: {why:?}"
+        );
+        for dir in [
+            self.paths.oat_dir.join(&self.isa),
+            self.paths.ref_dir.clone(),
+        ] {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                ensure!(
+                    path.extension().is_none_or(|e| e != "tmp"),
+                    "{} is left after the kill",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     fn scenario(&self) -> Result<()> {
@@ -171,11 +211,18 @@ impl Run<'_> {
         ensure!(!reference.exists(), "a reference profile before the commit");
         let committed = self.call(&Call::Commit {
             package: PACKAGE.to_owned(),
+            dex: dexopt::shown(PACKAGE, "base.apk"),
             id,
         })?;
         ensure!(committed == Reply::Commit, "commit: {committed:?}");
         ensure!(reference.is_file(), "no reference profile after the commit");
         self.needed("speed-profile", false)?;
+        let usable = self.call(&Call::Usable {
+            package: PACKAGE.to_owned(),
+            dex: dexopt::shown(PACKAGE, "base.apk"),
+        })?;
+        ensure!(usable == Reply::Usable(true), "usable: {usable:?}");
+        self.killed_at_the_limit()?;
         ensure!(
             speed > verify,
             "speed-profile odex holds {speed} bytes of code, the verify one {verify}"
@@ -298,7 +345,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             boot: host.boot.clone(),
             property_area: PathBuf::from(&fixture.area.1),
             package: PACKAGE.to_owned(),
-            code_dir,
+            code: ["base.apk", "base.dm"]
+                .into_iter()
+                .map(|n| (n.to_owned(), code_dir.join(n)))
+                .collect(),
+            oat_dir: code_dir.join("oat"),
+            libraries: Vec::new(),
             ref_dir: work.join("ref"),
             cur_dir,
             log: log.clone(),

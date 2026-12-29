@@ -115,6 +115,26 @@ impl ControlSocket {
         }
     }
 
+    /// Compiles staged session `session`'s code ahead ([`Request::Dexopt`]); a compile that failed is atld's log line, not an error.
+    pub fn dexopt(
+        &self,
+        session: u32,
+        package: &str,
+        names: Vec<StagedName>,
+        plan: atl_services_types::dexopt::Plan,
+    ) -> io::Result<()> {
+        match self.call(&Request::Dexopt {
+            session,
+            package: package.to_owned(),
+            names,
+            plan,
+        })? {
+            Response::Dexopted => Ok(()),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("dexopt answered {other:?}"))),
+        }
+    }
+
     /// Renames session `session`'s files to `names`, moves it to `/data/app/<package>` and creates its data dirs.
     pub fn commit(
         &self,

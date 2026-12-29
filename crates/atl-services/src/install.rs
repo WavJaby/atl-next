@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::dexopt;
 use anyhow::{Context, Result, ensure};
 use atl_android_paths::{DATA_APP, DATA_SYSTEM, DATA_USER, DATA_USER_DE};
 use atl_broker::control::StagedName;
@@ -393,6 +394,15 @@ impl Installer {
             .map_err(|f| self.abandon(session, f))?;
         stage(&names).map_err(|f| self.abandon(session, f))?;
         let name = parsed.name.clone();
+        let code_dir = format!("{DATA_APP}/{name}");
+        let mut record = parsed.record(uid, &code_dir, true, flags, &self.config);
+        // before the freeze, so a running old version keeps running; a failure never fails the install
+        if let Some(host) = self.config.abis.first()
+            && let Some(plan) = dexopt::plan(&record, &self.table.snapshot(), &host.isa)
+            && let Err(e) = self.control.dexopt(session, &name, names.clone(), plan)
+        {
+            log(format_args!("install: {name}: not compiled ahead: {e}"));
+        }
         // PackageFreezer (commitInstallPackages :1373-1386, after reconcile): frozen from here to the publish, so no start of the package crosses the swap; a failed commit unfreezes at the return
         let frozen = self.stops.freeze(&name);
         if let Err(e) = self
@@ -405,8 +415,6 @@ impl Installer {
             }
             return Err(failure(INTERNAL, e));
         }
-        let code_dir = format!("{DATA_APP}/{name}");
-        let mut record = parsed.record(uid, &code_dir, true, flags, &self.config);
         launcher_entries::store_icons(self.config.icon_dir.as_deref(), &name, &mut record.launcher);
         let installed = self.table.snapshot();
         let signing = source
