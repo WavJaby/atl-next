@@ -114,10 +114,10 @@ pub const ROWS: &[Row] = &[
     Row {
         call: libc::SYS_epoll_pwait2,
         name: "epoll_pwait2",
-        binderd: Enosys,
+        binderd: Allow,
         installer: Enosys,
-        caller: "no glibc 2.44 internal caller (wrapper only); event loops fall back to epoll_pwait",
-        reason: "epoll is unlisted in both profiles: no measured path uses it",
+        caller: "rustix 1.1 with linux_5_11 (no fallback: every epoll wait issues it, rustix epoll.rs); no glibc 2.44 internal caller",
+        reason: "binderd: the same epoll set as its listed epoll_pwait, only the timeout's width differs (ENOSYS would end its wait loop); installer: no epoll",
     },
     Row {
         call: libc::SYS_futex_waitv,

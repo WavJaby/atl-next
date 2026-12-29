@@ -349,7 +349,7 @@ mod tests {
     fn driver_call_after_thread_local_destruction() {
         let (admin, theirs) = pair();
         let server = std::thread::spawn(move || {
-            let mut s = Server::new(theirs);
+            let mut s = Server::new(theirs).expect("epoll");
             s.run().expect("run");
             s
         });
@@ -388,7 +388,7 @@ mod tests {
     fn invalid_fd_fails_transaction() {
         let (admin, theirs) = pair();
         let server = std::thread::spawn(move || {
-            let mut s = Server::new(theirs);
+            let mut s = Server::new(theirs).expect("epoll");
             s.run().expect("run");
             s
         });

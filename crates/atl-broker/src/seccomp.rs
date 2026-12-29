@@ -435,6 +435,10 @@ mod tests {
             binderd_grow_probe();
             return;
         }
+        if mode.to_str() == Some("binderd-epoll") {
+            binderd_epoll_probe();
+            return;
+        }
         if mode.to_str() == Some("filtered") {
             let hard = getrlimit(Resource::Nice).maximum;
             setrlimit(
@@ -524,6 +528,52 @@ mod tests {
             "probe: mode=binderd-grow done={}",
             u8::from(msg.len() == LARGEST_TRANSACTION)
         );
+    }
+
+    /// Under binderd's filter, one epoll round as server.rs makes it: create, add, modify, wait with a zero timeout, delete; prints `probe: mode=binderd-epoll done=1` only if the kernel let every call through.
+    fn binderd_epoll_probe() {
+        use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+        let (ours, _peer) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        seccompiler::apply_filter(&program(Profile::BinderDaemon, true).expect("program"))
+            .expect("apply_filter");
+        let ep = epoll::create(CreateFlags::CLOEXEC).expect("epoll_create1");
+        epoll::add(&ep, &ours, EventData::new_u64(7), EventFlags::IN).expect("epoll_ctl ADD");
+        epoll::modify(
+            &ep,
+            &ours,
+            EventData::new_u64(7),
+            EventFlags::IN | EventFlags::OUT,
+        )
+        .expect("epoll_ctl MOD");
+        let mut events = [Event {
+            flags: EventFlags::empty(),
+            data: EventData::new_u64(0),
+        }; 4];
+        let zero = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let n = epoll::wait(&ep, &mut events[..], Some(&zero)).expect("epoll_pwait");
+        epoll::delete(&ep, &ours).expect("epoll_ctl DEL");
+        let _ = writeln!(
+            std::io::stdout(),
+            "probe: mode=binderd-epoll done={}",
+            u8::from(n == 1)
+        );
+    }
+
+    /// binderd's epoll round (server.rs) is on its list. Break-check: without SYS_epoll_pwait in BINDERD_SYSCALLS -> no probe line (SIGSYS).
+    #[test]
+    fn binderd_list_allows_the_epoll_loop() {
+        let line = run_probe("binderd-epoll");
+        assert_eq!(line["done"], "1");
     }
 
     /// Growth of a glibc-mapped reassembly buffer is mremap, which binderd's list must hold. Break-checked on x86_64 2026-11-20: without SYS_mremap in BINDERD_SYSCALLS -> no probe line (SIGSYS).

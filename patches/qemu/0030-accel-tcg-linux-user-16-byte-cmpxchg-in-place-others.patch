@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Mon, 28 Dec 2026 13:48:48 +0800
+Subject: [PATCH] accel/tcg, linux-user: 16-byte cmpxchg in place, others
+ stopped
+
+A host without a 16-byte cmpxchg left the TB for each one: unwind,
+longjmp, start_exclusive, a one-insn TB, back through cpu_loop. With the
+others stopped the helper can compare and store itself.
+start_exclusive_running keeps the caller marked running, so no other
+section, a TB flush for one, comes between its TB and the stop; when one
+is pending already the old path runs.
+
+cpu->running = false and pending_cpus = 0 become releases, and their
+lockless readers acquires: a CPU skipped or started without the lock
+must see the other side's stores.
+
+Upstream-Status: Pending
+Patch-Reason: the stop of all threads is QEMU internal, no launcher, loader or environment can change it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/atomic_common.c.inc | 14 ++++++-
+ accel/tcg/cpu-exec.c          |  4 ++
+ accel/tcg/tcg-runtime.h       |  2 +-
+ accel/tcg/user-exec.c         | 49 ++++++++++++++++++++++++
+ cpu-common.c                  | 72 +++++++++++++++++++++++------------
+ include/hw/core/cpu.h         | 13 +++++++
+ tcg/tcg-op-ldst.c             | 28 ++++----------
+ 7 files changed, 135 insertions(+), 47 deletions(-)
+
+diff --git a/accel/tcg/atomic_common.c.inc b/accel/tcg/atomic_common.c.inc
+index 7d779dd51db0f83e7c183b5c30bc2ad5a643badd..7631dcfd65b401169027dc88463c03822e654d10 100644
+--- a/accel/tcg/atomic_common.c.inc
++++ b/accel/tcg/atomic_common.c.inc
+@@ -49,9 +49,21 @@ CMPXCHG_HELPER(cmpxchgl_le, uint32_t)
+ CMPXCHG_HELPER(cmpxchgq_be, uint64_t)
+ CMPXCHG_HELPER(cmpxchgq_le, uint64_t)
+ 
+-#if HAVE_CMPXCHG128
++#if HAVE_CMPXCHG128 || defined(CONFIG_USER_ONLY)
+ CMPXCHG_HELPER(cmpxchgo_be, Int128)
+ CMPXCHG_HELPER(cmpxchgo_le, Int128)
++#else
++Int128 HELPER(atomic_cmpxchgo_be)(CPUArchState *env, uint64_t addr,
++                                  Int128 oldv, Int128 newv, uint32_t oi)
++{
++    cpu_loop_exit_atomic(env_cpu(env), GETPC());
++}
++
++Int128 HELPER(atomic_cmpxchgo_le)(CPUArchState *env, uint64_t addr,
++                                  Int128 oldv, Int128 newv, uint32_t oi)
++{
++    cpu_loop_exit_atomic(env_cpu(env), GETPC());
++}
+ #endif
+ 
+ #undef CMPXCHG_HELPER
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 10e4b6b7dea2048754861de2511e710e74f2a9e1..ced3dac8e761e1b1b8a7fbd6f9ccd663bdac80a2 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1038,6 +1038,10 @@ static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
+     /* Prepare setjmp context for exception handling. */
+     if (unlikely(sigsetjmp(cpu->jmp_env, 0) != 0)) {
+         cpu_exec_longjmp_cleanup(cpu);
++        /* A fault inside start_exclusive_running ... end_exclusive.  */
++        if (cpu_in_exclusive_context(cpu)) {
++            end_exclusive();
++        }
+     }
+ 
+     return cpu_exec_loop(cpu, sc);
+diff --git a/accel/tcg/tcg-runtime.h b/accel/tcg/tcg-runtime.h
+index 003c963bc7d7ad329802dbdbe537d493543a6713..401c833d0a18eec76f85f1e8d12f860d557b7ed0 100644
+--- a/accel/tcg/tcg-runtime.h
++++ b/accel/tcg/tcg-runtime.h
+@@ -42,11 +42,11 @@ DEF_HELPER_FLAGS_5(atomic_cmpxchgq_be, TCG_CALL_NO_WG,
+                    i64, env, i64, i64, i64, i32)
+ DEF_HELPER_FLAGS_5(atomic_cmpxchgq_le, TCG_CALL_NO_WG,
+                    i64, env, i64, i64, i64, i32)
+-#if HAVE_CMPXCHG128
+ DEF_HELPER_FLAGS_5(atomic_cmpxchgo_be, TCG_CALL_NO_WG,
+                    i128, env, i64, i128, i128, i32)
+ DEF_HELPER_FLAGS_5(atomic_cmpxchgo_le, TCG_CALL_NO_WG,
+                    i128, env, i64, i128, i128, i32)
++#if HAVE_CMPXCHG128
+ DEF_HELPER_FLAGS_4(atomic_xchgo_be, TCG_CALL_NO_WG,
+                    i128, env, i64, i128, i32)
+ DEF_HELPER_FLAGS_4(atomic_xchgo_le, TCG_CALL_NO_WG,
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index 8c5284945dc55a49192f2c0c4da1fbb81076c147..a06ee4f3735c680b86ee751a2fbbc90e013d5416 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -1368,6 +1368,55 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ 
+ #include "atomic_common.c.inc"
+ 
++#if !HAVE_CMPXCHG128
++/*
++ * The host has no 16-byte cmpxchg: compare and store with the other cpus
++ * stopped, as cpu_exec_step_atomic would, but without leaving the TB. Like
++ * there, memory is written back when the comparison fails, so a page without
++ * write permission faults either way.
++ */
++static Int128 exclusive_cmpxchgo(CPUArchState *env, vaddr addr, Int128 cmpv,
++                                 Int128 newv, MemOpIdx oi, bool bswap,
++                                 uintptr_t ra)
++{
++    CPUState *cpu = env_cpu(env);
++    uint64_t *haddr = atomic_mmu_lookup(cpu, addr, oi, 16, ra);
++    Int128 oldv, val;
++
++    if (!start_exclusive_running()) {
++        clear_helper_retaddr();
++        cpu_loop_exit_atomic(cpu, ra);
++    }
++    memcpy(&oldv, haddr, 16);
++    val = int128_eq(oldv, bswap ? bswap128(cmpv) : cmpv)
++          ? (bswap ? bswap128(newv) : newv) : oldv;
++    memcpy(haddr, &val, 16);
++    clear_helper_retaddr();
++    end_exclusive();
++
++    oldv = bswap ? bswap128(oldv) : oldv;
++    atomic_trace_rmw_post(env, addr, int128_getlo(oldv), int128_gethi(oldv),
++                          int128_getlo(newv), int128_gethi(newv), oi);
++    return oldv;
++}
++
++Int128 cpu_atomic_cmpxchgo_le_mmu(CPUArchState *env, vaddr addr,
++                                  Int128 cmpv, Int128 newv,
++                                  MemOpIdx oi, uintptr_t ra)
++{
++    return exclusive_cmpxchgo(env, addr, cmpv, newv, oi,
++                              HOST_BIG_ENDIAN, ra);
++}
++
++Int128 cpu_atomic_cmpxchgo_be_mmu(CPUArchState *env, vaddr addr,
++                                  Int128 cmpv, Int128 newv,
++                                  MemOpIdx oi, uintptr_t ra)
++{
++    return exclusive_cmpxchgo(env, addr, cmpv, newv, oi,
++                              !HOST_BIG_ENDIAN, ra);
++}
++#endif
++
+ /*
+  * First set of functions passes in OI and RETADDR.
+  * This makes them callable from other helpers.
+diff --git a/cpu-common.c b/cpu-common.c
+index adb76b3a786c06d08ae89c5623d26bf75755d432..90854c0bc420e898bcea88ab9f0a2a74dbe8455b 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -187,32 +187,25 @@ static inline void exclusive_idle(void)
+     }
+ }
+ 
+-/* Start an exclusive operation.
+-   Must only be called from outside cpu_exec.  */
+-void start_exclusive(void)
++/*
++ * Make all other cpus stop executing and wait until they have. Called with
++ * qemu_cpu_list_lock held and pending_cpus 0; releases the lock: no one will
++ * enter another exclusive section until end_exclusive resets pending_cpus.
++ */
++static void stop_other_cpus(void)
+ {
+     CPUState *other_cpu;
+     int running_cpus;
+ 
+-    /* Ensure we are not running, or start_exclusive will be blocked. */
+-    g_assert(!current_cpu->running);
+-
+-    if (current_cpu->exclusive_context_count) {
+-        current_cpu->exclusive_context_count++;
+-        return;
+-    }
+-
+-    qemu_mutex_lock(&qemu_cpu_list_lock);
+-    exclusive_idle();
+-
+-    /* Make all other cpus stop executing.  */
+     qatomic_set(&pending_cpus, 1);
+ 
+     /* Write pending_cpus before reading other_cpu->running.  */
+     smp_mb();
+     running_cpus = 0;
+     CPU_FOREACH(other_cpu) {
+-        if (qatomic_read(&other_cpu->running)) {
++        /* Acquire: see the guest stores of a cpu that has left.  */
++        if (other_cpu != current_cpu &&
++            qatomic_load_acquire(&other_cpu->running)) {
+             other_cpu->has_waiter = true;
+             running_cpus++;
+             qemu_cpu_kick(other_cpu);
+@@ -223,15 +216,43 @@ void start_exclusive(void)
+     while (pending_cpus > 1) {
+         qemu_cond_wait(&exclusive_cond, &qemu_cpu_list_lock);
+     }
+-
+-    /* Can release mutex, no one will enter another exclusive
+-     * section until end_exclusive resets pending_cpus to 0.
+-     */
+     qemu_mutex_unlock(&qemu_cpu_list_lock);
+ 
+     current_cpu->exclusive_context_count = 1;
+ }
+ 
++/* Start an exclusive operation.
++   Must only be called from outside cpu_exec.  */
++void start_exclusive(void)
++{
++    /* Ensure we are not running, or start_exclusive will be blocked. */
++    g_assert(!current_cpu->running);
++
++    if (current_cpu->exclusive_context_count) {
++        current_cpu->exclusive_context_count++;
++        return;
++    }
++
++    qemu_mutex_lock(&qemu_cpu_list_lock);
++    exclusive_idle();
++    stop_other_cpus();
++}
++
++bool start_exclusive_running(void)
++{
++    g_assert(current_cpu->running);
++    g_assert(!current_cpu->exclusive_context_count);
++
++    qemu_mutex_lock(&qemu_cpu_list_lock);
++    if (pending_cpus) {
++        /* That section waits for this cpu, or has just ended its wait.  */
++        qemu_mutex_unlock(&qemu_cpu_list_lock);
++        return false;
++    }
++    stop_other_cpus();
++    return true;
++}
++
+ /* Finish an exclusive operation.  */
+ void end_exclusive(void)
+ {
+@@ -241,7 +262,8 @@ void end_exclusive(void)
+     }
+ 
+     qemu_mutex_lock(&qemu_cpu_list_lock);
+-    qatomic_set(&pending_cpus, 0);
++    /* Release: cpu_exec_start reads 0 without the lock.  */
++    qatomic_store_release(&pending_cpus, 0);
+     qemu_cond_broadcast(&exclusive_resume);
+     qemu_mutex_unlock(&qemu_cpu_list_lock);
+ }
+@@ -267,9 +289,10 @@ void cpu_exec_start(CPUState *cpu)
+      * complete.
+      *
+      * 3. pending_cpus == 0.  Then start_exclusive is definitely going to
+-     * see cpu->running == true, and it will kick the CPU.
++     * see cpu->running == true, and it will kick the CPU.  Acquire: see
++     * the stores of the item that has ended.
+      */
+-    if (unlikely(qatomic_read(&pending_cpus))) {
++    if (unlikely(qatomic_load_acquire(&pending_cpus))) {
+         QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+         if (!cpu->has_waiter) {
+             /* Not counted in pending_cpus, let the exclusive item
+@@ -291,7 +314,8 @@ void cpu_exec_start(CPUState *cpu)
+ /* Mark cpu as not executing, and release pending exclusive ops.  */
+ void cpu_exec_end(CPUState *cpu)
+ {
+-    qatomic_set(&cpu->running, false);
++    /* Release: start_exclusive may skip this cpu without taking the lock.  */
++    qatomic_store_release(&cpu->running, false);
+ 
+     /* Write cpu->running before reading pending_cpus.  */
+     smp_mb();
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 3fc7d1dde8378aa550c8495de85c925c3f4940d3..3a687a0ed1209989854471645731ed9537163f40 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1152,6 +1152,19 @@ void cpu_exec_end(CPUState *cpu);
+  */
+ void start_exclusive(void);
+ 
++/**
++ * start_exclusive_running:
++ *
++ * As start_exclusive, but called between cpu_exec_start and cpu_exec_end, from
++ * a helper: the current CPU stays marked running, so no other exclusive section
++ * (a TB flush, say) can come between the caller's TB and this one.  Ends with
++ * end_exclusive, which cpu_exec calls if the helper is left by a longjmp.
++ *
++ * Returns: false, with nothing started, if another section is pending; the
++ * caller must then leave cpu_exec, since that section waits for it.
++ */
++bool start_exclusive_running(void);
++
+ /**
+  * end_exclusive:
+  *
+diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
+index 413aad7dd123a99e46c31c5ffad0c0e63e2fd767..ab010a84e19234427243c756848d8c98214ae152 100644
+--- a/tcg/tcg-op-ldst.c
++++ b/tcg/tcg-op-ldst.c
+@@ -853,36 +853,22 @@ static void tcg_gen_atomic_cmpxchg_int_i128(TCGv_i128 retv, TCGTemp *addr,
+                                             TCGv_i128 cmpv, TCGv_i128 newv,
+                                             TCGArg idx, MemOp memop)
+ {
+-    gen_atomic_cx_i128 gen = NULL;
++    gen_atomic_cx_i128 gen;
++    MemOpIdx oi;
++    TCGv_i64 a64;
+ 
+     if (!(tcg_ctx->gen_tb->cflags & CF_PARALLEL)) {
+         tcg_gen_nonatomic_cmpxchg_i128_int(retv, addr, cmpv, newv, idx, memop);
+         return;
+     }
+ 
+-#if HAVE_CMPXCHG128
+     gen = ((memop & MO_BSWAP) == MO_LE
+            ? gen_helper_atomic_cmpxchgo_le
+            : gen_helper_atomic_cmpxchgo_be);
+-#endif
+-
+-    if (gen) {
+-        MemOpIdx oi = make_memop_idx(memop, idx);
+-        TCGv_i64 a64 = maybe_extend_addr64(addr);
+-        gen(retv, tcg_env, a64, cmpv, newv, tcg_constant_i32(oi));
+-        maybe_free_addr64(a64);
+-        return;
+-    }
+-
+-    gen_helper_exit_atomic(tcg_env);
+-
+-    /*
+-     * Produce a result for a well-formed opcode stream.  This satisfies
+-     * liveness for set before used, which happens before this dead code
+-     * is removed.
+-     */
+-    tcg_gen_movi_i64(TCGV128_LOW(retv), 0);
+-    tcg_gen_movi_i64(TCGV128_HIGH(retv), 0);
++    oi = make_memop_idx(memop, idx);
++    a64 = maybe_extend_addr64(addr);
++    gen(retv, tcg_env, a64, cmpv, newv, tcg_constant_i32(oi));
++    maybe_free_addr64(a64);
+ }
+ 
+ void tcg_gen_atomic_cmpxchg_chk_i128(TCGv_i128 retv, TCGTemp *addr,

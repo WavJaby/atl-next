@@ -41,10 +41,15 @@ pub const BINDERD_SYSCALLS: &[i64] = &[
     libc::SYS_close,
     libc::SYS_sendmsg,
     libc::SYS_recvmsg,
+    // poll / ppoll: kept, not for binderd's own loop (now epoll): atl-specialize's binderd_domain runs its stand-in under this filter and issues poll (x86_64 audit, 2026-12-29)
     #[cfg(target_arch = "x86_64")]
     libc::SYS_poll,
     libc::SYS_ppoll,
     libc::SYS_fcntl,
+    // readiness: one level-triggered epoll set (server.rs). rustix 1.1 without linux_5_11 issues epoll_pwait for every wait (timeout None = -1) and epoll_create1 / epoll_ctl on both arches
+    libc::SYS_epoll_create1,
+    libc::SYS_epoll_ctl,
+    libc::SYS_epoll_pwait,
     // memory
     libc::SYS_mmap,
     libc::SYS_mprotect,

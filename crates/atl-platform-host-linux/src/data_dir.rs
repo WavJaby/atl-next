@@ -16,16 +16,20 @@ pub fn user_data_home() -> Option<PathBuf> {
     data_home_in(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
-/// ATL's cache dir (`<cache home>/atl`; cache home = `$XDG_CACHE_HOME`, else `$HOME/.cache`), same absolute-path rule: deleting it loses only time.
+/// ATL's cache dir (`<cache home>/atl`, see [`user_cache_home`]), same absolute-path rule: deleting it loses only time.
 pub fn user_cache_root() -> Option<PathBuf> {
-    cache_root_in(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+    Some(user_cache_home()?.join("atl"))
 }
 
-/// [`user_cache_root`] for the values `xdg_cache_home` and `home`.
-fn cache_root_in(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+/// The XDG cache home (`$XDG_CACHE_HOME`, else `$HOME/.cache`): where the desktop's caches live (fontconfig's, Mesa's); `None` when neither names an absolute dir.
+pub fn user_cache_home() -> Option<PathBuf> {
+    cache_home_in(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// [`user_cache_home`] for the values `xdg_cache_home` and `home`.
+fn cache_home_in(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    let cache = absolute(xdg_cache_home).or_else(|| absolute(home).map(|h| h.join(".cache")))?;
-    Some(cache.join("atl"))
+    absolute(xdg_cache_home).or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 /// ATL's config dir (`<config home>/atl`; config home = `$XDG_CONFIG_HOME`, else `$HOME/.config`), same absolute-path rule.
@@ -67,7 +71,7 @@ mod tests {
     #[test]
     fn cache_home_then_home() {
         let root = |xdg: Option<&str>, home: Option<&str>| {
-            cache_root_in(xdg.map(OsString::from), home.map(OsString::from))
+            cache_home_in(xdg.map(OsString::from), home.map(OsString::from)).map(|c| c.join("atl"))
         };
         let want = |p: &str| Some(PathBuf::from(p));
         assert_eq!(root(Some("/x/c"), Some("/home/u")), want("/x/c/atl"));

@@ -585,63 +585,80 @@ fn parse_system_search_path(help: &str) -> Option<Vec<PathBuf>> {
     (!dirs.is_empty()).then_some(dirs)
 }
 
+/// What the loader reads from one ELF file's headers ([`elf_info`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ElfInfo {
+    /// PT_INTERP.
+    interp: Option<PathBuf>,
+    /// DT_NEEDED names, in order.
+    needed: Vec<String>,
+    /// The search entries for the object's own DT_NEEDED: DT_RUNPATH, or DT_RPATH when it has no RUNPATH.
+    runpath: Vec<String>,
+    /// ELFCLASS64. The sandbox's loader path follows 64-bit objects only.
+    elf64: bool,
+}
+
 /// `path`'s PT_INTERP and DT_NEEDED names; 32- and 64-bit ELF (an arm32 game's libraries are ELFCLASS32).
 pub fn elf_deps(path: &Path) -> io::Result<(Option<PathBuf>, Vec<String>)> {
-    elf_deps_in(path, &std::fs::read(path)?)
+    let info = elf_info(path)?;
+    Ok((info.interp, info.needed))
 }
 
 /// [`elf_deps`] of an ELF image already in memory (a zip entry); `path` names it in errors.
 pub fn elf_deps_in(path: &Path, data: &[u8]) -> io::Result<(Option<PathBuf>, Vec<String>)> {
-    // e_ident[EI_CLASS] (EI_CLASS = 4) is ELFCLASS32 = 1 or ELFCLASS64 = 2 (ELF spec, e_ident layout)
-    match data.get(4) {
-        Some(1) => elf_deps_of::<object::elf::FileHeader32<object::Endianness>>(path, data),
-        _ => elf_deps_of::<object::elf::FileHeader64<object::Endianness>>(path, data),
-    }
+    let info = elf_info_of(path, data)?;
+    Ok((info.interp, info.needed))
 }
 
-fn elf_deps_of<Elf: object::read::elf::FileHeader<Endian = object::Endianness>>(
-    path: &Path,
-    data: &[u8],
-) -> io::Result<(Option<PathBuf>, Vec<String>)> {
+/// `path`'s [`ElfInfo`], read through a [`object::read::ReadCache`]: the header tables and strings only, not the whole file (libLLVM is 137 MB).
+fn elf_info(path: &Path) -> io::Result<ElfInfo> {
+    let cache = object::read::ReadCache::new(File::open(path)?);
+    elf_info_of(path, &cache)
+}
+
+/// The [`ElfInfo`] of `data`, 32- or 64-bit by e_ident[EI_CLASS] (EI_CLASS = 4: ELFCLASS32 = 1, ELFCLASS64 = 2; ELF spec).
+/// `path` names the image in errors.
+fn elf_info_of<'data, R: object::ReadRef<'data>>(path: &Path, data: R) -> io::Result<ElfInfo> {
+    let class = data
+        .read_bytes_at(4, 1)
+        .ok()
+        .and_then(|b| b.first().copied());
+    let elf64 = class != Some(1);
+    let mut info = if elf64 {
+        elf_info_class::<object::elf::FileHeader64<object::Endianness>, R>(path, data)?
+    } else {
+        elf_info_class::<object::elf::FileHeader32<object::Endianness>, R>(path, data)?
+    };
+    info.elf64 = elf64;
+    Ok(info)
+}
+
+fn elf_info_class<'data, Elf, R>(path: &Path, data: R) -> io::Result<ElfInfo>
+where
+    Elf: object::read::elf::FileHeader<Endian = object::Endianness>,
+    R: object::ReadRef<'data>,
+{
     use object::read::elf::{Dyn, ElfFile, ProgramHeader};
-    let elf = ElfFile::<Elf>::parse(data).map_err(|e| other(format!("{}: {e}", path.display())))?;
+    let elf =
+        ElfFile::<Elf, R>::parse(data).map_err(|e| other(format!("{}: {e}", path.display())))?;
     let endian = elf.endian();
     let bad = |e: object::Error| other(format!("{}: {e}", path.display()));
-    let mut interp = None;
+    let mut info = ElfInfo::default();
     for ph in elf.elf_program_headers() {
         if let Some(bytes) = ph.interpreter(endian, data).map_err(bad)? {
-            interp = Some(PathBuf::from(OsStr::from_bytes(bytes)));
+            info.interp = Some(PathBuf::from(OsStr::from_bytes(bytes)));
         }
     }
-    let mut needed = Vec::new();
     let sections = elf.elf_section_table();
     if let Some((dynamic, link)) = sections.dynamic(endian, data).map_err(bad)? {
         let strings = sections.strings(endian, data, link).map_err(bad)?;
-        for d in dynamic {
-            if d.tag(endian) == object::elf::DT_NEEDED {
-                let name = d.string(endian, strings).map_err(bad)?;
-                needed.push(String::from_utf8_lossy(name).into_owned());
-            }
-        }
-    }
-    Ok((interp, needed))
-}
-
-/// `path`'s search entries for its own DT_NEEDED: DT_RUNPATH, or DT_RPATH when it has no RUNPATH.
-fn elf_runpath(path: &Path) -> io::Result<Vec<String>> {
-    use object::read::elf::{Dyn, ElfFile64};
-    let data = std::fs::read(path)?;
-    let elf = ElfFile64::<object::Endianness>::parse(&*data)
-        .map_err(|e| other(format!("{}: {e}", path.display())))?;
-    let endian = elf.endian();
-    let bad = |e: object::Error| other(format!("{}: {e}", path.display()));
-    let sections = elf.elf_section_table();
-    let (mut runpath, mut rpath) = (Vec::new(), Vec::new());
-    if let Some((dynamic, link)) = sections.dynamic(endian, &*data).map_err(bad)? {
-        let strings = sections.strings(endian, &*data, link).map_err(bad)?;
+        let (mut runpath, mut rpath) = (Vec::new(), Vec::new());
         for d in dynamic {
             let tag = d.tag(endian);
-            if tag == object::elf::DT_RUNPATH || tag == object::elf::DT_RPATH {
+            if tag == object::elf::DT_NEEDED {
+                let name = d.string(endian, strings).map_err(bad)?;
+                info.needed.push(String::from_utf8_lossy(name).into_owned());
+            } else if tag == object::elf::DT_RUNPATH || tag == object::elf::DT_RPATH {
                 let text =
                     String::from_utf8_lossy(d.string(endian, strings).map_err(bad)?).into_owned();
                 let list = if tag == object::elf::DT_RUNPATH {
@@ -652,8 +669,9 @@ fn elf_runpath(path: &Path) -> io::Result<Vec<String>> {
                 list.extend(text.split(':').filter(|s| !s.is_empty()).map(str::to_owned));
             }
         }
+        info.runpath = if runpath.is_empty() { rpath } else { runpath };
     }
-    Ok(if runpath.is_empty() { rpath } else { runpath })
+    Ok(info)
 }
 
 /// The sysfs a process with DRM nodes `devices` (nodes, or dirs of them) reads, and no more: libdrm (drmGetDevice2, xf86drm.c) and the host GL driver's loader (Mesa's loader.c) resolve a node's `/sys/dev/char/<major>:<minor>` link into its device's dir under `/sys/devices` and read its `uevent`, PCI ids and `subsystem` link name there;
@@ -815,16 +833,19 @@ pub fn runpath_mounts_of(roots: &[PathBuf]) -> io::Result<Vec<Mount>> {
         if !seen.insert(obj.clone()) {
             continue;
         }
+        // one parse for the object's DT_NEEDED and its search entries; not a 64-bit ELF or not an ELF: not loadable by this sandbox's loader path, so nothing to follow
+        let Ok(info) = elf_info(&obj) else {
+            continue;
+        };
+        if !info.elf64 {
+            continue;
+        }
         let origin = obj
             .parent()
             .unwrap_or(Path::new("/"))
             .to_string_lossy()
             .into_owned();
-        // not a 64-bit ELF: not loadable by this sandbox's loader path, so nothing to follow
-        let Ok((_, needed)) = elf_deps(&obj) else {
-            continue;
-        };
-        for entry in elf_runpath(&obj)? {
+        for entry in &info.runpath {
             let dir = PathBuf::from(entry.replace("$ORIGIN", &origin));
             if !dir.is_dir() {
                 continue;
@@ -833,7 +854,7 @@ pub fn runpath_mounts_of(roots: &[PathBuf]) -> io::Result<Vec<Mount>> {
                 mounts.extend(tree_mounts(&dir)?);
             }
             queue.extend(
-                needed
+                info.needed
                     .iter()
                     .map(|n| dir.join(n))
                     .filter(|lib| lib.is_file()),
@@ -2308,5 +2329,90 @@ mod tests {
         );
         assert_eq!(child_pid(b"{\n    \"child-pid\": 42"), None);
         assert_eq!(child_pid(b"{}"), None);
+    }
+
+    /// A 32-bit little-endian ET_DYN image with one DT_NEEDED and one DT_RUNPATH, built byte by byte: the header, a dynamic table, its string table and three section headers.
+    fn elf32_image(needed: &str, runpath: &str) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let needed_at = strtab.len() as u32;
+        strtab.extend_from_slice(needed.as_bytes());
+        strtab.push(0);
+        let runpath_at = strtab.len() as u32;
+        strtab.extend_from_slice(runpath.as_bytes());
+        strtab.push(0);
+        // DT_NEEDED = 1, DT_RUNPATH = 29, DT_NULL = 0
+        let dynamic = [(1u32, needed_at), (29, runpath_at), (0, 0)];
+        let dyn_at = 52u32;
+        let str_at = dyn_at + 8 * dynamic.len() as u32;
+        let sh_at = (str_at + strtab.len() as u32 + 3) & !3;
+        let mut out = b"\x7fELF\x01\x01\x01".to_vec();
+        out.resize(16, 0);
+        let put16 = |o: &mut Vec<u8>, v: u16| o.extend_from_slice(&v.to_le_bytes());
+        let put32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        put16(&mut out, 3); // e_type ET_DYN
+        put16(&mut out, 40); // e_machine EM_ARM
+        put32(&mut out, 1); // e_version
+        put32(&mut out, 0); // e_entry
+        put32(&mut out, 0); // e_phoff
+        put32(&mut out, sh_at); // e_shoff
+        put32(&mut out, 0); // e_flags
+        put16(&mut out, 52); // e_ehsize
+        put16(&mut out, 32); // e_phentsize
+        put16(&mut out, 0); // e_phnum
+        put16(&mut out, 40); // e_shentsize
+        put16(&mut out, 3); // e_shnum
+        put16(&mut out, 2); // e_shstrndx: the string table (section names are never read)
+        for (tag, val) in dynamic {
+            put32(&mut out, tag);
+            put32(&mut out, val);
+        }
+        out.extend_from_slice(&strtab);
+        out.resize(out.len() + (4 - out.len() % 4) % 4, 0);
+        // section headers: null, SHT_DYNAMIC (link = the string table), SHT_STRTAB
+        out.extend_from_slice(&[0u8; 40]);
+        for (ty, offset, size, link, entsize) in [
+            (6u32, dyn_at, 8 * dynamic.len() as u32, 2u32, 8u32),
+            (3, str_at, strtab.len() as u32, 0, 0),
+        ] {
+            put32(&mut out, 0); // sh_name
+            put32(&mut out, ty); // sh_type
+            put32(&mut out, 0); // sh_flags
+            put32(&mut out, 0); // sh_addr
+            put32(&mut out, offset); // sh_offset
+            put32(&mut out, size); // sh_size
+            put32(&mut out, link); // sh_link
+            put32(&mut out, 0); // sh_info
+            put32(&mut out, 4); // sh_addralign
+            put32(&mut out, entsize); // sh_entsize
+        }
+        out
+    }
+
+    /// The header tables read through the cache equal the in-memory parse of the same file; this test binary is a 64-bit PIE with an interpreter.
+    #[test]
+    fn elf_info_through_the_cache_matches_the_image() {
+        let exe = std::env::current_exe().expect("test binary");
+        let info = elf_info(&exe).expect("elf_info");
+        let image = fs::read(&exe).expect("read test binary");
+        assert_eq!(info, elf_info_of(&exe, &image[..]).expect("in memory"));
+        assert!(info.elf64 && info.interp.is_some());
+    }
+
+    /// A 32-bit object: DT_NEEDED and DT_RUNPATH read as for 64-bit, and `elf_deps_in` gives the same names.
+    #[test]
+    fn elf_info_reads_32_bit_objects() {
+        let image = elf32_image("libfoo.so", "$ORIGIN/lib:/opt/x");
+        let info = elf_info_of(Path::new("arm.so"), &image[..]).expect("32-bit ELF");
+        assert_eq!(
+            info,
+            ElfInfo {
+                interp: None,
+                needed: vec!["libfoo.so".into()],
+                runpath: vec!["$ORIGIN/lib".into(), "/opt/x".into()],
+                elf64: false,
+            }
+        );
+        let (interp, needed) = elf_deps_in(Path::new("arm.so"), &image).expect("elf_deps_in");
+        assert_eq!((interp, needed), (None, vec!["libfoo.so".to_string()]));
     }
 }
