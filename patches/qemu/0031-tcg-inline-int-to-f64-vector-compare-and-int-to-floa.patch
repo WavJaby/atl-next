@@ -52,10 +52,10 @@ index 6981c5c5c0b21d925a2f1067ae49ab184264cbb6..63788ccb5bd74b2025552418601909a2
   *
   * The destination is 16 bytes, the upper half cleared without LANES4.  The
 diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
-index fc564a1c12724ab29442942cca1e21a5c1792927..e59edeefc8ca3933ce26792af52815fb49f2be03 100644
+index 256a0267d7a59f9c7f3d0936fde00ac6d22019ff..3a67ff7f73532b816af831551e65a0d5e611b567 100644
 --- a/include/tcg/tcg.h
 +++ b/include/tcg/tcg.h
-@@ -785,16 +785,19 @@ typedef enum TCGFpHost {
+@@ -790,16 +790,19 @@ typedef enum TCGFpHost {
      TCG_FP_MUL,
      TCG_FP_CMP,             /* f32 a, b: A64 NZCV in bits 31:28 of an i64 */
      TCG_FP_TO_INT,          /* f32 or (SRC64) f64 a to an integer */
