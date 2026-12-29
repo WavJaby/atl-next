@@ -42,7 +42,6 @@ const FACTS: &[(&str, &str)] = &[
     ("ATL_VALUE_LANE_STACK", "ATL_LANE_STACK"),
     ("ATL_OFFSET_LANES_REGS", "offsetof(atl_lanes, regs)"),
     ("ATL_OFFSET_LANES_FP", "offsetof(atl_lanes, fp)"),
-    ("ATL_OFFSET_LANES_STACK", "offsetof(atl_lanes, stack)"),
     ("ATL_OFFSET_LANES_RET", "offsetof(atl_lanes, ret)"),
     ("ATL_SIZEOF_STACK", "sizeof(atl_stack)"),
     ("ATL_OFFSET_STACK_SIZE", "offsetof(atl_stack, size)"),
@@ -78,6 +77,10 @@ const FACTS: &[(&str, &str)] = &[
     (
         "ATL_OFFSET_ENGINE_FAULT_PC",
         "offsetof(atl_engine, fault_pc)",
+    ),
+    (
+        "ATL_OFFSET_ENGINE_STACK_WINDOW",
+        "offsetof(atl_engine, stack_window)",
     ),
 ];
 
