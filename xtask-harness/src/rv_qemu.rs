@@ -90,7 +90,7 @@ struct Toolchain {
 }
 
 /// Helpers behind the scalar f32 operations the engine has inline.
-const FP2_HELPERS: [&str; 24] = [
+const FP2_HELPERS: [&str; 33] = [
     "helper_vfp_adds",
     "helper_vfp_subs",
     "helper_vfp_muls",
@@ -115,6 +115,15 @@ const FP2_HELPERS: [&str; 24] = [
     "helper_gvec_fminp_s",
     "helper_gvec_fmaxnump_s",
     "helper_gvec_fminnump_s",
+    "helper_vfp_sqtod",
+    "helper_vfp_uqtod",
+    "helper_gvec_fceq_s",
+    "helper_gvec_fcge_s",
+    "helper_gvec_fcgt_s",
+    "helper_gvec_vcvt_sf",
+    "helper_gvec_vcvt_uf",
+    "helper_gvec_vcvt_sd",
+    "helper_gvec_vcvt_ud",
 ];
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {

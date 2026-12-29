@@ -41,8 +41,8 @@ use anyhow::{Context, Result, bail, ensure};
 use atl_android_paths::valid_package_name;
 use atl_android_paths::{
     DATA, DATA_APP, DATA_USER, DATA_USER_DE, DATA_XDG_CACHE, KEYSTORE_DB, METADATA, PROC_CPUINFO,
-    PRODUCT, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE, SYSTEM, SYSTEM_EXT,
-    SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
+    PRODUCT, PROFILES_CUR, PROFILES_REF, PROPERTY_AREA, PROPERTY_AREA_ENV, SDCARD, SHARED_STORAGE,
+    SYSTEM, SYSTEM_EXT, SYSTEM_FONTS, SYSTEM_FRAMEWORK, VENDOR,
 };
 use atl_broker::control::{
     self, ProcessGroup, Request, Response, ScanEnd, StagedName, StartRequest,
@@ -1372,7 +1372,7 @@ struct Committed {
 }
 
 /// PackageInstallerSession's uniform naming in `dir`: each staged `.apk` file renamed to its `names` entry. Every staged APK is named exactly once and every target is `base.apk` or
-/// `split_<name>.apk` with a valid name; otherwise nothing is renamed. Session names end in `.apk` and target names are distinct, but a session file may already carry a target's name: the renames go
+/// `split_<name>.apk` with a valid name; otherwise nothing is renamed. A staged `<stem>.dm` moves with its APK ([`dex_metadata`]). Session names end in `.apk` and target names are distinct, but a session file may already carry a target's name: the renames go
 /// through a temporary name each, so no rename lands on a file still to be moved.
 fn rename_staged(dir: &Path, names: &[StagedName]) -> Result<()> {
     let mut staged = BTreeSet::new();
@@ -1405,14 +1405,41 @@ fn rename_staged(dir: &Path, names: &[StagedName]) -> Result<()> {
             n.name
         );
     }
-    let tmp = |i: usize| dir.join(format!(".rename-{i}"));
-    for (i, n) in names.iter().enumerate() {
-        std::fs::rename(dir.join(&n.staged), tmp(i))?;
+    let moves: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (n.staged.clone(), n.name.clone()))
+        .chain(dex_metadata(dir, names))
+        .collect();
+    let sources: BTreeSet<&str> = moves.iter().map(|(from, _)| from.as_str()).collect();
+    for (_, to) in &moves {
+        ensure!(
+            !dir.join(to).exists() || sources.contains(to.as_str()),
+            "{to}: staged already"
+        );
     }
-    for (i, n) in names.iter().enumerate() {
-        std::fs::rename(tmp(i), dir.join(&n.name))?;
+    let tmp = |i: usize| dir.join(format!(".rename-{i}"));
+    for (i, (from, _)) in moves.iter().enumerate() {
+        std::fs::rename(dir.join(from), tmp(i))?;
+    }
+    for (i, (_, to)) in moves.iter().enumerate() {
+        std::fs::rename(tmp(i), dir.join(to))?;
     }
     Ok(())
+}
+
+/// AOSP maybeStageDexMetadataLocked: a staged `<stem>.dm` beside `<stem>.apk` takes the APK's commit name (`base.dm` beside `base.apk`). Returns (staged, commit) pairs; a dm beside no APK
+/// keeps its name. Staged names end in `.apk` (checked by the caller).
+fn dex_metadata(dir: &Path, names: &[StagedName]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .filter_map(|n| {
+            let staged = format!("{}.dm", n.staged.strip_suffix(".apk")?);
+            dir.join(&staged).is_file().then(|| {
+                let commit = format!("{}.dm", n.name.trim_end_matches(".apk"));
+                (staged, commit)
+            })
+        })
+        .collect()
 }
 
 /// Removes the staging dirs a killed run left in `app` (device/data/app): `vmdl<sessionId>.tmp`, as PackageInstallerService.reconcileStagesLocked (:419). Returns how many went.
@@ -2188,6 +2215,8 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
         "--zygote".to_owned(),
         format!("-Xbootclasspath-locations:{boot}"),
         "-Xnoimage-dex2oat".to_owned(),
+        // AOSP AndroidRuntime.cpp startVm adds it unconditionally: the saver writes each app's profile to its cur dir (apps/<pkg>/profiles/cur)
+        "-Xjitsaveprofilinginfo".to_owned(),
         "com.android.internal.os.ZygoteInit".to_owned(),
         format!("--abi-list={abi_list}"),
         "--enable-lazy-preload".to_owned(),
@@ -2648,6 +2677,24 @@ impl Host {
         })
     }
 
+    /// The package's profile dirs under the cache root ([`atl_data_root::prepare_profiles`]), made here like [`Self::xdg_cache`]: `cur` writable at `PROFILES_CUR/<package>` (the app's saver
+    /// writes `primary.prof` there), `ref` read-only at `PROFILES_REF/<package>` (AOSP: the app reads the reference profile, never writes it). Both are the package's own; no other package sees them.
+    fn profiles(&self, package: &str) -> Result<[Mount; 2]> {
+        let (cur, rf) = atl_data_root::prepare_profiles(&self.root.cache_root, package)?;
+        Ok([
+            Mount {
+                host: cur,
+                at: PathBuf::from(format!("{PROFILES_CUR}/{package}")),
+                writable: true,
+            },
+            Mount {
+                host: rf,
+                at: PathBuf::from(format!("{PROFILES_REF}/{package}")),
+                writable: false,
+            },
+        ])
+    }
+
     /// A package's own external dirs (`apps/<package>/external/{data,obb}`), bound at Android/{data,obb}/<package> under the shared storage root, with /sdcard linked to that root: no permission needed,
     /// never the root itself (plan Storage/SAF).
     fn external_storage(&self, package: &str) -> ([Mount; 2], Link) {
@@ -2764,6 +2811,7 @@ impl Host {
         mounts.extend(external);
         mounts.extend(self.package_mounts(&req.package, system));
         mounts.push(self.xdg_cache(&req.package)?);
+        mounts.extend(self.profiles(&req.package)?);
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
         // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {
@@ -4452,6 +4500,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         runtime
     };
     let processes = Arc::new(Processes::default());
+    let meter = usage::Meter::new(usage_apps(&processes), cgroups.dir.clone())?;
     let host = Arc::new(Host {
         cgroups,
         seapp: load_seapp(&placed)?,
@@ -4471,7 +4520,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,
         break_mix: a.break_mix,
-        meter: usage::Meter::new(usage_apps(&processes))?,
+        meter,
         processes,
         clock: Mutex::new(IdleClock::new(resolve_idle_exit(a.idle_exit.unwrap_or(
             IdleExitArg::Value(if a.ui.is_some() {
@@ -5299,6 +5348,18 @@ mod tests {
         }
     }
 
+    /// The sorted names of the files in `dir` (the lib dir of [`staged`] is no file).
+    fn names_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|e| e.expect("entry"))
+            .filter(|e| e.file_type().expect("type").is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// A killed run's staging dir is swept at start; a package dir in the same place is not.
     #[test]
     fn a_killed_runs_stage_is_removed_and_nothing_else() {
@@ -5343,6 +5404,33 @@ mod tests {
             "split_x.apk"
         );
         assert!(!dir.join("a.apk").exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A staged `<stem>.dm` moves with `<stem>.apk` under the APK's commit name (AOSP maybeStageDexMetadataLocked): a two-file session ends `base.apk` + `base.dm`.
+    /// A dm beside no APK keeps its name.
+    #[test]
+    fn dex_metadata_takes_its_apks_name() {
+        let dir = staged("dm", &["x.apk", "x.dm", "lone.dm"]);
+        rename_staged(&dir, &[name("x.apk", "base.apk")]).expect("renamed");
+        assert_eq!(
+            names_of(&dir),
+            ["base.apk", "base.dm", "lone.dm"],
+            "the pair moves, the lone dm stays"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("base.dm")).expect("dm"),
+            "x.dm"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A dm of a name already taken by another staged file is refused before any rename.
+    #[test]
+    fn dex_metadata_does_not_overwrite_a_staged_file() {
+        let dir = staged("dm-clash", &["x.apk", "x.dm", "base.dm"]);
+        assert!(rename_staged(&dir, &[name("x.apk", "base.apk")]).is_err());
+        assert!(dir.join("x.apk").exists() && dir.join("x.dm").exists());
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

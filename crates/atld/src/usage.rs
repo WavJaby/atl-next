@@ -20,9 +20,6 @@ const MIN_PERIOD: Duration = Duration::from_millis(900);
 const STALE: Duration = Duration::from_secs(3);
 /// A process's full reading (PSS, which walks the page tables, and every fdinfo entry) is repeated after this long; between, its PSS is kept and only its known DRM fds are read.
 const RAM_PERIOD: Duration = Duration::from_secs(5);
-/// The cgroup v2 mount.
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-
 /// Each app process's cgroup leaf and package, now.
 pub(crate) type Apps = Box<dyn Fn() -> BTreeMap<PathBuf, String> + Send>;
 
@@ -34,13 +31,14 @@ pub(crate) struct Meter {
 }
 
 impl Meter {
-    pub(crate) fn new(apps: Apps) -> std::io::Result<Self> {
+    /// `run`: the cgroup that holds the whole run, atld's own leaf beside the apps' (atl_platform_host cgroup_scope `AppCgroups::dir`; not atld's own cgroup, which holds no app once `cpu` is on).
+    pub(crate) fn new(apps: Apps, run: PathBuf) -> std::io::Result<Self> {
         let (ask, asks) = mpsc::sync_channel::<()>(1);
         let latest = Latest::default();
         let out = Arc::clone(&latest);
         std::thread::Builder::new()
             .name("usage".into())
-            .spawn(move || read_on_ask(&asks, &apps, &out))?;
+            .spawn(move || read_on_ask(&asks, &apps, &run, &out))?;
         Ok(Self { ask, latest })
     }
 
@@ -56,7 +54,7 @@ impl Meter {
     }
 }
 
-fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, out: &Latest) {
+fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, run: &Path, out: &Latest) {
     let mut base = Baselines::new();
     let mut seen = BTreeMap::new();
     let mut last: Option<Instant> = None;
@@ -70,14 +68,7 @@ fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, out: &Latest) {
             seen.clear();
         }
         let started = Instant::now();
-        let dir = match own_cgroup() {
-            Ok(dir) => dir,
-            Err(e) => {
-                crate::log(format_args!("usage: no reading: own cgroup: {e}"));
-                continue;
-            }
-        };
-        let (snapshot, cost) = read(&dir, &apps(), &mut seen);
+        let (snapshot, cost) = read(run, &apps(), &mut seen);
         let (measured, next) = usage::advance(&base, &snapshot);
         base = next;
         last = Some(snapshot.at);
@@ -112,15 +103,6 @@ fn tracing_cost(total: Duration, cost: &Cost) {
 
 fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
-}
-
-fn own_cgroup() -> std::io::Result<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup")?;
-    let path = text
-        .lines()
-        .find_map(|l| l.strip_prefix("0::"))
-        .ok_or_else(|| std::io::Error::other("no cgroup v2 line"))?;
-    Ok(Path::new(CGROUP_ROOT).join(path.trim_start_matches('/')))
 }
 
 /// `dir` and every cgroup below it.
@@ -226,7 +208,7 @@ fn process_reading(
     Some((pss, drm.into_iter().map(|(_, text)| text).collect()))
 }
 
-/// The run below cgroup `dir`, atld's own. A process or leaf that ends during the reading is left out. `seen`: each pid's cache (see [`Seen`]).
+/// The run below cgroup `dir`. A process or leaf that ends during the reading is left out. `seen`: each pid's cache (see [`Seen`]).
 fn read(
     dir: &Path,
     apps: &BTreeMap<PathBuf, String>,

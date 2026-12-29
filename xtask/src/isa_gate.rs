@@ -730,6 +730,54 @@ fn oat_claim<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Resu
     Ok(Some(format!("rv64{}", named.join("_"))))
 }
 
+/// `OatHeader::key_value_store_size_` and the store after it: `key\0value\0` pairs.
+const OAT_STORE_SIZE_AT: usize = 68;
+/// An image holding only its trampolines has 0x76 bytes of code per oat file (measured: the `verify` image); a profile-compiled framework.jar has megabytes.
+const OAT_COMPILED_MIN: u64 = 64 * 1024;
+
+/// Fails unless the boot image in `dir` was compiled by profile: `boot.oat` (the image's first oat file, the only one with a key-value store) says `speed-profile`, and framework.jar's oat file holds methods.
+/// dex2oat silently drops to `verify` on an unusable profile (driver/compiler_options UpdateCompilerOptionsBasedOnProfile), so the command line proves nothing.
+pub fn oat_compiled(dir: &Path) -> Result<()> {
+    let read = |name: &str| {
+        let path = dir.join(name);
+        std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
+    };
+    check_oat_compiled(&read("boot.oat")?, &read("boot-framework.oat")?)
+        .with_context(|| format!("boot image {}", dir.display()))
+}
+
+fn check_oat_compiled(primary: &[u8], framework: &[u8]) -> Result<()> {
+    let section = |data, name: &str| -> Result<(u64, &[u8])> {
+        let f = ElfFile64::<Endianness>::parse(data)?;
+        let endian = f.endian();
+        let (_, s) = f
+            .elf_section_table()
+            .section_by_name(endian, name.as_bytes())
+            .with_context(|| format!("no {name} section"))?;
+        Ok((s.sh_size(endian), s.data(endian, data)?))
+    };
+    let (_, header) = section(primary, ".rodata")?;
+    ensure!(header.starts_with(OAT_MAGIC), "boot.oat: not an oat file");
+    let size = header
+        .get(OAT_STORE_SIZE_AT..OAT_STORE_SIZE_AT + 4)
+        .context("a truncated oat header")?;
+    let size = u32::from_le_bytes(size.try_into()?) as usize;
+    let store = header
+        .get(OAT_STORE_SIZE_AT + 4..)
+        .and_then(|s| s.get(..size))
+        .context("a truncated oat key-value store")?;
+    let mut strings = store.split(|b| *b == 0);
+    let filter = std::iter::from_fn(|| Some((strings.next()?, strings.next()?)))
+        .find_map(|(k, v)| (k == b"compiler-filter").then(|| String::from_utf8_lossy(v)));
+    let (code, _) = section(framework, ".text")?;
+    ensure!(
+        filter.as_deref() == Some("speed-profile") && code > OAT_COMPILED_MIN,
+        "not compiled by the boot profile: compiler filter {}, framework.jar {code} bytes of code (want speed-profile and over {OAT_COMPILED_MIN})",
+        filter.as_deref().unwrap_or("absent"),
+    );
+    Ok(())
+}
+
 /// The ISA string `f` claims: its `Tag_RISCV_arch`, or an oat file's features ([`oat_claim`]); None when it carries neither.
 fn isa_claim<'data>(f: &ElfFile64<'data, Endianness>, data: &'data [u8]) -> Result<Option<String>> {
     let endian = f.endian();
@@ -1437,6 +1485,36 @@ mod tests {
                 data,
             }],
         )
+    }
+
+    /// An image dex2oat only verified, or one with trampolines only, is not compiled.
+    #[test]
+    fn a_boot_image_without_compiled_code_is_refused() {
+        let image = |filter: &str, code: usize| {
+            let mut store = format!("a\0b\0compiler-filter\0{filter}\0").into_bytes();
+            let mut header = b"oat\n".to_vec();
+            header.resize(OAT_STORE_SIZE_AT, 0);
+            header.extend((store.len() as u32).to_le_bytes());
+            header.append(&mut store);
+            let sec = |name, data| fixture::Sec {
+                name,
+                ty: elf::SHT_PROGBITS.0,
+                link: "",
+                info: 0,
+                entsize: 0,
+                data,
+            };
+            fixture::elf64(
+                elf::EM_X86_64.0,
+                &[sec(".rodata", header), sec(".text", vec![0; code])],
+            )
+        };
+        let judge = |filter, code| check_oat_compiled(&image(filter, 0), &image("", code));
+        judge("speed-profile", 65537).unwrap();
+        for (filter, code) in [("verify", 65537), ("speed-profile", 0x76)] {
+            let e = judge(filter, code).unwrap_err();
+            assert!(e.to_string().contains(filter), "{e}");
+        }
     }
 
     /// An oat file is judged by its header's features. 0x03 and 0x1b are the bitmaps dex2oat wrote for `rv64gc` and `rv64gc_zba_zbb`.
