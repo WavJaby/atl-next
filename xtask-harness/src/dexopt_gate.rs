@@ -53,7 +53,7 @@ pub struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Deliberate break that must turn the gate red: `syscall`, `no-dex2oat`, `context`.
-    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context"])]
+    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context", "profile-option", "profile-readonly"])]
     r#break: Option<String>,
     /// Print each reply.
     #[arg(long)]
@@ -469,14 +469,23 @@ fn wait_saved(path: &Path, limit: Duration) -> Result<()> {
 /// A5: the app saves its own profile while it runs. Its report names the profile dirs it sees and may write; the saved file names a method the fixture ran.
 fn profile_saved(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<()> {
     installed(rt, work, name, apk, Some(PROFILE_LIMIT))?;
-    let log = work.join(name).join("root").join("log").join(format!("{APP}.log"));
+    let log = work
+        .join(name)
+        .join("root")
+        .join("log")
+        .join(format!("{APP}.log"));
     let report = atl_diag::logfiles::read(&log);
     let line = report
         .lines()
         .find(|l| l.contains("AtlDexopt: profile "))
         .with_context(|| format!("{name}: no profile line"))?;
     // other=denied: the other package's dir is not in this app's view, so the open fails with ENOENT (not a permission denial), and other_visible=false
-    for want in ["own=true", "other_visible=false", "ref=denied", "other=denied (/data/misc/profiles/cur/0/com.example.other/primary.prof: open failed: ENOENT"] {
+    for want in [
+        "own=true",
+        "other_visible=false",
+        "ref=denied",
+        "other=denied (/data/misc/profiles/cur/0/com.example.other/primary.prof: open failed: ENOENT",
+    ] {
         ensure!(line.contains(want), "{name}: want {want:?}: {line}");
     }
     let path = profile_path(&work.join(name).join("root"));
@@ -484,7 +493,10 @@ fn profile_saved(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<()
         .env("LD_LIBRARY_PATH", &rt.art.lib_path)
         .env("ANDROID_ROOT", &rt.art.art)
         .env("ANDROID_LOG_TAGS", "*:e")
-        .arg("--dump-only")
+        // by name: `--dump-only` prints method indices
+        .arg("--dump-classes-and-methods")
+        .arg(format!("--apk={}", apk.display()))
+        .arg("--dex-location=base.apk")
         .arg(format!("--profile-file={}", path.display()))
         .output()
         .context("running profman")?;
@@ -495,7 +507,9 @@ fn profile_saved(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<()
         "{name}: the profile names no method the app ran: {}",
         text.chars().take(400).collect::<String>()
     );
-    println!("{CMD}: {name}: primary.prof names the fixture's methods; ref and other apps' dirs denied");
+    println!(
+        "{CMD}: {name}: primary.prof names the fixture's methods; ref and other apps' dirs denied"
+    );
     Ok(())
 }
 
@@ -592,7 +606,12 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
         _ => None,
     };
     if let Some(flag) = profile_break {
-        return profile_saved(&saver_rt.with_atld_args(&[flag]), &work, "profile-break", &plain);
+        return profile_saved(
+            &saver_rt.with_atld_args(&[flag]),
+            &work,
+            "profile-break",
+            &plain,
+        );
     }
     profile_saved(&saver_rt, &work, "profile", &plain)?;
     compiled("profiled", &rt, &profiled, "speed-profile")?;

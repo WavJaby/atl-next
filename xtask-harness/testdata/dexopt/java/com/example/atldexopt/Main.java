@@ -66,7 +66,7 @@ public class Main extends Activity {
         }
     }
 
-    private static final int CALLS = 300000;
+    private static final int CALLS = 20000;
 
     private static int hot0(int x) { return x * 3 + 1; }
     private static int hot1(int x) { return x * 5 + 2; }
