@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! CPU, RAM, VRAM and GPU use of the run for the debug overlay (plan debug-overlay.md S5), in three scopes: the asking app (every process of its package: the processes of its cgroup leaves, web processes included),
-//! atld's own process, and the whole run (every process of atld's cgroup subtree: atld, its helpers, every app). atld takes the readings (atld usage.rs); the composer only draws a [`Report`].
+//! CPU, RAM, VRAM and GPU use of the run for the debug overlay (plan debug-overlay.md S5), in three scopes that partition the run: `app` (every process of the asking app's package, web processes included),
+//! `background` (every process of any other app: Google's services, any other app left running) and `atl` (every process no app owns: atld, its helpers, the zygote, the binder daemons). atld takes the readings (atld usage.rs); the composer only draws a [`Report`].
 //! Everything here is pure (text and values in, values out).
-//! CPU: percent of one core, shown as cores in use of the machine's; app and all from the cgroups' `cpu.stat` `usage_usec` (a process that ended keeps its time), atld from its process CPU clock.
+//! CPU: percent of one core, shown as cores in use of the machine's. `app` is its leaves' `cpu.stat` `usage_usec`, `atl` the usage of atld's own leaf (`host`); `background` is the run's total less those two.
+//! The total keeps the time of a process that ended (its leaf goes, the parent's counter keeps the time), so `background` keeps it too; summing the other apps' leaves would drop it.
 //! RAM: PSS (`smaps_rollup`), so a page shared inside a scope counts once, a page shared with processes outside it in its share; swapped pages are not counted.
 //! VRAM: DRM fdinfo `drm-resident-vram*` / `-local*` (else `drm-memory-*`) of each client once; system memory the GPU uses (gtt, system) is not VRAM. A buffer two clients share counts in both (fdinfo has no buffer identity).
 //! GPU: per (device, engine), the sum over the scope's DRM clients of busy-ns delta / (elapsed x capacity). A client is counted once however many fds or processes show it (drm-usage-stats.rst: `drm-client-id` is per `drm_file`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -134,13 +135,14 @@ pub struct Leaf {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub at: Instant,
-    pub atld_pid: u32,
     /// The machine's cores.
     pub cores: u32,
-    /// atld's `utime + stime`, in ns.
-    pub atld_cpu_ns: Option<u64>,
+    /// The `usage_usec` of atld's own leaf: every process no app owns.
+    pub atl_usec: Option<u64>,
     /// The whole subtree's `usage_usec`.
     pub total_usec: Option<u64>,
+    /// How long the cgroup counters took to read: each is skewed by up to `cores` x this span of CPU time.
+    pub span: Duration,
     pub leaves: Vec<Leaf>,
     pub processes: Vec<Process>,
 }
@@ -187,9 +189,12 @@ pub struct Scope {
 pub struct Report {
     /// The machine's cores.
     pub cores: u32,
+    /// The asking app's package.
     pub app: Scope,
-    pub atld: Scope,
-    pub all: Scope,
+    /// Every process no app owns: atld, the services, the zygote, the binder daemons.
+    pub atl: Scope,
+    /// Every process of an app other than the asking one.
+    pub background: Scope,
 }
 
 impl Report {
@@ -202,7 +207,7 @@ impl Report {
 /// A counter.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Counter {
-    Atld,
+    Atl,
     Total,
     Leaf(String),
     Engine(ClientKey, String),
@@ -222,7 +227,6 @@ struct Client {
 /// A process's part in the scopes.
 #[derive(Debug, Clone)]
 struct Member {
-    pid: u32,
     app: Option<String>,
     ram: u64,
     clients: BTreeSet<ClientKey>,
@@ -232,10 +236,11 @@ struct Member {
 /// A snapshot measured against the one before: what every app's [`Report`] is cut from.
 #[derive(Debug, Clone)]
 pub struct Measured {
-    atld_pid: u32,
     cores: u32,
-    atld: Rate,
+    atl: Rate,
     total: Rate,
+    /// Percent of a core: how far below zero `background` may come from reading skew (see [`Snapshot::span`]); further below it is refused.
+    skew: f64,
     leaves: Vec<(String, Rate)>,
     members: Vec<Member>,
     clients: BTreeMap<ClientKey, Client>,
@@ -249,7 +254,7 @@ pub fn advance(base: &Baselines, now: &Snapshot) -> (Measured, Baselines) {
         Some(v) => step(base, &mut next, counter, v, now.at, weight),
         None => Rate::Refused,
     };
-    let atld = cpu(Counter::Atld, now.atld_cpu_ns, 1.0);
+    let atl = cpu(Counter::Atl, now.atl_usec, 1e3);
     let total = cpu(Counter::Total, now.total_usec, 1e3);
     let leaves = now
         .leaves
@@ -259,6 +264,15 @@ pub fn advance(base: &Baselines, now: &Snapshot) -> (Measured, Baselines) {
             (l.app.clone(), rate)
         })
         .collect();
+    // the skew bound: `cores` x the read span, as a share of this period
+    let skew = base.get(&Counter::Total).map_or(0.0, |&(_, since)| {
+        let period = now.at.saturating_duration_since(since).as_secs_f64();
+        if period > 0.0 {
+            100.0 * f64::from(now.cores) * now.span.as_secs_f64() / period
+        } else {
+            0.0
+        }
+    });
 
     let mut clients = BTreeMap::new();
     let mut members = Vec::with_capacity(now.processes.len());
@@ -304,7 +318,6 @@ pub fn advance(base: &Baselines, now: &Snapshot) -> (Measured, Baselines) {
             );
         }
         members.push(Member {
-            pid: p.pid,
             app: p.app.clone(),
             ram: p.ram,
             clients: held,
@@ -312,10 +325,10 @@ pub fn advance(base: &Baselines, now: &Snapshot) -> (Measured, Baselines) {
         });
     }
     let measured = Measured {
-        atld_pid: now.atld_pid,
         cores: now.cores,
-        atld,
+        atl,
         total,
+        skew,
         leaves,
         members,
         clients,
@@ -324,26 +337,41 @@ pub fn advance(base: &Baselines, now: &Snapshot) -> (Measured, Baselines) {
 }
 
 impl Measured {
-    /// The three scopes as app `package` sees them.
+    /// The three scopes as app `package` sees them. Each process is in exactly one scope; a DRM client is counted in the first scope that holds it (app, background, atl).
     pub fn report(&self, package: &str) -> Report {
-        let app = self
+        let app_cpu = self
             .leaves
             .iter()
             .filter(|(app, _)| app == package)
             .map(|&(_, rate)| rate)
             .reduce(combine)
             .unwrap_or(Rate::Waiting);
+        let app: Vec<&Member> = self.members_where(|a| a == Some(package));
+        let background: Vec<&Member> = self.members_where(|a| a.is_some_and(|a| a != package));
+        let atl: Vec<&Member> = self.members_where(|a| a.is_none());
+        let app_keys = client_keys(&app, &BTreeSet::new());
+        let background_keys = client_keys(&background, &app_keys);
+        let atl_keys = client_keys(&atl, &(&app_keys | &background_keys));
         Report {
             cores: self.cores,
-            app: self.scope(app, |m| m.app.as_deref() == Some(package)),
-            atld: self.scope(self.atld, |m| m.pid == self.atld_pid),
-            all: self.scope(self.total, |_| true),
+            app: self.scope(app_cpu, &app, &app_keys),
+            background: self.scope(
+                background_rate(self.total, self.atl, app_cpu, self.skew),
+                &background,
+                &background_keys,
+            ),
+            atl: self.scope(self.atl, &atl, &atl_keys),
         }
     }
 
-    fn scope(&self, cpu: Rate, holds: impl Fn(&Member) -> bool) -> Scope {
-        let members: Vec<&Member> = self.members.iter().filter(|m| holds(m)).collect();
-        let keys: BTreeSet<&ClientKey> = members.iter().flat_map(|m| &m.clients).collect();
+    fn members_where(&self, holds: impl Fn(Option<&str>) -> bool) -> Vec<&Member> {
+        self.members
+            .iter()
+            .filter(|m| holds(m.app.as_deref()))
+            .collect()
+    }
+
+    fn scope(&self, cpu: Rate, members: &[&Member], keys: &BTreeSet<&ClientKey>) -> Scope {
         let mut groups: BTreeMap<(&str, &str), Rate> = BTreeMap::new();
         let mut vram = None;
         for client in keys.iter().filter_map(|k| self.clients.get(*k)) {
@@ -405,6 +433,35 @@ fn step(
         return Rate::Waiting;
     }
     Rate::Pct(delta as f64 * weight / elapsed_ns * 100.0)
+}
+
+/// The clients of `members` not in `claimed` (a client belongs to the first scope that holds it).
+fn client_keys<'a>(members: &[&'a Member], claimed: &BTreeSet<&'a ClientKey>) -> BTreeSet<&'a ClientKey> {
+    members
+        .iter()
+        .flat_map(|m| m.clients.iter())
+        .filter(|k| !claimed.contains(k))
+        .collect()
+}
+
+/// `background` = the run's total less atl's leaf less the asking app's, so every other app's process counts, one that ended included.
+/// The counters are read at slightly different times, so the rest can dip below zero by the read's skew: up to `skew` percent of a core (plus the two subtractions' rounding) is taken as 0, further below is refused, never clamped.
+fn background_rate(total: Rate, atl: Rate, app: Rate, skew: f64) -> Rate {
+    match (total, atl, app) {
+        (Rate::Refused, _, _) | (_, Rate::Refused, _) | (_, _, Rate::Refused) => Rate::Refused,
+        (Rate::Pct(t), Rate::Pct(a), Rate::Pct(p)) => {
+            let rest = t - a - p;
+            let rounding = 2.0 * f64::EPSILON * (t + a + p);
+            if rest >= 0.0 {
+                Rate::Pct(rest)
+            } else if rest >= -(skew + rounding) {
+                Rate::Pct(0.0)
+            } else {
+                Rate::Refused
+            }
+        }
+        _ => Rate::Waiting,
+    }
 }
 
 /// Two parts of one sum: measured ones add up; one still waiting adds nothing yet; a refused one refuses the sum.
