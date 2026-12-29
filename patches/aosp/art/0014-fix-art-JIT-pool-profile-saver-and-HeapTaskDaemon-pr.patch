@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 03:35:35 +0800
+Subject: [PATCH] fix(art): JIT pool, profile saver and HeapTaskDaemon priority
+ on Linux
+
+- ART_TARGET_ANDROID guards around the setpriority calls -> ART_TARGET: the JIT pool (9), the profile saver (9) and HeapTaskDaemon (4) run on ATL's linux target too
+
+Upstream-Status: Inappropriate (ATL's ART_TARGET_LINUX build; upstream keeps these calls for the Android platform only)
+Patch-Reason: artplugin.go builds ART_TARGET_LINUX, which compiles these calls out; a Linux process has the same setpriority and its app-level rule is ATL's seccomp NiceTiers
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ runtime/jit/profile_saver.cc              | 2 +-
+ runtime/native/dalvik_system_VMRuntime.cc | 2 +-
+ runtime/thread_pool.cc                    | 3 ++-
+ 3 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/runtime/jit/profile_saver.cc b/runtime/jit/profile_saver.cc
+index 733ad47ef3ab5b1d30249b79253563317979c3c2..2630ed253e4e5b640c3abd77cba244235ab530b6 100644
+--- a/runtime/jit/profile_saver.cc
++++ b/runtime/jit/profile_saver.cc
+@@ -65,7 +65,7 @@ static_assert(ProfileCompilationInfo::kIndividualInlineCacheSize ==
+ static constexpr int kProfileSaverPthreadPriority = 9;
+ 
+ static void SetProfileSaverThreadPriority(pthread_t thread, int priority) {
+-#if defined(ART_TARGET_ANDROID)
++#if defined(ART_TARGET)
+   int result = setpriority(PRIO_PROCESS, pthread_gettid_np(thread), priority);
+   if (result != 0) {
+     LOG(ERROR) << "Failed to setpriority to :" << priority;
+diff --git a/runtime/native/dalvik_system_VMRuntime.cc b/runtime/native/dalvik_system_VMRuntime.cc
+index 52a00c957c2ff9ac2b03abb99d51a4d0b40c421b..9d32fe805ae7cffc46ddae006e876d8f3849fb40 100644
+--- a/runtime/native/dalvik_system_VMRuntime.cc
++++ b/runtime/native/dalvik_system_VMRuntime.cc
+@@ -431,7 +431,7 @@ static jstring VMRuntime_getCurrentInstructionSet(JNIEnv* env, jclass) {
+ 
+ static void VMRuntime_setSystemDaemonThreadPriority([[maybe_unused]] JNIEnv* env,
+                                                     [[maybe_unused]] jclass klass) {
+-#ifdef ART_TARGET_ANDROID
++#ifdef ART_TARGET
+   Thread* self = Thread::Current();
+   DCHECK(self != nullptr);
+   pid_t tid = self->GetTid();
+diff --git a/runtime/thread_pool.cc b/runtime/thread_pool.cc
+index 80fd3587ae620f7181f0078fcc282667b18a1435..ea8cd419f20c73c9eba24533baa98771592ed866 100644
+--- a/runtime/thread_pool.cc
++++ b/runtime/thread_pool.cc
+@@ -100,7 +100,8 @@ static void SetPriorityForTid(pid_t tid, int priority) {
+ }
+ 
+ void ThreadPoolWorker::SetPthreadPriority(int priority) {
+-#if defined(ART_TARGET_ANDROID)
++// ART_TARGET, not ART_TARGET_ANDROID: the JIT pool's priority (9) is applied on Linux too. Linux needs no platform for it; a refused value is answered by the app's seccomp rule.
++#if defined(ART_TARGET)
+   SetPriorityForTid(pthread_gettid_np(pthread_), priority);
+ #else
+   UNUSED(priority);

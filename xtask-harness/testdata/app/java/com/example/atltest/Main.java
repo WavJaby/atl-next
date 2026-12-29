@@ -115,7 +115,43 @@ public class Main extends Activity {
         } catch (InterruptedException e) {
             return "interrupted";
         }
+        // Thread.setPriority, the Java scale through ART's palette (AOSP's table), and the JIT pool's thread, found by its name
+        out.append(" java1=").append(javaNice(1)).append(" java10=").append(javaNice(10)).append(" jit=").append(jitNice());
         return out.toString();
+    }
+
+    /** The nice a fresh thread reads back after Thread.setPriority(p), as Process.getThreadPriority reports it. */
+    private static String javaNice(final int p) {
+        final int[] nice = new int[1];
+        Thread t = new Thread(new Runnable() { @Override public void run() {
+            Thread.currentThread().setPriority(p);
+            nice[0] = android.os.Process.getThreadPriority(android.os.Process.myTid());
+        } });
+        t.start();
+        try {
+            t.join();
+        } catch (InterruptedException e) {
+            return "interrupted";
+        }
+        return String.valueOf(nice[0]);
+    }
+
+    /** The nice of the thread named "Jit thread pool" (comm, cut at 15 bytes), or "none" when no such thread exists. */
+    private static String jitNice() {
+        java.io.File[] tasks = new java.io.File("/proc/self/task").listFiles();
+        if (tasks == null) {
+            return "none";
+        }
+        for (java.io.File task : tasks) {
+            try (java.io.BufferedReader comm = new java.io.BufferedReader(new java.io.FileReader(new java.io.File(task, "comm")))) {
+                if ("Jit thread pool".equals(comm.readLine())) {
+                    return String.valueOf(android.os.Process.getThreadPriority(Integer.parseInt(task.getName())));
+                }
+            } catch (java.io.IOException | NumberFormatException e) {
+                // a thread that ended meanwhile
+            }
+        }
+        return "none";
     }
 
     /**

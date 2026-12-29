@@ -2106,6 +2106,18 @@ fn priority_why(line: Option<&str>, tiers: atl_broker::NiceTiers) -> Option<Stri
             ));
         }
     }
+    // Thread.setPriority on the Java scale (AOSP's palette table: 1 -> 19, 10 -> -8): the request when the tiers apply it, else the start nice
+    for (name, ask) in [("java1", 19), ("java10", -8)] {
+        let want = if tiers.applies(ask) { ask } else { start };
+        if fields.get(name) != Some(&want.to_string().as_str()) {
+            return Some(format!("{name}: want {want}, got {:?} in {line:?}", fields.get(name)));
+        }
+    }
+    // the JIT pool asks for 9; below H = 20 atld passes -Xjitpthreadpriority:10, the one value the app rule passes there
+    let jit = if tiers.applies(9) { 9 } else { 10 };
+    if fields.get("jit") != Some(&jit.to_string().as_str()) {
+        return Some(format!("jit: want {jit}, got {:?} in {line:?}", fields.get("jit")));
+    }
     None
 }
 
@@ -6769,11 +6781,17 @@ mod tests {
     #[test]
     fn priority_judged_against_the_tiers() {
         let at = |h| atl_broker::NiceTiers::for_limit(h, 0);
-        let one_way = "start=0 lowest=ok/0 background=ok/10 restore=ok/10 foreground=ok/10";
+        let one_way = "start=0 lowest=ok/0 background=ok/10 restore=ok/10 foreground=ok/10 java1=0 java10=0 jit=10";
         assert_eq!(priority_why(Some(one_way), at(0)), None);
-        let applied = "start=0 lowest=ok/19 background=ok/10 restore=ok/0 foreground=ok/-2";
+        let applied = "start=0 lowest=ok/19 background=ok/10 restore=ok/0 foreground=ok/-2 java1=19 java10=-8 jit=9";
         assert_eq!(priority_why(Some(applied), at(30)), None);
         assert!(priority_why(Some(applied), at(0)).is_some());
+        // red: the palette stores the number only (the fake before C3), and the JIT pool keeps nice 0
+        let stored_only = "start=0 lowest=ok/19 background=ok/10 restore=ok/0 foreground=ok/-2 java1=0 java10=0 jit=0";
+        assert!(priority_why(Some(stored_only), at(30)).is_some());
+        // H = 0: nothing applies, the JIT pool's 10 is the one value the rule passes
+        let no_grant = "start=0 lowest=ok/0 background=ok/10 restore=ok/10 foreground=ok/10 java1=0 java10=0 jit=10";
+        assert_eq!(priority_why(Some(no_grant), at(0)), None);
         let lowest_passed =
             "start=0 lowest=ok/19 background=SecurityException/19 restore=ok/19 foreground=ok/19";
         assert!(priority_why(Some(lowest_passed), at(0)).is_some());

@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 03:35:35 +0800
+Subject: [PATCH] feat(libartpalette): AOSP's thread priorities in the fake
+ palette
+
+- Java priority 1..10 -> nice 19, 16, 13, 10, 0, -2, -4, -5, -6, -8, as palette_android.cc of android-16.0.0_r1; get maps back
+- setpriority's refusal is answered by ATL's app seccomp rule, so no call here throws
+
+Upstream-Status: Inappropriate (ATL's palette; the platform palette needs debugstore, tombstoned, selinux, processgroup)
+Patch-Reason: system/libartpalette is not fetched and its palette_android.cc needs Android-only libraries; the two priority functions and their table are copied from it (rung 4)
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ libartpalette/system/palette_fake.cc | 72 +++++++++++++++++++++-------
+ 1 file changed, 55 insertions(+), 17 deletions(-)
+
+diff --git a/libartpalette/system/palette_fake.cc b/libartpalette/system/palette_fake.cc
+index 444ea0941c30f9f85bb9bfd0f83426650a3dcc35..780adfc985a0aa4228381dc3de0ea94735ed6542 100644
+--- a/libartpalette/system/palette_fake.cc
++++ b/libartpalette/system/palette_fake.cc
+@@ -15,38 +15,76 @@
+  */
+ 
+ #include <android-base/logging.h>
++#include <errno.h>
+ #include <stdbool.h>
+-
+-#include <map>
+-#include <mutex>
++#include <sys/resource.h>
+ 
+ #include "palette/palette.h"
+ #include "palette_system.h"
+ 
+-// Cached thread priority for testing. No thread priorities are ever affected.
+-static std::mutex g_tid_priority_map_mutex;
+-static std::map<int32_t, int32_t> g_tid_priority_map;
++// The values of system/core's thread_defs.h, which this palette does not include.
++#define ANDROID_PRIORITY_URGENT_DISPLAY (-8)
++#define ANDROID_PRIORITY_NORMAL 0
++#define ANDROID_PRIORITY_BACKGROUND 10
++#define ANDROID_PRIORITY_LOWEST 19
++
++// Conversion map for "nice" values, from AOSP's libartpalette/system/palette_android.cc (android-16.0.0_r1).
++//
++// We use Android thread priority constants to be consistent with the rest
++// of the system.  In some cases adjacent entries may overlap.
++//
++static const int kNiceValues[art::palette::kNumManagedThreadPriorities] = {
++    ANDROID_PRIORITY_LOWEST,  // 1 (MIN_PRIORITY)
++    ANDROID_PRIORITY_BACKGROUND + 6,
++    ANDROID_PRIORITY_BACKGROUND + 3,
++    ANDROID_PRIORITY_BACKGROUND,
++    ANDROID_PRIORITY_NORMAL,  // 5 (NORM_PRIORITY)
++    ANDROID_PRIORITY_NORMAL - 2,
++    ANDROID_PRIORITY_NORMAL - 4,
++    ANDROID_PRIORITY_URGENT_DISPLAY + 3,
++    ANDROID_PRIORITY_URGENT_DISPLAY + 2,
++    ANDROID_PRIORITY_URGENT_DISPLAY  // 10 (MAX_PRIORITY)
++};
+ 
+ // Unless explicitly mentioned otherwise, the following methods have been
+ // introduced in version 1 API, corresponding to SDK level 31.
+ 
+-palette_status_t PaletteSchedSetPriority(int32_t tid, int32_t priority) {
+-  if (priority < art::palette::kMinManagedThreadPriority ||
+-      priority > art::palette::kMaxManagedThreadPriority) {
++// Java thread priority (1..10) -> nice, as AOSP. A refused setpriority is answered by the app's seccomp rule (atl-broker NiceTiers): no ATL process gets EACCES here.
++palette_status_t PaletteSchedSetPriority(int32_t tid, int32_t managed_priority) {
++  if (managed_priority < art::palette::kMinManagedThreadPriority ||
++      managed_priority > art::palette::kMaxManagedThreadPriority) {
+     return PALETTE_STATUS_INVALID_ARGUMENT;
+   }
+-  std::lock_guard guard(g_tid_priority_map_mutex);
+-  g_tid_priority_map[tid] = priority;
++  int new_nice = kNiceValues[managed_priority - art::palette::kMinManagedThreadPriority];
++  int curr_nice = getpriority(PRIO_PROCESS, tid);
++
++  if (curr_nice == new_nice) {
++    return PALETTE_STATUS_OK;
++  }
++
++  if (setpriority(PRIO_PROCESS, tid, new_nice) != 0) {
++    return PALETTE_STATUS_CHECK_ERRNO;
++  }
+   return PALETTE_STATUS_OK;
+ }
+ 
+-palette_status_t PaletteSchedGetPriority(int32_t tid,
+-                                         /*out*/int32_t* priority) {
+-  std::lock_guard guard(g_tid_priority_map_mutex);
+-  if (g_tid_priority_map.find(tid) == g_tid_priority_map.end()) {
+-    g_tid_priority_map[tid] = art::palette::kNormalManagedThreadPriority;
++palette_status_t PaletteSchedGetPriority(int32_t tid, /*out*/ int32_t* managed_priority) {
++  errno = 0;
++  int native_priority = getpriority(PRIO_PROCESS, tid);
++  if (native_priority == -1 && errno != 0) {
++    *managed_priority = art::palette::kNormalManagedThreadPriority;
++    return PALETTE_STATUS_CHECK_ERRNO;
++  }
++
++  for (int p = art::palette::kMinManagedThreadPriority;
++       p <= art::palette::kMaxManagedThreadPriority; p = p + 1) {
++    int index = p - art::palette::kMinManagedThreadPriority;
++    if (native_priority >= kNiceValues[index]) {
++      *managed_priority = p;
++      return PALETTE_STATUS_OK;
++    }
+   }
+-  *priority = g_tid_priority_map[tid];
++  *managed_priority = art::palette::kMaxManagedThreadPriority;
+   return PALETTE_STATUS_OK;
+ }
+ 

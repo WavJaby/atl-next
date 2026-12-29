@@ -2444,6 +2444,11 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
     // AOSP AndroidRuntime.cpp startVm adds it unconditionally; the saver writes each app's profile to its `cur` dir (apps/<pkg>/profiles/cur). Its
     // saver tuning is ART's defaults: `dalvik.vm.ps-*` properties are unset in the property area, so no `-Xps-*` option is passed.
     let saver = s.save_profiles.then_some("-Xjitsaveprofilinginfo");
+    // H < 20: the app seccomp rule passes only nice 10 (atl-broker NiceTiers), so the JIT pool asks for 10 instead of its default 9, which would be answered 0
+    let jit_nice = atl_broker::NiceTiers::host()
+        .ok()
+        .filter(|t| t.granted < 20)
+        .map(|_| "-Xjitpthreadpriority:10");
     let args: Vec<OsString> = [
         "--zygote".to_owned(),
         format!("-Xbootclasspath-locations:{boot}"),
@@ -2451,6 +2456,7 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
     ]
     .into_iter()
     .chain(saver.map(str::to_owned))
+    .chain(jit_nice.map(str::to_owned))
     .chain([
         "com.android.internal.os.ZygoteInit".to_owned(),
         format!("--abi-list={abi_list}"),
