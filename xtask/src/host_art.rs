@@ -315,6 +315,22 @@ impl HostArt {
         cmd
     }
 
+    /// The host's dex2oat (build dir `out`) under `emulator`, against the boot image [`Self::use_boot_image`] placed, as artd runs it for an app's dex: the caller appends the instruction-set, filter and file arguments.
+    pub fn app_dex2oat(&self, out: &Path, emulator: &UserQemu, data: &Path) -> Command {
+        let locations: Vec<String> = self.boot.iter().map(|j| boot_location(j)).collect();
+        let mut cmd = emulator.command(&out.join(DEX2OAT), &self.lib_path);
+        cmd.env("ANDROID_ROOT", &self.art)
+            .env("ANDROID_ART_ROOT", self.art.join("com.android.art"))
+            .env("ANDROID_I18N_ROOT", self.art.join("com.android.i18n"))
+            .env("ANDROID_TZDATA_ROOT", self.art.join("com.android.tzdata"))
+            .env("ANDROID_DATA", data)
+            .env("ANDROID_LOG_TAGS", "*:e")
+            .env("BOOTCLASSPATH", join_paths(&self.boot))
+            .arg("--runtime-arg")
+            .arg(format!("-Xbootclasspath-locations:{}", locations.join(":")));
+        cmd
+    }
+
     /// `exe` (a loader of the launcher package: atl-app-launcher, atl-installer) on this ART: `own` (the exe's own `--...` options, read before its VM options), then the boot classpath options (the caller appends the rest), the runtime's environment, `area` = (variable, path) of the property area, `data` = ANDROID_DATA.
     pub fn art_command(
         &self,

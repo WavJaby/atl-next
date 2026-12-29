@@ -437,7 +437,9 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     // a riscv64 host's libz (its V-tier TU) and libunwindstack (vlenb in a ucontext unwind), run under qemu-user (rv_qemu.rs)
     ("rv-qemu", || Goals::host(&["libz", "libunwindstack"])),
     // a riscv64 host's ART and launcher under qemu-user (rv_art.rs)
-    ("rv-art", || Goals::host(&HOST_ART)),
+    ("rv-art", || {
+        Goals::host(&HOST_ART).with(Goals::host(&["dex2oat", "profman"]))
+    }),
     ("sandbox", Goals::default),
     ("sensors", runtime_gralloc),
     // the compiled policy, its context files and the service access table (tools/bp2ninja sepolicy.go)
