@@ -2,6 +2,9 @@
 package com.example.atldexopt;
 
 import android.app.Activity;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.os.Bundle;
 import android.util.Log;
 import java.io.BufferedReader;
@@ -33,10 +36,7 @@ public class Main extends Activity {
             Log.e(TAG, "maps", e);
         }
         Log.i(TAG, "oat=" + oat.exists() + " mapped=" + String.join(",", mapped));
-        // the saver loop starts once startup is complete (Activity.reportFullyDrawn -> VMRuntime.notifyStartupCompleted); compiles before that
-        // notify a saver that is not yet waiting in its loop, and nothing wakes it again: the JIT work comes after
-        reportFullyDrawn();
-        // JIT activity: each compile notifies ART's profile saver (ProfileSaver::NotifyJitActivity); the saved profile names these methods
+        // JIT activity: the methods get profiling info, and the saved profile names them
         long sum = 0;
         for (int i = 0; i < CALLS; i++) {
             sum += hot0(i) + hot1(i) + hot2(i) + hot3(i) + hot4(i) + hot5(i)
@@ -48,6 +48,12 @@ public class Main extends Activity {
                 + " other_visible=" + new File("/data/misc/profiles/cur/0/com.example.other").exists()
                 + " ref=" + denied("/data/misc/profiles/ref/" + pkg + "/primary.prof")
                 + " other=" + denied("/data/misc/profiles/cur/0/com.example.other/primary.prof"));
+        // ART's signal catcher answers SIGUSR1 with ProfileSaver::ForceProcessProfiles: the profile is written now (the shader-cache fixture's trigger)
+        try {
+            Os.kill(Os.getpid(), OsConstants.SIGUSR1);
+        } catch (ErrnoException e) {
+            Log.e(TAG, "kill", e);
+        }
         finish();
     }
 
@@ -60,7 +66,7 @@ public class Main extends Activity {
         }
     }
 
-    private static final int CALLS = 20000;
+    private static final int CALLS = 300000;
 
     private static int hot0(int x) { return x * 3 + 1; }
     private static int hot1(int x) { return x * 5 + 2; }
