@@ -119,8 +119,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     for on in [false, true] {
         let name = if on { "on" } else { "off" };
         let data = work.join(format!("data-{name}"));
+        // a run's installed code is read-only: remove_tree opens it
         if data.exists() {
-            std::fs::remove_dir_all(&data)?;
+            xtask::out::remove_tree(&data)?;
         }
         std::fs::create_dir_all(&data)?;
         let cache = atl_data_root::cache_root(&data);
