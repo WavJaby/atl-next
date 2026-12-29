@@ -4,7 +4,8 @@
 //! Each odex's compiler filter is the asked one, and the profile-compiled one holds more code than the `verify` one (dex2oat silently drops to `verify` on an unusable profile).
 //! Then the install half, under atld ([`install`]): the fixture app (testdata/dexopt) says which files of its `oat/` ART mapped -- with an embedded profile `speed-profile`, without one `verify`, `base.odex` mapped in both; dex2oat
 //! refusing its command line (`dalvik.vm.dex2oat-flags`) and a time limit too short (`--dexopt-limit-ms`) each leave the app installed and running without an `oat/`.
-//! Breaks: `context` (atld `--break-dexopt-context`: a class loader context no app has, so ART does not take the odex); `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); each must be red.
+//! Then the profile half ([`profile_saved`], A5): the app saves `primary.prof` in its `cur` dir while it runs; profman's dump names a method the fixture ran; the app sees only its own profile dirs and may not write `ref` or another app's `cur`.
+//! Breaks: `context` (atld `--break-dexopt-context`: a class loader context no app has, so ART does not take the odex); `syscall` (the launching thread installs a filter that kills `fchmod`, which every process of the sandbox inherits: stacked on the dexopt filter, standing for a call missing from it) and `no-dex2oat` (the staged ART root without `bin/dex2oat64`); `profile-option` (atld `--break-profile-option`: no `-Xjitsaveprofilinginfo`) and `profile-readonly` (atld `--break-profile-readonly`: `cur` read-only); each must be red.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ const FIXTURE: &str = "xtask-harness/testdata/dexopt";
 const APP: &str = "com.example.atldexopt";
 /// The fixture app's cold start, as `xtask test app`'s limit.
 const APP_LIMIT: Duration = Duration::from_secs(180);
+/// A5: the app's own `primary.prof`, written at the app's SIGUSR1 (ProfileSaver::ForceProcessProfiles); the wait is for that write only.
+const PROFILE_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -50,7 +53,7 @@ pub struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
     /// Deliberate break that must turn the gate red: `syscall`, `no-dex2oat`, `context`.
-    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context"])]
+    #[arg(long, value_parser = ["syscall", "no-dex2oat", "context", "profile-option", "profile-readonly"])]
     r#break: Option<String>,
     /// Print each reply.
     #[arg(long)]
@@ -391,7 +394,13 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
 }
 
 /// One install of `apk` on a fresh root and the app's own report: its `AtlDexopt:` line and atld's line about the compile.
-fn installed(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<(String, String)> {
+fn installed(
+    rt: &Runtime,
+    work: &Path,
+    name: &str,
+    apk: &Path,
+    saved: Option<Duration>,
+) -> Result<(String, String)> {
     let run = atld_run::Run {
         root: work.join(name).join("root"),
         scratch: work.join(name).join("scratch"),
@@ -412,11 +421,19 @@ fn installed(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<(Strin
     )
     .every(LOOP_POLL);
     let outcome = until_child(&done, &mut atld);
+    // A5: the app must stay alive until its saver has written its profile, so the wait runs before the kill
+    let saved = match (&outcome, saved) {
+        (Ok(_), Some(limit)) => Some(wait_saved(&profile_path(&run.root), limit)),
+        _ => None,
+    };
     let _ = atld.kill();
     atld.wait()?;
     let atld_log = atl_diag::logfiles::read(&run.atld_log());
     if let Err(miss) = outcome {
         bail!("{name}: {miss:?}; atld log {}", run.atld_log().display());
+    }
+    if let Some(Err(miss)) = saved {
+        bail!("{name}: {miss:#}; atld log {}", run.atld_log().display());
     }
     let line = |text: &str, part: &str| {
         text.lines()
@@ -428,6 +445,72 @@ fn installed(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<(Strin
         line(&atl_diag::logfiles::read(&log), "AtlDexopt: oat=")?,
         line(&atld_log, &format!("{APP} ")).and_then(|_| line(&atld_log, "compiled"))?,
     ))
+}
+
+/// The fixture's `primary.prof` under the run root `root` (the app's `cur` dir, atl_data_root::profile_cur_dir).
+fn profile_path(root: &Path) -> PathBuf {
+    // atld's data root of a run is `<root>.data` ([`Runtime`]: a fresh data root beside the run's root)
+    let data = root.with_extension("data");
+    atl_data_root::profile_cur_dir(&atl_data_root::cache_root(&data), APP).join("primary.prof")
+}
+
+/// The saver's file is there and not empty.
+fn wait_saved(path: &Path, limit: Duration) -> Result<()> {
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    bail!("no {} within {limit:?}", path.display())
+}
+
+/// A5: the app saves its own profile while it runs. Its report names the profile dirs it sees and may write; the saved file names a method the fixture ran.
+fn profile_saved(rt: &Runtime, work: &Path, name: &str, apk: &Path) -> Result<()> {
+    installed(rt, work, name, apk, Some(PROFILE_LIMIT))?;
+    let log = work
+        .join(name)
+        .join("root")
+        .join("log")
+        .join(format!("{APP}.log"));
+    let report = atl_diag::logfiles::read(&log);
+    let line = report
+        .lines()
+        .find(|l| l.contains("AtlDexopt: profile "))
+        .with_context(|| format!("{name}: no profile line"))?;
+    // other=denied: the other package's dir is not in this app's view, so the open fails with ENOENT (not a permission denial), and other_visible=false
+    for want in [
+        "own=true",
+        "other_visible=false",
+        "ref=denied",
+        "other=denied (/data/misc/profiles/cur/0/com.example.other/primary.prof: open failed: ENOENT",
+    ] {
+        ensure!(line.contains(want), "{name}: want {want:?}: {line}");
+    }
+    let path = profile_path(&work.join(name).join("root"));
+    let dump = Command::new(rt.art.art.join("bin/profman"))
+        .env("LD_LIBRARY_PATH", &rt.art.lib_path)
+        .env("ANDROID_ROOT", &rt.art.art)
+        .env("ANDROID_LOG_TAGS", "*:e")
+        // by name: `--dump-only` prints method indices
+        .arg("--dump-classes-and-methods")
+        .arg(format!("--apk={}", apk.display()))
+        .arg("--dex-location=base.apk")
+        .arg(format!("--profile-file={}", path.display()))
+        .output()
+        .context("running profman")?;
+    ensure!(dump.status.success(), "{name}: profman: {}", dump.status);
+    let text = String::from_utf8_lossy(&dump.stdout);
+    ensure!(
+        text.contains("Main;->hot"),
+        "{name}: the profile names no method the app ran: {}",
+        text.chars().take(400).collect::<String>()
+    );
+    println!(
+        "{CMD}: {name}: primary.prof names the fixture's methods; ref and other apps' dirs denied"
+    );
+    Ok(())
 }
 
 /// The install half.
@@ -489,7 +572,7 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
     )?;
 
     let compiled = |name: &str, rt: &Runtime, apk: &Path, filter: &str| -> Result<()> {
-        let (app, atld) = installed(rt, &work, name, apk)?;
+        let (app, atld) = installed(rt, &work, name, apk, None)?;
         ensure!(
             atld.contains(&format!("base.apk {filter}")),
             "{name}: want {filter}: {atld}"
@@ -502,7 +585,7 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
         Ok(())
     };
     let uncompiled = |name: &str, rt: &Runtime, why: &str| -> Result<()> {
-        let (app, atld) = installed(rt, &work, name, &profiled)?;
+        let (app, atld) = installed(rt, &work, name, &profiled, None)?;
         ensure!(
             atld.contains("not compiled ahead") && atld.contains(why),
             "{name}: want a compile that failed with {why:?}: {atld}"
@@ -515,6 +598,22 @@ fn install(root: &Path, args: &Args, out: &Path) -> Result<()> {
         let rt = rt.with_atld_args(&["--break-dexopt-context"]);
         return compiled("context", &rt, &profiled, "speed-profile");
     }
+    // A5: the breaks run the profile half alone, expected red
+    let saver_rt = runtime()?;
+    let profile_break = match args.r#break.as_deref() {
+        Some("profile-option") => Some("--break-profile-option"),
+        Some("profile-readonly") => Some("--break-profile-readonly"),
+        _ => None,
+    };
+    if let Some(flag) = profile_break {
+        return profile_saved(
+            &saver_rt.with_atld_args(&[flag]),
+            &work,
+            "profile-break",
+            &plain,
+        );
+    }
+    profile_saved(&saver_rt, &work, "profile", &plain)?;
     compiled("profiled", &rt, &profiled, "speed-profile")?;
     compiled("plain", &rt, &plain, "verify")?;
     let failing = runtime()?.with_build_prop_line(

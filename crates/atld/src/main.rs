@@ -399,6 +399,12 @@ struct Args {
     /// Test only: the install compile writes a class loader context no app has, so ART rejects the compiled code (the dexopt gate's break).
     #[arg(long)]
     break_dexopt_context: bool,
+    /// Test only: the zygote starts without `-Xjitsaveprofilinginfo`, so no app saves its profile (the dexopt gate's first profile break).
+    #[arg(long)]
+    break_profile_option: bool,
+    /// Test only: every app's `cur` profile dir is read-only, so its saver cannot write `primary.prof` (the dexopt gate's second profile break).
+    #[arg(long)]
+    break_profile_readonly: bool,
     /// How long one install's compile may take, ms, all APKs together; the default is artd's own limit for one dex2oat (installs wait on one lane).
     #[arg(long, default_value_t = DEXOPT_LIMIT_MS)]
     dexopt_limit_ms: u64,
@@ -1848,7 +1854,7 @@ impl Host {
         libraries: Vec<(PathBuf, String)>,
     ) -> Result<dexopt::Paths> {
         let i = &self.installd;
-        let (cur_dir, ref_dir) = atl_data_root::prepare_profiles(&self.root.cache_root, package)?;
+        let (cur_dir, ref_dir) = self.profile_dirs(package)?;
         Ok(dexopt::Paths {
             helper: i.artd.clone(),
             art_root: self.art_root.clone(),
@@ -2403,6 +2409,8 @@ struct ZygoteSetup<'a> {
     /// Host paths a child's per-app binds come from beyond the view: the packages' dirs, /data/system, the guest cpuinfo files, the desktop context sockets' dirs.
     sources: Vec<Mount>,
     env: Vec<(OsString, OsString)>,
+    /// `-Xjitsaveprofilinginfo`: every app process saves its profile ([`start_zygote`]); off only under the dexopt gate's break.
+    save_profiles: bool,
 }
 
 /// Starts the zygote, as init starts AOSP's `zygote` service before system_server (init.zygote64.rc: `app_process64 -Xzygote /system/bin --zygote --start-system-server --socket-name=zygote`;
@@ -2418,18 +2426,22 @@ fn start_zygote(r: &Root, broker: &Broker, launcher: &Path, s: ZygoteSetup<'_>) 
         .map(|a| abi_name(a))
         .collect::<Vec<_>>()
         .join(",");
+    // AOSP AndroidRuntime.cpp startVm adds it unconditionally; the saver writes each app's profile to its `cur` dir (apps/<pkg>/profiles/cur). Its
+    // saver tuning is ART's defaults: `dalvik.vm.ps-*` properties are unset in the property area, so no `-Xps-*` option is passed.
+    let saver = s.save_profiles.then_some("-Xjitsaveprofilinginfo");
     let args: Vec<OsString> = [
         "--zygote".to_owned(),
         format!("-Xbootclasspath-locations:{boot}"),
         "-Xnoimage-dex2oat".to_owned(),
-        // AOSP AndroidRuntime.cpp startVm adds it unconditionally: the saver writes each app's profile to its cur dir (apps/<pkg>/profiles/cur)
-        "-Xjitsaveprofilinginfo".to_owned(),
+    ]
+    .into_iter()
+    .chain(saver.map(str::to_owned))
+    .chain([
         "com.android.internal.os.ZygoteInit".to_owned(),
         format!("--abi-list={abi_list}"),
         "--enable-lazy-preload".to_owned(),
         "--socket-name=zygote".to_owned(),
-    ]
-    .into_iter()
+    ])
     .map(OsString::from)
     .collect();
     let mut mounts = s.app_view.to_vec();
@@ -2509,6 +2521,8 @@ struct Host {
     no_media_player_service: bool,
     /// test only: each app's launcher gets `--break-mix` (the audio gate's third break)
     break_mix: bool,
+    /// test only: every app's `cur` profile dir is mounted read-only, so its saver cannot write (the dexopt gate's second profile break)
+    break_profile_readonly: bool,
     /// the live app processes: the zygote's children the services started and may kill, by host pid (binderd tags them with it)
     processes: Arc<Processes<AppRecord>>,
     /// the debug overlays' usage reader
@@ -2864,15 +2878,20 @@ impl Host {
         })
     }
 
+    /// The one path rule of a package's profiles, host side: the app mounts ([`Self::profiles`]) and dexopt's current and reference profiles ([`Self::dexopt_paths`]) both come from here.
+    fn profile_dirs(&self, package: &str) -> Result<(PathBuf, PathBuf)> {
+        atl_data_root::prepare_profiles(&self.root.cache_root, package)
+    }
+
     /// The package's profile dirs under the cache root ([`atl_data_root::prepare_profiles`]), made here like [`Self::xdg_cache`]: `cur` writable at `PROFILES_CUR/<package>` (the app's saver
     /// writes `primary.prof` there), `ref` read-only at `PROFILES_REF/<package>` (AOSP: the app reads the reference profile, never writes it). Both are the package's own; no other package sees them.
     fn profiles(&self, package: &str) -> Result<[Mount; 2]> {
-        let (cur, rf) = atl_data_root::prepare_profiles(&self.root.cache_root, package)?;
+        let (cur, rf) = self.profile_dirs(package)?;
         Ok([
             Mount {
                 host: cur,
                 at: PathBuf::from(format!("{PROFILES_CUR}/{package}")),
-                writable: true,
+                writable: !self.break_profile_readonly,
             },
             Mount {
                 host: rf,
@@ -4651,6 +4670,7 @@ fn run(a: &Args) -> Result<ExitCode> {
                 .into_iter()
                 .chain(a.app_env.iter().cloned())
                 .collect(),
+            save_profiles: !a.break_profile_option,
         },
     )?;
     let zygote_ended = rustix::process::pidfd_open(
@@ -4727,6 +4747,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         break_cblk: a.break_cblk,
         no_media_player_service: a.no_media_player_service,
         break_mix: a.break_mix,
+        break_profile_readonly: a.break_profile_readonly,
         meter,
         processes,
         clock: Mutex::new(IdleClock::new(resolve_idle_exit(a.idle_exit.unwrap_or(
