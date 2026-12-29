@@ -124,6 +124,8 @@ pub struct AppSpawn {
     pub background: bool,
     /// The cgroup its leaf is made in ([`AppGroup`]).
     pub cgroup_parent: PathBuf,
+    /// What the leaf takes from the controllers ([`crate::LeafLimits`]).
+    pub cgroup_limits: crate::LeafLimits,
     /// Its SELinux context ([`Spawn::context`]).
     pub context: String,
     /// [`Spawn::code_view`].
@@ -480,7 +482,7 @@ impl Broker {
             self.landlock,
         );
         plan.birth_nice = app.background.then_some(crate::THREAD_PRIORITY_BACKGROUND);
-        let group = AppGroup::new(&app.cgroup_parent)?;
+        let group = AppGroup::new(&app.cgroup_parent, app.cgroup_limits.clone())?;
         let mut fds = vec![
             FdRole::Cgroup,
             FdRole::Stdout,

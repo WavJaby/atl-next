@@ -4,7 +4,7 @@
 //! `Delegate=true` (`StartTransientUnit` with `PIDs`, as podman's rootless `RunUnderSystemdScope` does): no unit file, no root, no host config. Its children started later inherit the scope.
 //! The user manager is reached on the user bus at its fixed address `$XDG_RUNTIME_DIR/bus` (sd-bus `bus_set_address_user`, what `systemctl --user` falls back to), not `DBUS_SESSION_BUS_ADDRESS`: that may name another bus (a test's).
 //! Not systemd's private socket: its replies carry a well-known name as sender, which zbus refuses as a direct peer's. No user bus or manager: an error naming the address.
-//! [`enable_cpu`] then makes the subtree weigh its children: the process moves into a leaf `host` first, as `cpu` on a cgroup that holds processes leaves its children unjoinable (cgroup v2 no-internal-process rule).
+//! [`enable_cpu`] then makes the subtree weigh and limit its children: the process moves into a leaf `host` first, as `cpu` or `cpuset` on a cgroup that holds processes leaves its children unjoinable (cgroup v2 no-internal-process rule).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,12 +47,14 @@ fn own_cgroup() -> io::Result<String> {
         .ok_or_else(|| io::Error::other("/proc/self/cgroup: no cgroup v2 line"))
 }
 
-/// The cgroup the app processes' leaves go in, and whether those take CPU weights.
+/// The cgroup the app processes' leaves go in, and what those take from its controllers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppCgroups {
     pub dir: PathBuf,
     /// Err: why `cpu` is not on (the tier line's text); the leaves then weigh nothing.
     pub cpu: Result<(), String>,
+    /// Ok: the cores a Background leaf is limited to (kernel list format); Err: why `cpuset` is not on (the tier line's text); the leaves then take every core their parent has.
+    pub background_cores: Result<String, String>,
 }
 
 impl AppCgroups {
@@ -67,47 +69,140 @@ pub fn own_dir() -> io::Result<PathBuf> {
     Ok(Path::new(CGROUP_ROOT).join(own_cgroup()?.trim_start_matches('/')))
 }
 
-/// Turns `cpu` on for the children of this process's cgroup, after moving this process into the leaf [`HOST_LEAF`] of it. Call after [`ensure_delegated`], before any child: children stay where this process is.
-/// `cpu` not delegated, or another process in the cgroup: nothing is moved or written and `cpu` says why.
+/// Turns `cpu` and `cpuset` on for the children of this process's cgroup, after moving this process into the leaf [`HOST_LEAF`] of it. Call after [`ensure_delegated`], before any child: children stay where this process is.
+/// Each controller is on or off by its own reason: not delegated, or another process in the cgroup (then nothing is moved or written).
 pub fn enable_cpu() -> io::Result<AppCgroups> {
     let dir = own_dir()?;
-    let cpu = enable_cpu_in(&dir, std::process::id()).map_err(|e| e.to_string());
-    Ok(AppCgroups { dir, cpu })
+    let (cpu, background_cores) = enable_in(&dir, std::process::id());
+    Ok(AppCgroups {
+        dir,
+        cpu,
+        background_cores,
+    })
 }
 
-fn enable_cpu_in(dir: &Path, pid: u32) -> io::Result<()> {
-    let read = |name: &str| {
-        std::fs::read_to_string(dir.join(name))
-            .map_err(|e| err(&format!("{}", dir.join(name).display()), e))
+/// `cpu` and `cpuset` are separate writes to `cgroup.subtree_control`: a missing one leaves the other on.
+fn enable_in(dir: &Path, pid: u32) -> (Result<(), String>, Result<String, String>) {
+    let controllers = match read(dir, "cgroup.controllers") {
+        Ok(text) => text,
+        Err(why) => return (Err(why.to_string()), Err(why.to_string())),
     };
-    let write = |path: PathBuf, text: &str| {
-        std::fs::write(&path, text).map_err(|e| err(&format!("{}", path.display()), e))
-    };
-    let controllers = read("cgroup.controllers")?;
-    if !controllers.split_whitespace().any(|c| c == "cpu") {
-        return Err(io::Error::other(format!(
-            "cpu is not delegated to {} (controllers: {})",
+    let delegated = |name: &str| controllers.split_whitespace().any(|c| c == name);
+    let not_delegated = |name: &str| {
+        format!(
+            "{name} is not delegated to {} (controllers: {})",
             dir.display(),
             controllers.trim()
-        )));
+        )
+    };
+    let (cpu, cpuset) = (delegated("cpu"), delegated("cpuset"));
+    if !cpu && !cpuset {
+        return (Err(not_delegated("cpu")), Err(not_delegated("cpuset")));
     }
+    if let Err(why) = move_to_host(dir, pid) {
+        let why = why.to_string();
+        return (Err(why.clone()), Err(why));
+    }
+    let cpu = if cpu {
+        put(&dir.join("cgroup.subtree_control"), "+cpu").map_err(|e| e.to_string())
+    } else {
+        Err(not_delegated("cpu"))
+    };
+    let cores = if cpuset {
+        background_cores_on(dir).map_err(|e| e.to_string())
+    } else {
+        Err(not_delegated("cpuset"))
+    };
+    (cpu, cores)
+}
+
+/// Moves this process into [`HOST_LEAF`] of `dir`, so `dir` can enable controllers: refused, nothing written, when another process is left in it.
+fn move_to_host(dir: &Path, pid: u32) -> io::Result<()> {
     let own = pid.to_string();
-    let others: Vec<String> = read("cgroup.procs")?
+    let others: Vec<String> = read(dir, "cgroup.procs")?
         .lines()
         .filter(|l| *l != own)
         .map(str::to_owned)
         .collect();
     if !others.is_empty() {
         return Err(io::Error::other(format!(
-            "{} holds other processes (pids {}): cpu cannot be enabled beside them",
+            "{} holds other processes (pids {}): controllers cannot be enabled beside them",
             dir.display(),
             others.join(", ")
         )));
     }
     let leaf = dir.join(HOST_LEAF);
     std::fs::create_dir(&leaf).map_err(|e| err(&format!("{}", leaf.display()), e))?;
-    write(leaf.join("cgroup.procs"), &own)?;
-    write(dir.join("cgroup.subtree_control"), "+cpu")
+    put(&leaf.join("cgroup.procs"), &own)
+}
+
+/// Enables `cpuset` in `dir` and returns the list a Background leaf gets: the cores of `dir`'s `cpuset.cpus.effective`, the last of them ([`background_share`]).
+/// The effective set is read first: it exists only where the parent enables `cpuset`, which `cgroup.controllers` lists.
+fn background_cores_on(dir: &Path) -> io::Result<String> {
+    let cores = parse_list(&read(dir, "cpuset.cpus.effective")?)?;
+    let list = format_list(background_share(&cores));
+    put(&dir.join("cgroup.subtree_control"), "+cpuset")?;
+    Ok(list)
+}
+
+/// The last `max(1, n / 4)` of the `n` cores (sorted): a Background leaf's share, a quarter of the host and never none.
+fn background_share(cores: &[u32]) -> &[u32] {
+    let keep = (cores.len() / 4).max(1);
+    &cores[cores.len().saturating_sub(keep)..]
+}
+
+/// A kernel list (`0-2,5`, as in `cpuset.cpus`) as its sorted cores.
+fn parse_list(text: &str) -> io::Result<Vec<u32>> {
+    let bad = || io::Error::other(format!("not a cpu list: {:?}", text.trim()));
+    let mut cores = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (lo, hi) = match part.split_once('-') {
+            Some((lo, hi)) => (lo, hi),
+            None => (part, part),
+        };
+        let lo: u32 = lo.trim().parse().map_err(|_| bad())?;
+        let hi: u32 = hi.trim().parse().map_err(|_| bad())?;
+        if lo > hi {
+            return Err(bad());
+        }
+        cores.extend(lo..=hi);
+    }
+    if cores.is_empty() {
+        return Err(bad());
+    }
+    cores.sort_unstable();
+    cores.dedup();
+    Ok(cores)
+}
+
+/// Sorted cores as a kernel list: runs as `a-b`, the rest separated by commas (`1,3-4`).
+fn format_list(cores: &[u32]) -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &c in cores {
+        match runs.last_mut() {
+            Some((_, hi)) if *hi + 1 == c => *hi = c,
+            _ => runs.push((c, c)),
+        }
+    }
+    runs.iter()
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                lo.to_string()
+            } else {
+                format!("{lo}-{hi}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn read(dir: &Path, name: &str) -> io::Result<String> {
+    let path = dir.join(name);
+    std::fs::read_to_string(&path).map_err(|e| err(&format!("{}", path.display()), e))
+}
+
+fn put(path: &Path, text: &str) -> io::Result<()> {
+    std::fs::write(path, text).map_err(|e| err(&format!("{}", path.display()), e))
 }
 
 /// The systemd interface carrying `Delegate` for a unit of this name's type; slices and the rest have none.
@@ -257,11 +352,14 @@ mod tests {
         }
     }
 
-    fn cgroup(tag: &str, controllers: &str, procs: &str) -> Fake {
+    /// `effective` is the parent's `cpuset.cpus.effective`, read by the cpuset path.
+    fn cgroup(tag: &str, controllers: &str, procs: &str, effective: &str) -> Fake {
         let dir = std::env::temp_dir().join(format!("atl-cgroup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).expect("fake cgroup");
         std::fs::write(dir.join("cgroup.controllers"), controllers).expect("controllers");
         std::fs::write(dir.join("cgroup.procs"), procs).expect("procs");
+        std::fs::write(dir.join("cpuset.cpus.effective"), effective).expect("effective");
         Fake(dir)
     }
 
@@ -269,29 +367,101 @@ mod tests {
         !dir.join(HOST_LEAF).exists() && !dir.join("cgroup.subtree_control").exists()
     }
 
+    fn subtree(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("cgroup.subtree_control")).expect("subtree_control")
+    }
+
+    /// Both delegated, 16 cores: atld moves into `host`; the last write to `subtree_control` is `+cpuset` (after `+cpu`); the list is the top four cores.
     #[test]
-    fn cpu_is_enabled_from_the_host_leaf() {
-        let dir = cgroup("on", "cpu memory pids\n", "42\n");
-        enable_cpu_in(&dir.0, 42).expect("enable");
-        let read = |f: &str| std::fs::read_to_string(dir.0.join(f)).expect(f);
-        assert_eq!(read("host/cgroup.procs"), "42");
-        assert_eq!(read("cgroup.subtree_control"), "+cpu");
+    fn cpu_and_cpuset_are_enabled_from_the_host_leaf() {
+        let dir = cgroup("on", "cpu cpuset memory pids\n", "42\n", "0-15\n");
+        let (cpu, cores) = enable_in(&dir.0, 42);
+        assert_eq!(cpu, Ok(()));
+        assert_eq!(cores, Ok("12-15".to_owned()));
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("host/cgroup.procs")).expect("host"),
+            "42"
+        );
+        assert_eq!(subtree(&dir.0), "+cpuset");
+    }
+
+    /// `cpuset` missing: the weights come on alone, and the reason names `cpuset`.
+    #[test]
+    fn without_cpuset_the_weights_stay_on() {
+        let dir = cgroup("nocpuset", "cpu memory pids\n", "42\n", "0-3\n");
+        let (cpu, cores) = enable_in(&dir.0, 42);
+        assert_eq!(cpu, Ok(()));
+        let why = cores.expect_err("no cpuset");
+        assert!(why.starts_with("cpuset is not delegated to "), "{why}");
+        assert_eq!(subtree(&dir.0), "+cpu");
+    }
+
+    /// `cpu` missing: `cpuset` still comes on (its own write), and the `cpu` reason is returned.
+    #[test]
+    fn without_cpu_cpuset_still_comes_on() {
+        let dir = cgroup("nocpu", "cpuset memory pids\n", "42\n", "0-3\n");
+        let (cpu, cores) = enable_in(&dir.0, 42);
+        let why = cpu.expect_err("no cpu");
+        assert!(why.starts_with("cpu is not delegated to "), "{why}");
+        assert_eq!(cores, Ok("3".to_owned()));
+        assert_eq!(subtree(&dir.0), "+cpuset");
+    }
+
+    #[test]
+    fn with_neither_nothing_is_written() {
+        let dir = cgroup("neither", "memory pids\n", "42\n", "0-3\n");
+        let (cpu, cores) = enable_in(&dir.0, 42);
+        assert!(
+            cpu.expect_err("no cpu")
+                .starts_with("cpu is not delegated to ")
+        );
+        assert!(
+            cores
+                .expect_err("no cpuset")
+                .starts_with("cpuset is not delegated to ")
+        );
+        assert!(untouched(&dir.0));
     }
 
     #[test]
     fn a_process_left_in_the_parent_refuses_and_writes_nothing() {
-        let dir = cgroup("trap", "cpu memory pids\n", "7\n42\n");
-        let e = enable_cpu_in(&dir.0, 42).expect_err("the trap").to_string();
-        assert!(e.contains("holds other processes (pids 7)"), "{e}");
+        let dir = cgroup("trap", "cpu cpuset memory pids\n", "7\n42\n", "0-3\n");
+        let (cpu, cores) = enable_in(&dir.0, 42);
+        for r in [cpu.map(|_| ()), cores.map(|_| ())] {
+            let e = r.expect_err("the trap");
+            assert!(e.contains("holds other processes (pids 7)"), "{e}");
+        }
         assert!(untouched(&dir.0));
     }
 
+    /// Background list from the parent's cores: the last `n / 4` (at least one), counted from the parsed list, so a gap counts as nothing.
     #[test]
-    fn without_the_cpu_controller_nothing_is_written() {
-        let dir = cgroup("nocpu", "cpuset memory pids\n", "42\n");
-        let e = enable_cpu_in(&dir.0, 42).expect_err("no cpu").to_string();
-        assert!(e.contains("cpu is not delegated"), "{e}");
-        assert!(untouched(&dir.0));
+    fn background_list_is_a_quarter_of_the_cores_the_last_ones() {
+        let cores = |text: &str| background_share(&parse_list(text).expect("list")).to_vec();
+        assert_eq!(cores("0\n"), vec![0]); // 1 core: max(1, 0)
+        assert_eq!(cores("0-3\n"), vec![3]); // 4 cores: 1
+        assert_eq!(cores("0-5\n"), vec![5]); // 6 cores: 6 / 4 = 1
+        assert_eq!(cores("0-15\n"), vec![12, 13, 14, 15]); // 16 cores: 4
+        assert_eq!(cores("0-2,5\n"), vec![5]); // 4 cores with a gap: the last one
+        assert_eq!(format_list(&cores("0-15\n")), "12-15");
+        assert_eq!(format_list(&cores("0-2,5,7-9\n")), "9"); // 7 cores: 1
+    }
+
+    #[test]
+    fn the_kernel_list_parses_to_sorted_cores() {
+        assert_eq!(parse_list("0-2,5\n").expect("list"), vec![0, 1, 2, 5]);
+        assert_eq!(parse_list("3\n").expect("list"), vec![3]);
+        assert_eq!(parse_list("6,0-1\n").expect("list"), vec![0, 1, 6]);
+        assert!(parse_list("\n").is_err());
+        assert!(parse_list("2-\n").is_err());
+        assert!(parse_list("5-2\n").is_err());
+    }
+
+    #[test]
+    fn a_list_formats_in_runs() {
+        assert_eq!(format_list(&[0]), "0");
+        assert_eq!(format_list(&[1, 3, 4]), "1,3-4");
+        assert_eq!(format_list(&[12, 13, 14, 15]), "12-15");
     }
 
     #[test]
