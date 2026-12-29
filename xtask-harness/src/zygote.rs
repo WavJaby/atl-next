@@ -102,7 +102,7 @@ fn parse(line: &str) -> Option<(String, Hello)> {
 }
 
 /// `dex` stored as `classes.dex` in the jar `jar`, the form of a boot class path entry.
-fn dex_jar(dex: &Path, jar: &Path) -> Result<PathBuf> {
+pub(crate) fn dex_jar(dex: &Path, jar: &Path) -> Result<PathBuf> {
     let mut z = zip::ZipWriter::new(std::fs::File::create(jar)?);
     z.start_file(
         "classes.dex",

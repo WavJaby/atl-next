@@ -3,6 +3,7 @@
 //! BinderDaemon: a measured allow-list, everything else kills ([`binderd_program`]; derivation in arch.rs).
 //! App: the INTERNET rule (socket(AF_INET | AF_INET6) -> EPERM unless the process holds Net, [`inet_rules`]), io_uring_setup -> EACCES, then the thread-priority rule (seccompiler 0.5); every other syscall is allowed.
 //! Installer: a measured allow-list like BinderDaemon's ([`arch::INSTALLER_SYSCALLS`]), socket only for AF_UNIX; anything else kills the process.
+//! Dexopt: the installer's program plus [`arch::DEXOPT_SYSCALLS`] (atl-artd and the programs it starts).
 //! Both allow-lists add newer.rs's rows (calls newer glibc / Rust std / kernels substitute), each answered Allow or ENOSYS per profile: a hand-written prefix returns ENOSYS before seccompiler's
 //! program runs (seccompiler 0.5 has one match action per filter). A kill is reported by [`death`]: the parent's error names SIGSYS and the audit record, and counts it per profile.
 //! App rule (thread priority, two cases by the host's RLIMIT_NICE hard limit H, [`granted_nice`]; [`NiceTiers`]): the sandbox raises the soft limit to H (atl_specialize `Plan::nice`). H >= 20 ("host-nice"): a nice the kernel accepts from any
@@ -129,11 +130,11 @@ impl NiceTiers {
     }
 }
 
-/// The INTERNET right of a process of `profile`, given that its app holds INTERNET (`app_inet`). An app process has its app's. The web process never: WebKit's renderer opens no sockets (AOSP's isolated renderer has none; the network process, which the app spawns with its own rights, does the network). adbd always: its shell uid holds INTERNET (platform.xml:177). Binderd and the installer: their allow-lists decide, the flag is unused.
+/// The INTERNET right of a process of `profile`, given that its app holds INTERNET (`app_inet`). An app process has its app's. The web process never: WebKit's renderer opens no sockets (AOSP's isolated renderer has none; the network process, which the app spawns with its own rights, does the network). adbd always: its shell uid holds INTERNET (platform.xml:177). Binderd, the installer and dexopt: their allow-lists decide, the flag is unused.
 pub fn profile_inet(profile: Profile, app_inet: bool) -> bool {
     match profile {
         Profile::App => app_inet,
-        Profile::WebProcess | Profile::BinderDaemon | Profile::Installer => false,
+        Profile::WebProcess | Profile::BinderDaemon | Profile::Installer | Profile::Dexopt => false,
         Profile::Adb => true,
     }
 }
@@ -145,7 +146,8 @@ pub fn program(profile: Profile, app_inet: bool) -> io::Result<BpfProgram> {
         // the app's program; a web process runs it without INET (profile_inet). Narrowing to WebKit's own seccomp list is a step still to measure.
         Profile::App | Profile::WebProcess | Profile::Adb => app_program(NiceTiers::host()?, net),
         Profile::BinderDaemon => binderd_program(),
-        Profile::Installer => installer_program(),
+        Profile::Installer => installer_program(&[]),
+        Profile::Dexopt => installer_program(arch::DEXOPT_SYSCALLS),
     }
 }
 
@@ -166,8 +168,8 @@ fn binderd_program() -> io::Result<BpfProgram> {
 }
 
 /// The installer's filter: an allow-list ([`arch::INSTALLER_SYSCALLS`], measured the same way), socket only for AF_UNIX (its namespace has no network to reach anyway), setsockopt only for SOL_SOCKET SO_SNDBUF
-/// (`--launcher-icons`: the first `Resources.getDrawableForDensity` sizes an AF_UNIX socket's buffer, measured x86_64 2026-12-17), anything else kills the process.
-fn installer_program() -> io::Result<BpfProgram> {
+/// (`--launcher-icons`: the first `Resources.getDrawableForDensity` sizes an AF_UNIX socket's buffer, measured x86_64 2026-12-17), anything else kills the process. `more`: further calls allowed with any arguments (dexopt's).
+fn installer_program(more: &[i64]) -> io::Result<BpfProgram> {
     let option = |arg, value: i32| {
         SeccompCondition::new(
             arg,
@@ -183,7 +185,7 @@ fn installer_program() -> io::Result<BpfProgram> {
     ])
     .map_err(io::Error::other)?;
     allow_list(
-        arch::INSTALLER_SYSCALLS,
+        &[arch::INSTALLER_SYSCALLS, more].concat(),
         |r| r.installer,
         &[libc::SYS_socket],
         [(libc::SYS_setsockopt, vec![sndbuf])],
@@ -259,7 +261,7 @@ fn allow_list(
 const SIGNAL_EXIT_BASE: i32 = 128;
 
 /// Seccomp kills per profile this process saw ([`death`]), indexed by [`profile_index`].
-static DEATHS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static DEATHS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn profile_index(profile: Profile) -> usize {
     match profile {
@@ -268,6 +270,7 @@ fn profile_index(profile: Profile) -> usize {
         Profile::Installer => 2,
         Profile::Adb => 3,
         Profile::WebProcess => 4,
+        Profile::Dexopt => 5,
     }
 }
 

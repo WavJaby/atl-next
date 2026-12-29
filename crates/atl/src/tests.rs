@@ -39,6 +39,7 @@ fn build_dir(input: Input) -> PathBuf {
         Input::Installer => "/out/cargo-converter/release/atl-installer",
         Input::InstallerClassPath => "/out/api-impl/dex/classes.dex",
         Input::Launcher => "/out/cargo-converter/release/atl-app-launcher",
+        Input::Artd => "/out/cargo-converter/release/atl-artd",
         Input::ArtRoot => "/out/run-apk-art",
         Input::ArtLibDir => "/out/run-apk-art/lib64",
         Input::NativeBridgeLibDir => "/out/native-bridge/lib",

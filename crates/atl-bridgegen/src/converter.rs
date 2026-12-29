@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Build scripts of packages `xtask native` builds after the Blueprint converter: a workspace package naming converter modules in its Cargo.toml (`[package.metadata.atl] converter = ["device/libbinder_rs"]`, graph.json module directories `<side>/<name>`) gets them linked when its feature `converter` is on.
-//! What is linked comes from `$ATL_NATIVE_OUT/graph.json` `artifacts` (tools/bp2ninja graph.go), so it is what the converter's own links take: an rlib as a crate (`extern crate <name>;` finds it on the `crate=` search path, its crate closure on `dependency=`) plus its cc libraries as link-driver arguments; a static library as its archive plus the arguments a final link of it takes beyond it; a shared library as `-l` + RUNPATH, after the provided shared libraries it names (`needs`) are searched.
+//! What is linked comes from `$ATL_NATIVE_OUT/graph.json` `artifacts` (tools/bp2ninja graph.go), so it is what the converter's own links take: an rlib as a crate (`extern crate <name>;` finds it on the `crate=` search path, its crate closure on `dependency=`) plus its cc libraries as link-driver arguments; a static library as its archive plus the arguments a final link of it takes beyond it; a shared library as `-l` (by path when it is not `lib<name>.so`) + RUNPATH, after the provided shared libraries it names (`needs`) are searched; a binary links nothing.
 //! `rustc-link-lib` lands before std's `-lc`, so a shared module leads DT_NEEDED in the order named (libsigchain must precede libc); rlib link arguments are `rustc-link-arg`, which reach only this package's own links (a dependent package names the modules itself).
 //! The build around it is `xtask native`'s: cargo's linker is the converter's link driver (graph.json `link_driver`; rlib arguments are clang driver arguments such as `-stdlib=libc++`) and the profile's `panic` is `abort`, as the converter's device crates are compiled (a panic strategy mismatch fails the link).
 //! `[package.metadata.atl.aidl]` adds the package's AIDL crate `device/<package>-stubs-rust` (crate `<package>_stubs`), which the converter generates from those types' import closure (xtask packages.rs, bp2ninja aidlcrates.go).
@@ -141,9 +141,10 @@ impl Converter {
                     }
                 }
                 Kind::Shared => {
-                    let name =
-                        shared_name(&a.out).with_context(|| format!("{m}: {}", a.out.display()))?;
-                    lines.push(format!("cargo::rustc-link-search=native={}", dir.display()));
+                    let name = shared_name(&a.out);
+                    if name.is_some() {
+                        lines.push(format!("cargo::rustc-link-search=native={}", dir.display()));
+                    }
                     for need in &a.needs {
                         let p = self
                             .artifact(need)
@@ -161,7 +162,11 @@ impl Converter {
                             lines.push(format!("cargo::rustc-link-search=native={}", d.display()));
                         }
                     }
-                    lines.push(format!("cargo::rustc-link-lib=dylib={name}"));
+                    // `-l` names lib<name>.so only: any other file is linked by its path
+                    lines.push(match name {
+                        Some(name) => format!("cargo::rustc-link-lib=dylib={name}"),
+                        None => format!("cargo::rustc-link-arg={}", a.out.display()),
+                    });
                     // RUNPATH, not RPATH: LD_LIBRARY_PATH still overrides it. Unlike converter device links, which carry none (xtask runpath_gate).
                     lines.push(format!(
                         "cargo::rustc-link-arg=-Wl,--enable-new-dtags,-rpath,{}",
@@ -172,9 +177,8 @@ impl Converter {
                     lines.push(format!("cargo::rustc-link-arg={}", a.out.display()));
                     push_link_args(&mut lines, &a.link);
                 }
-                Kind::Binary => {
-                    bail!("{m}: a binary links into nothing")
-                }
+                // listed to be a goal of every build (a build script takes its argv): links nothing
+                Kind::Binary => {}
                 Kind::Object => {
                     bail!("{m}: a crt object is the guest toolchain's, not a cargo package's")
                 }
@@ -195,13 +199,12 @@ fn push_link_args(lines: &mut Vec<String>, link: &[String]) {
 }
 
 /// `name` of `lib<name>.so`, the only shape `-l` finds.
-fn shared_name(out: &Path) -> Result<&str> {
+fn shared_name(out: &Path) -> Option<&str> {
     out.file_name()
         .and_then(|f| f.to_str())
         .and_then(|f| f.strip_prefix("lib"))
         .and_then(|f| f.strip_suffix(".so"))
         .filter(|n| !n.is_empty())
-        .context("not lib<name>.so: `-l` cannot name it")
 }
 
 /// The suffix of a package's AIDL crate interface (xtask packages.rs `AIDL_SUFFIX`).
@@ -360,8 +363,19 @@ mod tests {
         let conv = fixture(&dir);
         let err = |m: &str| format!("{:#}", conv.link_lines(&[m.into()]).unwrap_err());
         assert!(err("device/libnone").contains("no such artifact"));
-        assert!(err("host/aidl").contains("links into nothing"));
-        assert!(err("device/odd").contains("not lib<name>.so"));
+        let lines = |m: &str| conv.link_lines(&[m.into()]).unwrap();
+        // a binary only adds its rerun line; a shared library `-l` cannot name is linked by path
+        assert_eq!(
+            lines("host/aidl")[1..],
+            ["cargo::rerun-if-changed=/o/host/aidl/aidl"]
+        );
+        assert_eq!(
+            lines("device/odd")[2..],
+            [
+                "cargo::rustc-link-arg=/o/device/odd/odd.so",
+                "cargo::rustc-link-arg=-Wl,--enable-new-dtags,-rpath,/o/device/odd",
+            ]
+        );
         assert!(
             format!("{:#}", Converter::load(&dir.join("nowhere")).unwrap_err())
                 .contains("cargo xtask native")

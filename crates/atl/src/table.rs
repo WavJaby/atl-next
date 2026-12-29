@@ -60,6 +60,8 @@ pub enum Input {
     Installer,
     /// The api-impl dex the installer runs from (`--installer-class-path`).
     InstallerClassPath,
+    /// The dexopt helper (`--artd`), which starts the ART root's `bin/` programs.
+    Artd,
     Launcher,
     ArtRoot,
     /// `<art root>/lib64`: the ART runtime's libraries.
@@ -90,7 +92,7 @@ pub enum Input {
 
 impl Input {
     /// Every input, in the order [`crate::Tree`] lists a missing one.
-    pub const ALL: [Input; 31] = [
+    pub const ALL: [Input; 32] = [
         Input::Atld,
         Input::Binderd,
         Input::Sandbox,
@@ -101,6 +103,7 @@ impl Input {
         Input::Screencap,
         Input::Installer,
         Input::InstallerClassPath,
+        Input::Artd,
         Input::Launcher,
         Input::ArtRoot,
         Input::ArtLibDir,
@@ -163,6 +166,7 @@ impl Input {
             Input::Screencap => "lib/atl/bin/atl-screencap",
             Input::Installer => "lib/atl/bin/atl-installer",
             Input::InstallerClassPath => "lib/atl/api-impl/classes.dex",
+            Input::Artd => "lib/atl/bin/atl-artd",
             Input::Launcher => "lib/atl/bin/atl-app-launcher",
             Input::ArtRoot => "lib/atl/art",
             Input::ArtLibDir => "lib/atl/art/lib64",

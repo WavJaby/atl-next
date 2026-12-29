@@ -59,7 +59,7 @@ func (g *Graph) artifactOf(n *Node) (a artifact, ok bool) {
 	case n.kind == Shared:
 		return artifact{Kind: n.kind.String(), Out: n.out, Cxx: g.compileFlags(n).cxx, Needs: providedNeeds(n)}, n.out != ""
 	case n.kind == Binary:
-		return artifact{Kind: n.kind.String(), Out: n.out}, n.out != ""
+		return artifact{Kind: n.kind.String(), Out: n.out, Cxx: g.compileFlags(n).cxx}, n.out != ""
 	case n.kind == Static && n.mod != nil && g.baseType(n.mod.Type) == "cc_object":
 		return artifact{Kind: "object", Out: g.objectOut(n)}, true
 	case n.kind == Static:

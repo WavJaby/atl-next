@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 atl = { path = "../crates/atl" }
+# the dexopt call the dexopt gate drives (dexopt_gate.rs)
+atld = { path = "../crates/atld" }
 atl-android-paths = { path = "../crates/atl-android-paths" }
 atl-bridgegen = { path = "../crates/atl-bridgegen" }
 atl-broker = { path = "../crates/atl-broker" }
@@ -42,6 +44,8 @@ png.workspace = true
 read-fonts.workspace = true
 roxmltree.workspace = true
 rustix.workspace = true
+# the dexopt gate's break filter (dexopt_gate.rs)
+seccompiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
