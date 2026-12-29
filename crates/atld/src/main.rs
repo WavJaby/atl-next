@@ -399,6 +399,9 @@ struct Args {
     /// Test only: the install compile writes a class loader context no app has, so ART rejects the compiled code (the dexopt gate's break).
     #[arg(long)]
     break_dexopt_context: bool,
+    /// How long one install's compile may take, ms, all APKs together; the default is artd's own limit for one dex2oat (installs wait on one lane).
+    #[arg(long, default_value_t = DEXOPT_LIMIT_MS)]
+    dexopt_limit_ms: u64,
     /// How long, ms, each system process (the services, gralloc, servicemanager, binderd) gets at the run's end between its stop request (SIGTERM; binderd: its admin connection closed) and
     /// SIGKILL: what it takes to write its exit totals (`diag: total`) and end. App processes are SIGKILLed, as AOSP kills them. The C4 config's CLI layer: no TOML layer exists yet.
     #[arg(long, default_value_t = STOP_GRACE_MS)]
@@ -1346,6 +1349,7 @@ struct Installd {
     artd: PathBuf,
     boot_jars: Vec<PathBuf>,
     break_dexopt_context: bool,
+    dexopt_limit: Duration,
     /// every installer run's options (`installer_options`): the desktop adaptation switches, then the VM options + `-Djava.class.path` (the api-impl dex)
     options: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
@@ -1377,8 +1381,7 @@ struct Staged {
     profiles: Vec<dexopt::Pending>,
 }
 
-/// How long one install's compile may take, all APKs together: artd's own limit for one dex2oat (installs wait on one lane).
-const DEXOPT_LIMIT: Duration = Duration::from_secs(570);
+const DEXOPT_LIMIT_MS: u64 = 570_000;
 
 /// One committed package: its uid, whether its code lies in a partition (a system scan) rather than /data/app, and that code dir's Android path.
 #[derive(Clone)]
@@ -1754,7 +1757,7 @@ impl Host {
         }
         if i.break_dexopt_context {
             for apk in &mut plan.apks {
-                apk.context = "PCL[break.apk]".to_owned();
+                apk.context = "DLC[]".to_owned();
             }
         }
         let stage = self
@@ -1786,7 +1789,7 @@ impl Host {
                 &self.broker,
                 &paths,
                 &plan,
-                DEXOPT_LIMIT,
+                i.dexopt_limit,
                 &AtomicBool::new(false),
                 &|note| log(format_args!("install session {session}: {package}: {note}")),
             )
@@ -1885,7 +1888,7 @@ impl Host {
                             dex: p.dex,
                             id: p.id,
                         },
-                        DEXOPT_LIMIT,
+                        self.installd.dexopt_limit,
                         &AtomicBool::new(false),
                     )
                 });
@@ -4751,6 +4754,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             artd: a.artd.clone(),
             boot_jars: a.boot_jars.clone(),
             break_dexopt_context: a.break_dexopt_context,
+            dexopt_limit: Duration::from_millis(a.dexopt_limit_ms),
             options: installer_options(&a.boot_jars, &a.installer_class_path, a.partial_multi_arch),
             // ART's environment with the property area at bionic's default path, where the profile mounts it (as the app profile does)
             env: installer_env,

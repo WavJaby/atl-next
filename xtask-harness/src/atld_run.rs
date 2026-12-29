@@ -681,6 +681,8 @@ pub struct Runtime {
     /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default (atld's own default, auto, would inject without a host sensor).
     tilt_keys: TiltKeys,
     tilt_args: Vec<String>,
+    /// A gate's own further atld arguments ([`Runtime::with_atld_args`]).
+    atld_args: Vec<String>,
     /// atld `--landlock`; `required` (atld's default) unless a run asks.
     landlock: atl_broker::Landlock,
     /// atld `--mouse-touch`: the left button is one finger. Off unless a run asks: a gate asserts exact AOSP input by default.
@@ -1399,6 +1401,7 @@ impl Runtime {
             omitted_services: Vec::new(),
             tilt_keys: TiltKeys::Off,
             tilt_args: Vec::new(),
+            atld_args: Vec::new(),
             landlock: atl_broker::Landlock::Required,
             mouse_touch: false,
             esc_back: false,
@@ -1665,6 +1668,24 @@ impl Runtime {
         self.platform_files.retain(|(_, a)| a != at);
         self.platform_files.push((host, at.to_owned()));
         self
+    }
+
+    /// `args` on atld's command line too.
+    pub fn with_atld_args(mut self, args: &[&str]) -> Self {
+        self.atld_args = args.iter().map(|a| (*a).to_owned()).collect();
+        self
+    }
+
+    /// The run's build.prop (`--build-prop`) with `line` added, written into `dir`: a property the gate sets for the whole system.
+    pub fn with_build_prop_line(mut self, dir: &Path, line: &str) -> Result<Self> {
+        let given = self.install.path(Input::BuildProp)?;
+        let text = std::fs::read_to_string(given)
+            .with_context(|| format!("reading {}", given.display()))?;
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("build.prop");
+        std::fs::write(&path, format!("{text}\n{line}\n"))?;
+        self.install.set(Input::BuildProp, path);
+        Ok(self)
     }
 
     /// Places a gate's fixture file `host` at `at` (a /system or /vendor path) in every app sandbox.
@@ -2722,6 +2743,7 @@ impl Runtime {
         session.launch.clone_from(&run.launch);
         cmd.args(atl::atld_argv(&tree, &session)?);
         cmd.args(&self.tilt_args);
+        cmd.args(&self.atld_args);
         if !self.sensor_service {
             cmd.arg("--no-sensor-service");
         }
