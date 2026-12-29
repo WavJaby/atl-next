@@ -25,7 +25,7 @@ const FOCUS_LOST: &str = "atl-platform-ui: focus false";
 const FOCUS_GAINED: &str = "atl-platform-ui: focus true";
 /// The composer's usage line (atl-composer overlay.rs `record_usage`): one per answered ask while the overlay is visible.
 const USAGE_LINE: &str = "diag: overlay usage ";
-/// The peer app: the fixture under this package, another uid. Its RAM is in the `all` scope and not in `app`.
+/// The peer app: the fixture under this package, another uid. Its RAM is in the `background` scope and not in `app`.
 pub(super) const PEER: &str = "com.example.atloverlay.peer";
 /// The watch cap: the peer's start (install, launch: ~10 s on WSL), its readings, the clear chord.
 pub(super) const WINDOW_MS: u64 = 60_000;
@@ -48,12 +48,12 @@ enum GpuUse {
     Refused,
 }
 
-/// One usage line: the `app`, `atld` and `all` scopes.
+/// One usage line: the `app`, `atl` and `background` scopes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Reading {
     app: Scope,
-    atld: Scope,
-    all: Scope,
+    atl: Scope,
+    background: Scope,
 }
 
 /// The usage lines of `log`, in order; None for a line whose numbers do not parse (a `-` CPU rate, a missing scope).
@@ -66,11 +66,11 @@ fn readings(log: &str) -> Vec<Option<Reading>> {
 
 fn reading(line: &str) -> Option<Reading> {
     let mut parts = line.split(" | ");
-    let (app, atld, all) = (parts.next()?, parts.next()?, parts.next()?);
+    let (app, atl, background) = (parts.next()?, parts.next()?, parts.next()?);
     Some(Reading {
         app: scope(app)?,
-        atld: scope(atld)?,
-        all: scope(all)?,
+        atl: scope(atl)?,
+        background: scope(background)?,
     })
 }
 
@@ -102,12 +102,8 @@ fn scope(part: &str) -> Option<Scope> {
     })
 }
 
-/// `a < b` where both are known (a waiting rate is not compared).
-fn below(a: Option<f64>, b: Option<f64>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if a < b)
-}
-
-/// Every reading has `all` at least `app` and `atld`, in CPU and in RAM (the scopes are nested: `all` is atld's cgroup subtree); at least one reading has a CPU rate.
+/// Every reading parses; `atl` holds atld's own process, so its RAM is above 0 in every reading; at least one reading has an `atl` CPU rate (the cgroup `cpu` is on: without it every scope's CPU is n/a).
+/// The three scopes partition the run, so none is nested in another; the partition itself is judged by the atl-services-types `usage` unit tests, the log holds three numbers per scope.
 /// The app's GPU: at least one rate, unless every reading says `nofd` (a host without DRM fdinfo, WSL's /dev/dxg).
 fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
     if rs.is_empty() {
@@ -117,15 +113,14 @@ fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
         let Some(r) = r else {
             return Err(format!("usage line {i} has a malformed number"));
         };
-        if below(r.all.cpu, r.app.cpu) || below(r.all.cpu, r.atld.cpu) {
-            return Err(format!("usage line {i}: all cpu below app or atld: {r:?}"));
-        }
-        if r.all.ram < r.app.ram || r.all.ram < r.atld.ram {
-            return Err(format!("usage line {i}: all RAM below app or atld: {r:?}"));
+        if r.atl.ram <= 0 {
+            return Err(format!(
+                "usage line {i}: atl RAM is 0 (atld's own process is in it): {r:?}"
+            ));
         }
     }
-    if !rs.iter().flatten().any(|r| r.all.cpu.is_some()) {
-        return Err("no usage line has a CPU rate yet".to_owned());
+    if !rs.iter().flatten().any(|r| r.atl.cpu.is_some()) {
+        return Err("no usage line has an atl CPU rate yet".to_owned());
     }
     let app_gpu: Vec<GpuUse> = rs.iter().flatten().map(|r| r.app.gpu).collect();
     let no_fd = app_gpu.iter().all(|g| *g == GpuUse::NoFd);
@@ -142,27 +137,26 @@ fn scopes_hold(rs: &[Option<Reading>]) -> Result<String, String> {
         format!("rate in {rated} readings")
     };
     Ok(format!(
-        "{} readings: all >= app and atld, CPU and RAM; app GPU {gpu}",
+        "{} readings: atl RAM above 0 and an atl CPU rate; app GPU {gpu}",
         rs.len()
     ))
 }
 
-/// From the first reading (before the peer) to the last (overlay still up): the RAM in `all` and not in `app` rises by at least half the app's own. The peer is the same app, so its footprint is comparable;
+/// From the first reading (before the peer) to the last (overlay still up): the RAM in `background` rises by at least half the app's own. The peer is the same app, so its footprint is comparable;
 /// the run's own drift is far below that, so a peer that never started fails, and so does one counted into `app`.
 fn peer_scope(rs: &[Option<Reading>]) -> Result<String, String> {
     let (Some(Some(first)), Some(Some(last))) = (rs.first(), rs.last()) else {
         return Err("no readings around the peer's start".to_owned());
     };
-    let outside = |r: &Reading| r.all.ram - r.app.ram;
-    let rise = outside(last) - outside(first);
+    let rise = last.background.ram - first.background.ram;
     let floor = first.app.ram / 2;
     if rise < floor {
         return Err(format!(
-            "RAM outside app rose {rise} MiB after the peer started, under {floor} MiB (half the app's)"
+            "background RAM rose {rise} MiB after the peer started, under {floor} MiB (half the app's)"
         ));
     }
     Ok(format!(
-        "RAM outside app +{rise} MiB after the peer started (floor {floor} MiB)"
+        "background RAM +{rise} MiB after the peer started (floor {floor} MiB)"
     ))
 }
 
@@ -296,7 +290,7 @@ fn chord(proxy: &Proxy) -> Result<(), Miss> {
     Ok(())
 }
 
-/// The sub-gates `overlay` (the first chord painted, the second cleared, in that order; the app saw Right Shift and no F12), `scopes` (`all` >= `app` and `atld`) and `peer` (the second app's RAM lands in `all`, not `app`).
+/// The sub-gates `overlay` (the first chord painted, the second cleared, in that order; the app saw Right Shift and no F12), `scopes` (atl holds atld's RAM and a CPU rate) and `peer` (the second app's RAM lands in `background`, not `app`).
 pub(super) fn checks(app: &str) -> Vec<Sub> {
     let verdict = match (app.find(PAINTED_LINE), app.find(CLEARED_LINE)) {
         (None, _) => Err("no `first painted overlay` in the app log".to_owned()),
@@ -341,15 +335,15 @@ mod tests {
         assert!(v[0].1.is_err(), "{:?}", v[0].1);
     }
 
-    /// One usage line: app and atld fixed, `all` RAM as given; no DRM fdinfo (`nofd`) unless `app_gpu` says.
-    fn usage_with(app_gpu: &str, app_ram: i64, all_ram: i64) -> String {
+    /// One usage line: app and atl fixed, `background` RAM as given; no DRM fdinfo (`nofd`) unless `app_gpu` says.
+    fn usage_with(app_gpu: &str, app_ram: i64, background_ram: i64) -> String {
         format!(
-            "diag: overlay usage app cpu=0.010 ram={app_ram} gpu={app_gpu} | atld cpu=0.020 ram=50 gpu=nofd | all cpu=0.500 ram={all_ram} gpu=nofd\n"
+            "diag: overlay usage app cpu=0.010 ram={app_ram} gpu={app_gpu} | atl cpu=0.020 ram=50 gpu=nofd | background cpu=0.500 ram={background_ram} gpu=nofd\n"
         )
     }
 
-    fn usage(app_ram: i64, all_ram: i64) -> String {
-        usage_with("nofd", app_ram, all_ram)
+    fn usage(app_ram: i64, background_ram: i64) -> String {
+        usage_with("nofd", app_ram, background_ram)
     }
 
     /// The app's GPU token decides: a rate passes; `noengines` on a host that reads DRM fdinfo fails; `nofd` everywhere passes (WSL).
@@ -382,21 +376,34 @@ mod tests {
     }
 
     #[test]
-    fn scopes_pass_when_all_holds() {
+    fn scopes_pass_with_atl_ram_and_cpu() {
         let v = checks(&format!("{}{}", usage(100, 200), usage(101, 310)));
         assert!(v[1].1.is_ok(), "{:?}", v[1].1);
     }
 
+    /// atl holds atld's own process: a line with no atl RAM fails, whatever the other scopes say.
     #[test]
-    fn all_below_app_fails_the_scopes_check() {
-        let v = checks(&format!("{}{}", usage(100, 200), usage(100, 90)));
+    fn an_empty_atl_fails_the_scopes_check() {
+        let v = checks(&format!(
+            "{}diag: overlay usage app cpu=0.010 ram=100 gpu=nofd | atl cpu=0.020 ram=0 gpu=nofd | background cpu=0.500 ram=200 gpu=nofd\n",
+            usage(100, 200)
+        ));
+        assert!(v[1].1.is_err(), "{:?}", v[1].1);
+    }
+
+    /// Without any atl CPU rate the cgroup `cpu` is off on this host: the scopes check says so.
+    #[test]
+    fn no_atl_cpu_rate_fails_the_scopes_check() {
+        let v = checks(
+            "diag: overlay usage app cpu=- ram=100 gpu=nofd | atl cpu=- ram=50 gpu=nofd | background cpu=- ram=200 gpu=nofd\n",
+        );
         assert!(v[1].1.is_err(), "{:?}", v[1].1);
     }
 
     #[test]
     fn unreadable_usage_line_fails_the_scopes_check() {
         let v = checks(&format!(
-            "{}diag: overlay usage app cpu=x ram=100 gpu=nofd | atld cpu=0.020 ram=50 gpu=nofd | all cpu=0.500 ram=200 gpu=nofd\n",
+            "{}diag: overlay usage app cpu=x ram=100 gpu=nofd | atl cpu=0.020 ram=50 gpu=nofd | background cpu=0.500 ram=200 gpu=nofd\n",
             usage(100, 200)
         ));
         assert!(v[1].1.is_err(), "{:?}", v[1].1);
@@ -405,7 +412,7 @@ mod tests {
     #[test]
     fn waiting_rate_is_not_a_failure() {
         let v = checks(&format!(
-            "diag: overlay usage app cpu=- ram=100 gpu=- | atld cpu=- ram=50 gpu=nofd | all cpu=- ram=200 gpu=nofd\n{}",
+            "diag: overlay usage app cpu=- ram=100 gpu=- | atl cpu=- ram=50 gpu=nofd | background cpu=- ram=200 gpu=nofd\n{}",
             usage_with("3.000", 100, 310)
         ));
         assert!(v[1].1.is_ok(), "{:?}", v[1].1);
@@ -419,14 +426,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_rise_in_all_passes() {
+    fn peer_rise_in_background_passes() {
         let v = checks(&format!("{}{}", usage(100, 200), usage(101, 310)));
         assert!(v[2].1.is_ok(), "{:?}", v[2].1);
     }
 
+    /// The peer's RAM counted into `app`: app rises by 190 MiB, background stays flat, so the peer check fails.
     #[test]
     fn peer_rise_in_app_fails() {
-        let v = checks(&format!("{}{}", usage(100, 200), usage(290, 310)));
+        let v = checks(&format!("{}{}", usage(100, 200), usage(290, 200)));
         assert!(v[2].1.is_err(), "{:?}", v[2].1);
     }
 

@@ -12,7 +12,6 @@ use atl_services_types::usage::{
     self, Baselines, Leaf, Measured, Process, Report, Snapshot, parse_fdinfo, parse_pss,
     parse_usage_usec,
 };
-use rustix::time::{ClockId, clock_gettime};
 
 /// Readings closer than this are one (the overlays ask once a second each).
 const MIN_PERIOD: Duration = Duration::from_millis(900);
@@ -20,26 +19,45 @@ const MIN_PERIOD: Duration = Duration::from_millis(900);
 const STALE: Duration = Duration::from_secs(3);
 /// A process's full reading (PSS, which walks the page tables, and every fdinfo entry) is repeated after this long; between, its PSS is kept and only its known DRM fds are read.
 const RAM_PERIOD: Duration = Duration::from_secs(5);
-/// Each app process's cgroup leaf and package, now.
-pub(crate) type Apps = Box<dyn Fn() -> BTreeMap<PathBuf, String> + Send>;
+/// Who a cgroup leaf belongs to: an app's package, or ATL's own services (atld's `host` leaf, the system process's leaf). A leaf in neither is no member's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Owner {
+    App(String),
+    Atl,
+}
+
+/// Each cgroup leaf and its owner, now: the app processes' leaves (one per process, gone at its exit) and the ATL leaves that are not `host`.
+pub(crate) type Apps = Box<dyn Fn() -> BTreeMap<PathBuf, Owner> + Send>;
 
 type Latest = Arc<Mutex<Option<(Instant, Measured)>>>;
 
 pub(crate) struct Meter {
     ask: mpsc::SyncSender<()>,
     latest: Latest,
+    /// Why the cgroup `cpu` controller is off (every CPU rate n/a with this reason); None when it is on.
+    cpu_off: Option<String>,
 }
 
 impl Meter {
-    /// `run`: the cgroup that holds the whole run, atld's own leaf beside the apps' (atl_platform_host cgroup_scope `AppCgroups::dir`; not atld's own cgroup, which holds no app once `cpu` is on).
-    pub(crate) fn new(apps: Apps, run: PathBuf) -> std::io::Result<Self> {
+    /// `run`: the cgroup that holds the whole run (atl_platform_host cgroup_scope `AppCgroups::dir`; not atld's own cgroup, which holds no app once `cpu` is on);
+    /// `host`: atld's own leaf in it, which is ATL's (`AppCgroups::host_dir`).
+    pub(crate) fn new(
+        apps: Apps,
+        run: PathBuf,
+        host: PathBuf,
+        cpu_off: Option<String>,
+    ) -> std::io::Result<Self> {
         let (ask, asks) = mpsc::sync_channel::<()>(1);
         let latest = Latest::default();
         let out = Arc::clone(&latest);
         std::thread::Builder::new()
             .name("usage".into())
-            .spawn(move || read_on_ask(&asks, &apps, &run, &out))?;
-        Ok(Self { ask, latest })
+            .spawn(move || read_on_ask(&asks, &apps, &run, &host, &out))?;
+        Ok(Self {
+            ask,
+            latest,
+            cpu_off,
+        })
     }
 
     /// Asks for a reading and answers the last one as app `package` sees it; None before the first, or when the last is stale.
@@ -50,11 +68,14 @@ impl Meter {
         latest
             .as_ref()
             .filter(|(at, _)| at.elapsed() < STALE)
-            .map(|(_, m)| m.report(package))
+            .map(|(_, m)| Report {
+                cpu_off: self.cpu_off.clone(),
+                ..m.report(package)
+            })
     }
 }
 
-fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, run: &Path, out: &Latest) {
+fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, run: &Path, host: &Path, out: &Latest) {
     let mut base = Baselines::new();
     let mut seen = BTreeMap::new();
     let mut last: Option<Instant> = None;
@@ -68,7 +89,9 @@ fn read_on_ask(asks: &mpsc::Receiver<()>, apps: &Apps, run: &Path, out: &Latest)
             seen.clear();
         }
         let started = Instant::now();
-        let (snapshot, cost) = read(run, &apps(), &mut seen);
+        let mut owners = apps();
+        owners.insert(host.to_path_buf(), Owner::Atl);
+        let (snapshot, cost) = read(run, &owners, &mut seen);
         let (measured, next) = usage::advance(&base, &snapshot);
         base = next;
         last = Some(snapshot.at);
@@ -208,35 +231,41 @@ fn process_reading(
     Some((pss, drm.into_iter().map(|(_, text)| text).collect()))
 }
 
-/// The run below cgroup `dir`. A process or leaf that ends during the reading is left out. `seen`: each pid's cache (see [`Seen`]).
+/// The run below cgroup `dir`. A process or leaf that ends during the reading is left out. `owners`: each leaf's owner (see [`Owner`]); `seen`: each pid's cache (see [`Seen`]).
+/// The cgroup counters (the run's total, each leaf's `usage_usec`) are read first in one block, no PSS walk inside it: the block's span is their skew (usage::Snapshot::span).
 fn read(
     dir: &Path,
-    apps: &BTreeMap<PathBuf, String>,
+    owners: &BTreeMap<PathBuf, Owner>,
     seen: &mut BTreeMap<u32, Seen>,
 ) -> (Snapshot, Cost) {
     let at = Instant::now();
-    let atld_pid = std::process::id();
-    // atld's CPU and the run's total, read together on the scheduler clock: `all` >= `atld` then holds (the stat file's ticks are 10 ms steps, and the loop below takes time)
-    let atld_cpu = clock_gettime(ClockId::ProcessCPUTime);
-    let atld_cpu_ns = u64::try_from(atld_cpu.tv_sec)
-        .ok()
-        .zip(u64::try_from(atld_cpu.tv_nsec).ok())
-        .map(|(s, ns)| s * 1_000_000_000 + ns);
+    let block = Instant::now();
     let total_usec = usage_usec(dir);
-    let mut cost = Cost::default();
     let mut dirs = Vec::new();
     subtree(dir, &mut dirs);
     let mut leaves = Vec::new();
-    let mut processes = Vec::new();
-    for group in dirs {
-        let app = apps.get(&group);
-        if let (Some(app), Some(usage_usec)) = (app, usage_usec(&group)) {
-            leaves.push(Leaf {
+    let mut atl_usec: Option<u64> = None;
+    for group in &dirs {
+        let (Some(owner), Some(usage_usec)) = (owners.get(group), usage_usec(group)) else {
+            continue;
+        };
+        match owner {
+            Owner::App(app) => leaves.push(Leaf {
                 dir: group.display().to_string(),
                 app: app.clone(),
                 usage_usec,
-            });
+            }),
+            Owner::Atl => *atl_usec.get_or_insert(0) += usage_usec,
         }
+    }
+    let span = block.elapsed();
+    let mut cost = Cost::default();
+    let mut processes = Vec::new();
+    for group in &dirs {
+        let app = match owners.get(group) {
+            Some(Owner::App(app)) => Some(app.clone()),
+            _ => None,
+        };
         let procs = fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
         for pid in procs.lines().filter_map(|l| l.parse::<u32>().ok()) {
             let Some((ram, drm)) = process_reading(Path::new("/proc"), pid, seen, at, &mut cost)
@@ -245,7 +274,7 @@ fn read(
             };
             processes.push(Process {
                 pid,
-                app: app.cloned(),
+                app: app.clone(),
                 ram,
                 drm,
             });
@@ -254,10 +283,10 @@ fn read(
     seen.retain(|pid, _| processes.iter().any(|p| p.pid == *pid));
     let snapshot = Snapshot {
         at,
-        atld_pid,
         cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
-        atld_cpu_ns,
+        atl_usec,
         total_usec,
+        span,
         leaves,
         processes,
     };

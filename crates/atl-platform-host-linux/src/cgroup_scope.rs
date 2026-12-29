@@ -55,6 +55,13 @@ pub struct AppCgroups {
     pub cpu: Result<(), String>,
 }
 
+impl AppCgroups {
+    /// atld's own leaf in [`Self::dir`] (`cpu` on): atld, its helpers and every process no app owns.
+    pub fn host_dir(&self) -> PathBuf {
+        self.dir.join(HOST_LEAF)
+    }
+}
+
 /// This process's cgroup v2 dir under the mount.
 pub fn own_dir() -> io::Result<PathBuf> {
     Ok(Path::new(CGROUP_ROOT).join(own_cgroup()?.trim_start_matches('/')))

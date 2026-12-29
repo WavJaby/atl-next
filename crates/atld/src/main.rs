@@ -2329,22 +2329,34 @@ fn property_area(
     Ok(props)
 }
 
-/// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
-/// Each live app process's cgroup leaf and package, for the usage reader.
+/// The system uid's process named [`SYSTEM_PROCESS`]: system_server's own process on AOSP (app_context's `system_server` domain).
+fn is_system_server(uid: u32, name: &str) -> bool {
+    atl_services_types::permission::app_id(uid) == AID_SYSTEM && name == SYSTEM_PROCESS
+}
+
+/// Each live app process's cgroup leaf and owner, for the usage reader: the system process's leaf is ATL's.
 fn usage_apps(processes: &Arc<Processes<AppRecord>>) -> usage::Apps {
     let processes = Arc::clone(processes);
     Box::new(move || {
-        let mut apps = BTreeMap::new();
+        let mut owners = BTreeMap::new();
         processes.each(|_, _, app| {
-            apps.insert(app.process.group.dir().to_owned(), app.package.clone());
+            let owner = if app.system_server {
+                usage::Owner::Atl
+            } else {
+                usage::Owner::App(app.package.clone())
+            };
+            owners.insert(app.process.group.dir().to_owned(), owner);
         });
-        apps
+        owners
     })
 }
 
+/// A live app process: the zygote's child and its desktop contexts, held until its exit message ([`Host::app_ended`]).
 struct AppRecord {
     process: AppProcess,
     package: String,
+    /// The system uid's process named [`SYSTEM_PROCESS`]: system_server's own process (see [`Host::app_context`]), ATL's services in the usage scopes.
+    system_server: bool,
     _held: Held,
 }
 
@@ -2647,7 +2659,7 @@ impl Host {
         privileged: bool,
     ) -> Result<String> {
         match atl_services_types::permission::app_id(uid) {
-            AID_SYSTEM if name == SYSTEM_PROCESS => {
+            AID_SYSTEM if is_system_server(uid, name) => {
                 Ok(atl_sepolicy::domains::SYSTEM_SERVER.to_owned())
             }
             AID_SYSTEM => Ok(atl_sepolicy::domains::SYSTEM_APP.to_owned()),
@@ -3032,6 +3044,7 @@ impl Host {
             stderr,
         };
         // the registry is held across the fork: the exit message of a child that dies at once finds its record
+        let system_server = is_system_server(req.uid, name);
         let pid = self.processes.start(&req.package, || {
             let process = self.broker.spawn_app(&self.zygote, app)?;
             anyhow::Ok((
@@ -3039,6 +3052,7 @@ impl Host {
                 AppRecord {
                     process,
                     package: req.package.clone(),
+                    system_server,
                     _held: held,
                 },
             ))
@@ -4688,7 +4702,12 @@ fn run(a: &Args) -> Result<ExitCode> {
         runtime
     };
     let processes = Arc::new(Processes::default());
-    let meter = usage::Meter::new(usage_apps(&processes), cgroups.dir.clone())?;
+    let meter = usage::Meter::new(
+        usage_apps(&processes),
+        cgroups.dir.clone(),
+        cgroups.host_dir(),
+        cgroups.cpu.as_ref().err().cloned(),
+    )?;
     let host = Arc::new(Host {
         cgroups,
         seapp: load_seapp(&placed)?,

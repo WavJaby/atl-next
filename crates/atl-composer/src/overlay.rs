@@ -117,7 +117,7 @@ pub struct Usage {
     since: Option<Instant>,
 }
 
-/// One row per scope (atl-services-types `usage`): the asking app, atld, the whole run. A `n/a` names its reason.
+/// One row per scope (atl-services-types `usage`): the asking app, ATL's own services, the other apps. A `n/a` names its reason; with the cgroup `cpu` off every CPU rate is n/a with that reason.
 fn usage_rows(usage: &Usage, now: Instant) -> Vec<OverlayRow> {
     let stale = usage
         .since
@@ -127,23 +127,27 @@ fn usage_rows(usage: &Usage, now: Instant) -> Vec<OverlayRow> {
         None | Some(Ok(None)) => WAITING.to_owned(),
         Some(Err(e)) => format!("n/a ({e})"),
         Some(Ok(Some(r))) => {
+            let off = r.cpu_off.as_deref();
             return vec![
-                row("app", scope_text(&r.app, r.cores)),
-                row("atld", scope_text(&r.atld, r.cores)),
-                row("all", scope_text(&r.all, r.cores)),
+                row("app", scope_text(&r.app, r.cores, off)),
+                row("atl", scope_text(&r.atl, r.cores, off)),
+                row("background", scope_text(&r.background, r.cores, off)),
             ];
         }
     };
     vec![row("usage", why)]
 }
 
-/// `cpu 1.1/4 cores | 803 MiB | vram 210 MiB | gfx 40%`: cores in use of the machine's, two digits below 0.1.
-fn scope_text(s: &Scope, cores: u32) -> String {
-    let cpu = match s.cpu {
-        Rate::Pct(p) if p > 0.0 && p < 10.0 => format!("cpu {:.2}/{cores} cores", p / 100.0),
-        Rate::Pct(p) => format!("cpu {:.1}/{cores} cores", p / 100.0),
-        Rate::Waiting => "cpu ...".to_owned(),
-        Rate::Refused => format!("cpu {REFUSED}"),
+/// `cpu 1.1/4 cores | 803 MiB | vram 210 MiB | gfx 40%`: cores in use of the machine's, two digits below 0.1. `cpu_off`: the reason the cgroup CPU counters are off, shown instead of a rate.
+fn scope_text(s: &Scope, cores: u32, cpu_off: Option<&str>) -> String {
+    let cpu = match (cpu_off, s.cpu) {
+        (Some(why), _) => format!("cpu n/a ({why})"),
+        (None, Rate::Pct(p)) if p > 0.0 && p < 10.0 => {
+            format!("cpu {:.2}/{cores} cores", p / 100.0)
+        }
+        (None, Rate::Pct(p)) => format!("cpu {:.1}/{cores} cores", p / 100.0),
+        (None, Rate::Waiting) => "cpu ...".to_owned(),
+        (None, Rate::Refused) => format!("cpu {REFUSED}"),
     };
     let vram = match (s.vram_bytes, &s.gpu) {
         (Some(bytes), _) => format!("vram {} MiB", bytes >> 20),
@@ -515,10 +519,10 @@ impl Overlay {
     pub fn record_usage(&mut self, answer: Result<Option<Report>, String>, at: Instant) {
         if let Ok(Some(r)) = &answer {
             tracing::info!(
-                "diag: overlay usage app {} | atld {} | all {}",
+                "diag: overlay usage app {} | atl {} | background {}",
                 scope_log(&r.app),
-                scope_log(&r.atld),
-                scope_log(&r.all)
+                scope_log(&r.atl),
+                scope_log(&r.background)
             );
         }
         self.usage = Usage {
@@ -776,13 +780,14 @@ mod tests {
         let report = Report {
             cores: 4,
             app: scope(Rate::Pct(112.0), 803, Some(210), gpu),
-            atld: scope(Rate::Pct(5.0), 30, None, Gpu::NoFd),
-            all: scope(
+            atl: scope(Rate::Pct(5.0), 30, None, Gpu::NoFd),
+            background: scope(
                 Rate::Waiting,
                 1500,
                 None,
                 engines(&[("gfx", Rate::Pct(0.0))]),
             ),
+            cpu_off: None,
         };
         let rows = usage_rows(&answered(Ok(Some(report)), now), now);
         assert_eq!(
@@ -790,20 +795,42 @@ mod tests {
             "cpu 1.1/4 cores | 803 MiB | vram 210 MiB | gfx 40%"
         );
         assert_eq!(
-            text(&rows, "atld"),
+            text(&rows, "atl"),
             "cpu 0.05/4 cores | 30 MiB | vram n/a | gpu n/a (no GPU device open)"
         );
         assert_eq!(
-            text(&rows, "all"),
+            text(&rows, "background"),
             "cpu ... | 1500 MiB | vram n/a (no VRAM region) | gpu idle"
         );
+    }
+
+    /// With the cgroup `cpu` off every scope's CPU reads n/a with the reason, RAM and GPU stay numbers.
+    #[test]
+    fn cpu_off_names_its_reason_in_every_scope() {
+        let now = Instant::now();
+        let report = Report {
+            cores: 4,
+            app: scope(Rate::Waiting, 803, None, Gpu::NoFd),
+            atl: scope(Rate::Refused, 30, None, Gpu::NoFd),
+            background: scope(Rate::Refused, 1500, None, Gpu::NoFd),
+            cpu_off: Some("cpu is not delegated".to_owned()),
+        };
+        let rows = usage_rows(&answered(Ok(Some(report)), now), now);
+        for label in ["app", "atl", "background"] {
+            assert!(
+                text(&rows, label).starts_with("cpu n/a (cpu is not delegated) | "),
+                "{label}: {}",
+                text(&rows, label)
+            );
+        }
+        assert!(text(&rows, "atl").contains(" | 30 MiB | "));
     }
 
     /// A refused counter reads `n/a`, never 0%.
     #[test]
     fn a_refused_counter_is_not_a_number() {
         let s = scope(Rate::Refused, 1, None, engines(&[("gfx", Rate::Refused)]));
-        let line = scope_text(&s, 4);
+        let line = scope_text(&s, 4, None);
         assert!(line.starts_with("cpu n/a (counter went back)"), "{line}");
         assert!(line.ends_with("gpu n/a (counter went back)"), "{line}");
     }
