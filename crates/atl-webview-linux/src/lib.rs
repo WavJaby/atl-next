@@ -402,8 +402,25 @@ impl Events {
     }
 }
 
+/// WebKit's own errors, and the GLib ones its network process passes through unwrapped: a failed lookup is GResolver's, a failed connection GIO's (WebKitGTK 2.54).
+/// Kinds as Chromium's AwWebResourceError.convertToWebviewError sorts its net errors (an unreachable address is a failed lookup there).
 fn load_error(e: &glib::Error) -> LoadError {
+    use webkit6::gio::{IOErrorEnum, ResolverError};
     use webkit6::{NetworkError, PolicyError};
+    if e.is::<ResolverError>() {
+        return LoadError::HostLookup;
+    }
+    match e.kind::<IOErrorEnum>() {
+        Some(IOErrorEnum::HostUnreachable | IOErrorEnum::NetworkUnreachable) => {
+            return LoadError::HostLookup;
+        }
+        Some(IOErrorEnum::TimedOut) => return LoadError::Timeout,
+        // BrokenPipe is also GIO's "connection closed": a reset
+        Some(
+            IOErrorEnum::ConnectionRefused | IOErrorEnum::BrokenPipe | IOErrorEnum::NotConnected,
+        ) => return LoadError::Network,
+        _ => {}
+    }
     if e.matches(NetworkError::Cancelled)
         || e.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
     {
@@ -1480,6 +1497,25 @@ unsafe extern "C" fn cookies_policy(policy: CookiePolicy) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The domains WebKitGTK 2.54 gave an unknown name (G_RESOLVER_ERROR_NOT_FOUND) and a port nobody has (G_IO_ERROR_CONNECTION_REFUSED), with the other network errors of the same two domains.
+    #[test]
+    fn glib_network_errors_have_their_kind() {
+        use webkit6::gio::{IOErrorEnum, ResolverError};
+        let io = |code| load_error(&glib::Error::new::<IOErrorEnum>(code, ""));
+        for code in [ResolverError::NotFound, ResolverError::TemporaryFailure] {
+            assert_eq!(
+                load_error(&glib::Error::new::<ResolverError>(code, "")),
+                LoadError::HostLookup
+            );
+        }
+        assert_eq!(io(IOErrorEnum::HostUnreachable), LoadError::HostLookup);
+        assert_eq!(io(IOErrorEnum::NetworkUnreachable), LoadError::HostLookup);
+        assert_eq!(io(IOErrorEnum::TimedOut), LoadError::Timeout);
+        assert_eq!(io(IOErrorEnum::ConnectionRefused), LoadError::Network);
+        assert_eq!(io(IOErrorEnum::BrokenPipe), LoadError::Network);
+        assert_eq!(io(IOErrorEnum::PermissionDenied), LoadError::Other);
+    }
 
     /// RFC 3986 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ), case-insensitive.
     #[test]

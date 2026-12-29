@@ -148,6 +148,18 @@ fn method(env: Env, obj: Obj, name: &CStr, sig: &CStr) -> Mid {
     m
 }
 
+/// The WebViewClient.ERROR_* (WebViewClient.java) of a failed load.
+fn error_code(kind: LoadError) -> i32 {
+    match kind {
+        LoadError::HostLookup => -2,                   // ERROR_HOST_LOOKUP
+        LoadError::Network => -6,                      // ERROR_CONNECT
+        LoadError::Timeout => -8,                      // ERROR_TIMEOUT
+        LoadError::UnsupportedScheme => -10,           // ERROR_UNSUPPORTED_SCHEME
+        LoadError::NotFound => -14,                    // ERROR_FILE_NOT_FOUND
+        LoadError::Cancelled | LoadError::Other => -1, // ERROR_UNKNOWN
+    }
+}
+
 fn call_void(env: Env, obj: Obj, name: &CStr, sig: &CStr, args: &[jvalue]) {
     let m = method(env, obj, name, sig);
     if !m.is_null() {
@@ -1059,13 +1071,7 @@ fn on_event(shared: &Shared, ev: WebEvent) {
             ..
         } => {}
         WebEvent::LoadFailed { uri, message, kind } if !client.is_null() => {
-            // WebViewClient.ERROR_* (WebViewClient.java)
-            let code = match kind {
-                LoadError::NotFound => -14,          // ERROR_FILE_NOT_FOUND
-                LoadError::Network => -6,            // ERROR_CONNECT
-                LoadError::UnsupportedScheme => -10, // ERROR_UNSUPPORTED_SCHEME
-                _ => -1,                             // ERROR_UNKNOWN
-            };
+            let code = error_code(kind);
             // the main frame's load (the engine reports no subframe failure); WebViewClient's default forwards it to the deprecated (code, description, url) overload for the main frame
             let request = new_request(
                 env,
@@ -3189,7 +3195,22 @@ text_get!(
 
 #[cfg(test)]
 mod tests {
-    use super::Mirror;
+    use super::{LoadError, Mirror, error_code};
+
+    /// Each kind crosses the module's ABI as its number and reaches the app as WebViewClient's code.
+    #[test]
+    fn a_load_error_reaches_the_app_as_its_code() {
+        for (kind, code) in [
+            (LoadError::HostLookup, -2),
+            (LoadError::Network, -6),
+            (LoadError::Timeout, -8),
+            (LoadError::UnsupportedScheme, -10),
+            (LoadError::NotFound, -14),
+            (LoadError::Other, -1),
+        ] {
+            assert_eq!(error_code(LoadError::of(kind as u32)), code, "{kind:?}");
+        }
+    }
 
     /// WebView.canGoBackOrForward(steps): "whether the page can go back or forward in the history by the given number of steps" -- an entry exists that far (negative = back).
     #[test]

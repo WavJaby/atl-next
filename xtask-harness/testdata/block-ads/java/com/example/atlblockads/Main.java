@@ -21,7 +21,6 @@ public class Main extends Activity {
     /** Listed by the gate's list, and `localhost`, which the host's own file names. */
     static final String[] NAMES = {"ad.atl-gate.test", "localhost"};
 
-    private WebView web;
     private int next;
 
     static native String resolve(String name);
@@ -30,18 +29,6 @@ public class Main extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         System.loadLibrary("atlresolve");
-        web = new WebView(this);
-        web.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError e) {
-                if (request.isForMainFrame() && next < NAMES.length && request.getUrl().getHost().equals(NAMES[next])) {
-                    Log.i(TAG, "web " + NAMES[next] + " " + e.getErrorCode());
-                    next++;
-                    load();
-                }
-            }
-        });
-        setContentView(web);
         new Thread(this::lookups, "lookups").start();
     }
 
@@ -59,12 +46,26 @@ public class Main extends Activity {
         runOnUiThread(this::load);
     }
 
-    /** A port nobody has in the run's namespace and WebKit does not restrict (it does 1): a name that resolves is a refused connection. */
+    /** A port nobody has in the run's namespace and WebKit does not restrict (it does 1): a name that resolves is a refused connection.
+     * One WebView per name: a failed load's error page follows in the same view and would end the next load. */
     private void load() {
-        if (next < NAMES.length) {
-            web.loadUrl("http://" + NAMES[next] + ":81/");
-        } else {
+        if (next >= NAMES.length) {
             Log.i(TAG, "done");
+            return;
         }
+        final String name = NAMES[next];
+        WebView web = new WebView(this);
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError e) {
+                if (request.isForMainFrame() && next < NAMES.length && name.equals(NAMES[next]) && name.equals(request.getUrl().getHost())) {
+                    Log.i(TAG, "web " + name + " " + e.getErrorCode());
+                    next++;
+                    load();
+                }
+            }
+        });
+        setContentView(web);
+        web.loadUrl("http://" + name + ":81/");
     }
 }

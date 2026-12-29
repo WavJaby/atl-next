@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test block-ads`: an app's lookups with atld `--block-ads` off, then on. The list is the gate's own, put where atld keeps the downloaded one, so it is new and nothing is fetched;
-//! atld runs with only `lo` ([`Runtime::offline`]). The app (testdata/block-ads) resolves a listed name and `localhost` from ART, from guest native code and by a WebView load to a port nobody has.
+//! atld runs in a namespace with a dummy link and no route ([`Runtime::set_routed`]): a name server is unreachable at once, and nothing leaves the machine. Not loopback only: the engine's resolver asks with AI_ADDRCONFIG, which there drops 0.0.0.0. The app (testdata/block-ads) resolves a listed name and `localhost` from ART, from guest native code and by a WebView load to a port nobody has.
 //! Off: the listed name is unknown (ERROR_HOST_LOOKUP). On: it is 0.0.0.0 everywhere and the WebView is refused at once (ERROR_CONNECT). `localhost` reads the same in both.
 //! `--break-off`: the second run keeps the switch off under the same expectations; it must be red.
 
@@ -85,8 +85,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut rt = rt
         .with_ui("gtk")
         .with_wayland(&nested.socket)
-        .with_monitor(nested.display().to_arg())
-        .offline();
+        .with_monitor(nested.display().to_arg());
+    rt.set_routed(true);
+    rt.set_route_at_start(false);
     let ndk = match &args.ndk {
         Some(p) => p.clone(),
         None => default_ndk(root)?,
