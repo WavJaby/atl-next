@@ -204,7 +204,7 @@ impl HostArt {
         Ok(h)
     }
 
-    /// Generates the boot image of the current boot classpath (goal `dex2oat`) into the stage and boots every later [`Self::art_command`] from it, as AOSP's zygote does; `host` = this runtime's host, `out` = the gate's build dir.
+    /// Generates the boot image of the current boot classpath (goals `dex2oat`, `profman`) into the stage and boots every later [`Self::art_command`] from it, as AOSP's zygote does; `host` = this runtime's host, `out` = the gate's build dir.
     /// Only the zygote: direct launches stay imageless until apps fork from it (they would each map and relocate the image themselves).
     /// A later `boot` push (a fixture jar) is a suffix ART opens without the image, as a boot classpath longer than the image's.
     pub fn use_boot_image(&mut self, root: &Path, out: &Path, host: &str) -> Result<()> {
@@ -221,8 +221,9 @@ impl HostArt {
             features: row.host.isa.as_deref(),
             emulator,
         };
+        let inputs = ProfileInputs::of(root)?;
         crate::timing::phase("host art: boot image", || {
-            boot_image(out, &target, &self.art, &self.lib_path, &self.boot)
+            boot_image(out, &target, &self.art, &self.lib_path, &self.boot, &inputs)
         })?;
         self.image = true;
         Ok(())
@@ -757,9 +758,64 @@ pub fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Resu
 
 /// The converter's dex2oat (goal `dex2oat`), built for the ATL host.
 const DEX2OAT: &str = "device/dex2oat/dex2oat64";
+/// The converter's profman (goal `profman`): writes the binary profile the image is compiled by.
+const PROFMAN: &str = "device/profman/profman";
 /// Where the boot image is generated, per ISA, under the build dir; reused while its inputs are unchanged ([`BOOT_IMAGE_STAMP`]).
 const BOOT_IMAGE: &str = "boot-image";
 const BOOT_IMAGE_STAMP: &str = "inputs.txt";
+/// The AOSP files (tree-relative) Soong builds the framework image by (dexpreopt_bootjars.go bootImageProfileRuleCommon: the text profiles, concatenated; dexpreopt_config.go: the framework config's preloaded list).
+const BOOT_PROFILE_TEXTS: [&str; 3] = [
+    "art/build/boot/boot-image-profile.txt",
+    "frameworks/base/boot/boot-image-profile.txt",
+    "frameworks/base/boot/boot-image-profile-extra.txt",
+];
+const DIRTY_IMAGE_OBJECTS: &str = "frameworks/base/config/dirty-image-objects";
+const PRELOADED_CLASSES: &str = "frameworks/base/config/preloaded-classes";
+
+/// [`BOOT_PROFILE_TEXTS`] and the two class lists, as the build reads them.
+struct ProfileInputs {
+    texts: Vec<PathBuf>,
+    dirty_objects: PathBuf,
+    preloaded: PathBuf,
+}
+
+impl ProfileInputs {
+    fn of(root: &Path) -> Result<Self> {
+        Ok(ProfileInputs {
+            texts: BOOT_PROFILE_TEXTS
+                .iter()
+                .map(|f| tree::build_file(root, f))
+                .collect::<Result<_>>()?,
+            dirty_objects: tree::build_file(root, DIRTY_IMAGE_OBJECTS)?,
+            preloaded: tree::build_file(root, PRELOADED_CLASSES)?,
+        })
+    }
+
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.texts
+            .iter()
+            .chain([&self.dirty_objects, &self.preloaded])
+    }
+}
+
+/// The image's staleness key: each command's arguments, then path, size, mtime of each file they read.
+fn image_stamp<'a>(cmds: &[&Command], files: impl Iterator<Item = &'a PathBuf>) -> Result<String> {
+    let mut stamp = String::new();
+    for cmd in cmds {
+        stamp.push_str(&format!("{:?}\n", cmd.get_args().collect::<Vec<_>>()));
+    }
+    for f in files {
+        let m = std::fs::metadata(f).with_context(|| format!("stat {}", f.display()))?;
+        let mtime = m.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+        stamp.push_str(&format!(
+            "{} {} {}\n",
+            f.display(),
+            m.len(),
+            mtime.as_nanos()
+        ));
+    }
+    Ok(stamp)
+}
 
 /// A boot jar's location as the device and atld name it, `/system/framework/<file name>` (atld mounts each boot jar there): the image's dex locations, which ART matches against -Xbootclasspath-locations.
 fn boot_location(jar: &Path) -> String {
@@ -780,6 +836,7 @@ struct ImageTarget<'a> {
 /// Generates the boot image of `boot` for `target` (cached under `<out>/boot-image/<isa>`) and links it as `<art>/framework/<isa>`: ART's prebuilt primary boot image dir (file_utils.cc GetDefaultBootImageLocationSafe -> `<ANDROID_ROOT>/framework/boot.art`, ISA dir per image_space.cc FindImageFilenameImpl).
 /// The APEX-data path ART checks first (`/data/misc/apexdata/com.android.art/dalvik-cache`) is odrefresh's on-device output, not a build-time image's.
 /// Flags = Soong dexpreopt_bootjars.go buildBootImageVariant; Xms/Xmx = default_art_config.mk dalvik.vm.image-dex2oat-Xms/Xmx 64m.
+/// Compiled by the boot profile ([`ProfileInputs`]) into one image over every boot jar; an image that holds no compiled code is refused ([`isa_gate::oat_compiled`]).
 /// Do not raise Xmx: the region space is 2 x Xmx (heap.cc RegionSpace::CreateMemMap(capacity_ * 2)) mapped low_4gb (region_space.cc) -> 2g = 4 GiB aborts.
 fn boot_image(
     out: &Path,
@@ -787,15 +844,17 @@ fn boot_image(
     art: &Path,
     lib: &Path,
     boot: &[PathBuf],
+    inputs: &ProfileInputs,
 ) -> Result<()> {
     let isa = target.isa;
-    let dex2oat = out.join(DEX2OAT);
-    ensure!(
-        dex2oat.is_file(),
-        "no {} in {}: build goal dex2oat (cargo xtask native ... dex2oat)",
-        DEX2OAT,
-        out.display()
-    );
+    let (dex2oat, profman) = (out.join(DEX2OAT), out.join(PROFMAN));
+    for (tool, goal) in [(&dex2oat, "dex2oat"), (&profman, "profman")] {
+        ensure!(
+            tool.is_file(),
+            "no {}: build goal {goal} (cargo xtask native ... {goal})",
+            tool.display()
+        );
+    }
     let dir = out.join(BOOT_IMAGE).join(isa);
     // parallel gates stage at once: one generates under the lock into <isa>.tmp, renamed into place -> no gate sees a half-written image
     let tmp = dir.with_extension("tmp");
@@ -811,14 +870,33 @@ fn boot_image(
         .with_context(|| format!("flock {}", lock_path.display()))?;
     // ANDROID_ROOT / --android-root: an empty dir, as Soong's out/empty (the image reads nothing from it)
     let (data, empty) = (tmp.join("data"), tmp.join("empty"));
-    let mut cmd = match &target.emulator {
-        Some(e) => e.command(&dex2oat, lib),
+    let on_host = |tool: &Path| match &target.emulator {
+        Some(e) => e.command(tool, lib),
         None => {
-            let mut c = Command::new(&dex2oat);
+            let mut c = Command::new(tool);
             c.env("LD_LIBRARY_PATH", lib);
             c
         }
     };
+    // a subdir: place_boot_image links only the files of the image dir itself
+    let profile_dir = tmp.join("profile");
+    let (text, profile) = (
+        profile_dir.join("boot-image-profile.txt"),
+        profile_dir.join("boot.prof"),
+    );
+    let mut profman_cmd = on_host(&profman);
+    profman_cmd
+        .env("ANDROID_LOG_TAGS", "*:e")
+        .arg("--output-profile-type=boot")
+        .arg(format!("--create-profile-from={}", text.display()));
+    for j in boot {
+        profman_cmd.arg(format!("--apk={}", j.display()));
+    }
+    for j in boot {
+        profman_cmd.arg(format!("--dex-location={}", boot_location(j)));
+    }
+    profman_cmd.arg(format!("--reference-profile-file={}", profile.display()));
+    let mut cmd = on_host(&dex2oat);
     cmd.env("ANDROID_ROOT", &empty)
         .env("ANDROID_DATA", &data)
         .env("ANDROID_LOG_TAGS", "*:e")
@@ -844,25 +922,34 @@ fn boot_image(
             "--no-inline-from=core-oj.jar",
             "--force-determinism",
             "--abort-on-hard-verifier-error",
-            "--compiler-filter=verify",
-        ]);
+            "--compiler-filter=speed-profile",
+        ])
+        .arg(format!("--profile-file={}", profile.display()))
+        .arg(format!(
+            "--dirty-image-objects={}",
+            inputs.dirty_objects.display()
+        ))
+        .arg(format!(
+            "--preloaded-classes={}",
+            inputs.preloaded.display()
+        ));
     if let Some(features) = target.features {
         cmd.arg(format!("--instruction-set-features={features}"));
     }
-    // dex2oat's own code: the binary is a thin main, the compiler and the object layouts the image freezes are in libart.so and the libraries beside it
-    let code = built_libs(&crate::provided_gate::needed(&dex2oat)?, lib);
-    // staleness key: the arguments, then path, size, mtime of dex2oat, its libraries and every jar
-    let mut stamp = format!("{:?}\n", cmd.get_args().collect::<Vec<_>>());
-    for f in std::iter::once(&dex2oat).chain(&code).chain(boot) {
-        let m = std::fs::metadata(f).with_context(|| format!("stat {}", f.display()))?;
-        let mtime = m.modified()?.duration_since(std::time::UNIX_EPOCH)?;
-        stamp.push_str(&format!(
-            "{} {} {}\n",
-            f.display(),
-            m.len(),
-            mtime.as_nanos()
-        ));
-    }
+    // the tools' own code: each binary is a thin main, the compiler, the profile format and the object layouts the image freezes are in libart.so and the libraries beside it
+    let mut needed = crate::provided_gate::needed(&dex2oat)?;
+    needed.extend(crate::provided_gate::needed(&profman)?);
+    needed.sort();
+    needed.dedup();
+    let code = built_libs(&needed, lib);
+    let stamp = image_stamp(
+        &[&profman_cmd, &cmd],
+        [&dex2oat, &profman]
+            .into_iter()
+            .chain(&code)
+            .chain(boot)
+            .chain(inputs.files()),
+    )?;
     let stamp_file = dir.join(BOOT_IMAGE_STAMP);
     if std::fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str()) {
         if tmp.exists() {
@@ -870,7 +957,15 @@ fn boot_image(
         }
         std::fs::create_dir_all(&data)?;
         std::fs::create_dir_all(&empty)?;
+        std::fs::create_dir_all(&profile_dir)?;
+        let mut joined = Vec::new();
+        for f in &inputs.texts {
+            joined.extend(std::fs::read(f).with_context(|| format!("reading {}", f.display()))?);
+        }
+        std::fs::write(&text, joined)?;
+        exec(&mut profman_cmd, "profman (boot profile)")?;
         exec(&mut cmd, "dex2oat (boot image)")?;
+        crate::isa_gate::oat_compiled(&tmp)?;
         std::fs::remove_dir_all(&data)?;
         std::fs::write(tmp.join(BOOT_IMAGE_STAMP), &stamp)?;
         if dir.exists() {
@@ -965,6 +1060,32 @@ pub fn build_property_service(root: &Path, target: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A profile input the image is compiled by regenerates the image when it changes.
+    #[test]
+    fn a_changed_profile_input_changes_the_stamp() {
+        let dir = std::env::temp_dir().join(format!("atl-image-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, "a").unwrap();
+            p
+        };
+        let inputs = ProfileInputs {
+            texts: vec![file("art.txt"), file("base.txt"), file("extra.txt")],
+            dirty_objects: file("dirty"),
+            preloaded: file("preloaded"),
+        };
+        let stamp = || image_stamp(&[], inputs.files()).unwrap();
+        let mut last = stamp();
+        for f in inputs.files() {
+            std::fs::write(f, "ab").unwrap();
+            let next = stamp();
+            assert_ne!(next, last, "{}", f.display());
+            last = next;
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// LN6-3: the row names the pinned AOSP file and its libnativeloader path, literally.
     #[test]
