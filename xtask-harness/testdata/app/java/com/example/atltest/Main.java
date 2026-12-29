@@ -88,7 +88,8 @@ public class Main extends Activity {
 
     /**
      * The priority line (app.rs PRIORITY): on a fresh thread, as Firebase's executor and ART's HandlerThread do, Process.setThreadPriority to LOWEST, to BACKGROUND, back to the start value, then FOREGROUND;
-     * `start=<n> lowest=<ok|throwable>/<nice after> background=<ok|throwable>/<nice after> restore=... foreground=...`, each nice read back with Process.getThreadPriority.
+     * `start=<n> lowest=<ok|throwable>/<nice after> background=<ok|throwable>/<nice after> restore=... foreground=... java1=<nice> java10=<nice> jit=<nice>`, each nice read back with Process.getThreadPriority.
+     * java1 / java10: a fresh thread's Thread.setPriority(1) / (10), through ART's palette (AOSP's table: 19 / -8); jit: the nice of the JIT pool's thread (9; 10 below H = 20).
      */
     private static String priority() {
         final StringBuilder out = new StringBuilder();

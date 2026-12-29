@@ -12,9 +12,9 @@ Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: Apache-2.0
  runtime/jit/profile_saver.cc              | 2 +-
- runtime/native/dalvik_system_VMRuntime.cc | 2 +-
+ runtime/native/dalvik_system_VMRuntime.cc | 6 ++++--
  runtime/thread_pool.cc                    | 3 ++-
- 3 files changed, 4 insertions(+), 3 deletions(-)
+ 3 files changed, 7 insertions(+), 4 deletions(-)
 
 diff --git a/runtime/jit/profile_saver.cc b/runtime/jit/profile_saver.cc
 index 733ad47ef3ab5b1d30249b79253563317979c3c2..2630ed253e4e5b640c3abd77cba244235ab530b6 100644
@@ -30,10 +30,22 @@ index 733ad47ef3ab5b1d30249b79253563317979c3c2..2630ed253e4e5b640c3abd77cba24423
    if (result != 0) {
      LOG(ERROR) << "Failed to setpriority to :" << priority;
 diff --git a/runtime/native/dalvik_system_VMRuntime.cc b/runtime/native/dalvik_system_VMRuntime.cc
-index 52a00c957c2ff9ac2b03abb99d51a4d0b40c421b..9d32fe805ae7cffc46ddae006e876d8f3849fb40 100644
+index 52a00c957c2ff9ac2b03abb99d51a4d0b40c421b..08e346c183065c8b3b95e98e66d262c886985431 100644
 --- a/runtime/native/dalvik_system_VMRuntime.cc
 +++ b/runtime/native/dalvik_system_VMRuntime.cc
-@@ -431,7 +431,7 @@ static jstring VMRuntime_getCurrentInstructionSet(JNIEnv* env, jclass) {
+@@ -16,8 +16,10 @@
+ 
+ #include "dalvik_system_VMRuntime.h"
+ 
+-#ifdef ART_TARGET_ANDROID
++#ifdef ART_TARGET
+ #include <sys/resource.h>
++#endif
++#ifdef ART_TARGET_ANDROID
+ #include <sys/time.h>
+ extern "C" void android_set_application_target_sdk_version(uint32_t version);
+ #endif
+@@ -431,7 +433,7 @@ static jstring VMRuntime_getCurrentInstructionSet(JNIEnv* env, jclass) {
  
  static void VMRuntime_setSystemDaemonThreadPriority([[maybe_unused]] JNIEnv* env,
                                                      [[maybe_unused]] jclass klass) {
