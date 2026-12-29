@@ -171,6 +171,8 @@ pub fn runtime() -> Goals {
         // atld's zygote boots from the boot image (atld_run `Runtime::new` -> host_art.rs `use_boot_image`)
         "dex2oat",
         "profman",
+        // with those two, what atl-artd starts (host_art.rs ART_PROGRAMS)
+        "art_exec",
         // the APEX jars' JNI libraries (libframework-connectivity-tiramisu-jni: TrafficStats' static init aborts ZygoteInit without it)
         "platform-bootclasspath-jni",
         "libart",
@@ -395,6 +397,10 @@ pub const GATES: &[(&str, GoalsOf)] = &[
     ("instrument", instrument_gate),
     ("native-load", native_load),
     ("nb-isa", || Goals::host(&HOST_ART)),
+    // the boot image, the programs atl-artd starts (art_exec; dex2oat and profman are the image's too)
+    ("dexopt", || {
+        Goals::host(&["dex2oat", "profman", "art_exec", "framework-res"])
+    }),
     // dex2oat: the zygote boots from the boot image (host_art.rs `use_boot_image`)
     ("zygote", || {
         // the broker stage: the services and the installer's fixture (binder), the app process's media stack (native_load), its resources, its bridged classloader's guest (nb_guest)

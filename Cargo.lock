@@ -168,6 +168,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl-artd"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "atl-bridgegen",
+ "atl-services-types",
+ "cxx",
+ "cxx-build",
+ "serde_json",
+]
+
+[[package]]
 name = "atl-audio-bridge"
 version = "0.0.0"
 dependencies = [
@@ -3216,12 +3228,14 @@ dependencies = [
  "atl-specialize",
  "atl-system-import",
  "atl-wayland-wire",
+ "atld",
  "clap",
  "object",
  "png",
  "read-fonts",
  "roxmltree",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "toml",

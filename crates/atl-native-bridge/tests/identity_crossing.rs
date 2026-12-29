@@ -200,7 +200,8 @@ fn run() -> bool {
     table[JNI_F] = addr(host_f);
     let table: &'static [usize] = Box::leak(table.into_boxed_slice());
     let object: &'static [usize; 1] = Box::leak(Box::new([table.as_ptr() as usize]));
-    let env = jni::guest_env(object.as_ptr() as usize);
+    // SAFETY: `ht` is this thread's leaked record; no other borrow of it is live.
+    let env = jni::env_on(unsafe { &mut *ht }, object.as_ptr() as usize);
     let (je, jf) = (identity::object_stub(JNI_E), identity::object_stub(JNI_F));
     let mut ok = report('s', Ok(()));
 

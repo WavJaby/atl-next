@@ -155,6 +155,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["vk-driver"], false, false),
     Row::new(&["nb-isa"], true, true),
     Row::new(&["zygote"], true, true),
+    // atl-artd under atld's dexopt profile and seccomp filter, on a fixture package
+    Row::new(&["dexopt"], true, true),
     Row::new(&["ui-module"], false, true),
     // ping-to-pong time bounds
     Row::new(&["platform-ui"], false, false).serial(),

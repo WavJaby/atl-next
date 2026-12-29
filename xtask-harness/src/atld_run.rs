@@ -1263,6 +1263,7 @@ impl Runtime {
         let labwc_setup = built.bin("atl-labwc-setup");
         let atld = built.bin("atld");
         let installer = packages::bin(root, &out, "atl-app-launcher", "atl-installer")?;
+        let artd = packages::bin(root, &out, "atl-artd", "atl-artd")?;
         let api_impl = host_art::api_impl_dex(&java_out);
         ensure!(
             api_impl.is_file(),
@@ -1319,6 +1320,7 @@ impl Runtime {
             (Input::Screencap, screencap),
             (Input::Installer, installer),
             (Input::InstallerClassPath, api_impl),
+            (Input::Artd, artd),
             (Input::Launcher, art.launcher.clone()),
             (Input::ArtRoot, art.art.clone()),
             (Input::ArtLibDir, art.lib_path.clone()),

@@ -746,18 +746,24 @@ pub fn oat_compiled(dir: &Path) -> Result<()> {
         .with_context(|| format!("boot image {}", dir.display()))
 }
 
-fn check_oat_compiled(primary: &[u8], framework: &[u8]) -> Result<()> {
-    let section = |data, name: &str| -> Result<(u64, &[u8])> {
-        let f = ElfFile64::<Endianness>::parse(data)?;
-        let endian = f.endian();
-        let (_, s) = f
-            .elf_section_table()
-            .section_by_name(endian, name.as_bytes())
-            .with_context(|| format!("no {name} section"))?;
-        Ok((s.sh_size(endian), s.data(endian, data)?))
-    };
-    let (_, header) = section(primary, ".rodata")?;
-    ensure!(header.starts_with(OAT_MAGIC), "boot.oat: not an oat file");
+/// An oat file's compiler filter (None: no key-value store entry; only an image's first oat file and an app's odex have one) and the bytes of its `.text`.
+pub fn oat_summary(data: &[u8]) -> Result<(Option<String>, u64)> {
+    Ok((oat_filter(data)?, oat_section(data, ".text")?.0))
+}
+
+fn oat_section<'data>(data: &'data [u8], name: &str) -> Result<(u64, &'data [u8])> {
+    let f = ElfFile64::<Endianness>::parse(data)?;
+    let endian = f.endian();
+    let (_, s) = f
+        .elf_section_table()
+        .section_by_name(endian, name.as_bytes())
+        .with_context(|| format!("no {name} section"))?;
+    Ok((s.sh_size(endian), s.data(endian, data)?))
+}
+
+fn oat_filter(data: &[u8]) -> Result<Option<String>> {
+    let (_, header) = oat_section(data, ".rodata")?;
+    ensure!(header.starts_with(OAT_MAGIC), "not an oat file");
     let size = header
         .get(OAT_STORE_SIZE_AT..OAT_STORE_SIZE_AT + 4)
         .context("a truncated oat header")?;
@@ -767,9 +773,16 @@ fn check_oat_compiled(primary: &[u8], framework: &[u8]) -> Result<()> {
         .and_then(|s| s.get(..size))
         .context("a truncated oat key-value store")?;
     let mut strings = store.split(|b| *b == 0);
-    let filter = std::iter::from_fn(|| Some((strings.next()?, strings.next()?)))
-        .find_map(|(k, v)| (k == b"compiler-filter").then(|| String::from_utf8_lossy(v)));
-    let (code, _) = section(framework, ".text")?;
+    Ok(
+        std::iter::from_fn(|| Some((strings.next()?, strings.next()?))).find_map(|(k, v)| {
+            (k == b"compiler-filter").then(|| String::from_utf8_lossy(v).into_owned())
+        }),
+    )
+}
+
+fn check_oat_compiled(primary: &[u8], framework: &[u8]) -> Result<()> {
+    let filter = oat_filter(primary).context("boot.oat")?;
+    let (code, _) = oat_section(framework, ".text")?;
     ensure!(
         filter.as_deref() == Some("speed-profile") && code > OAT_COMPILED_MIN,
         "not compiled by the boot profile: compiler filter {}, framework.jar {code} bytes of code (want speed-profile and over {OAT_COMPILED_MIN})",

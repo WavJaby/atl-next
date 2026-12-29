@@ -678,11 +678,15 @@ pub fn public_library_modules(root: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The programs of `$ANDROID_ART_ROOT/bin` (below `<out>/device`): art_exec and what it starts for `atl-artd`.
+const ART_PROGRAMS: [&str; 3] = ["art_exec/art_exec", "dex2oat/dex2oat64", "profman/profman"];
+
 /// Stages the converter's ART in `out` as an ART root at `art`, laid out as Android installs it and rebuilt every run (links only); returns its library dir.
 /// - lib<64|"">: every shared library the converter linked (<out>/device/*/*.so), one dir as Android's APEX lib dirs. The build tree has none: the launcher dlopens libnativehelper, libnativehelper libart.so and libcore System.loadLibrary's libjavacore by name, found on Android through the linker's default search path, here through LD_LIBRARY_PATH.
 ///   Plus the provided libraries built outside the tree (<out>/crates/*/lib, <out>/upstream/*/prefix/lib: libatl_bionic as libc, BoringSSL), installed beside them as Android installs libc: converter outputs carry no runpath (runpath_gate), so this dir is the only place their needs are found. System providers stay in the distro's default path.
 ///   libhwui dlopens libandroid by name too (HardwareBufferHelpers, HardwareRenderer, HintSessionWrapper), with no DT_NEEDED on it, so no dependency closure builds it: required here.
 /// - com.android.art -> the root (ANDROID_ART_ROOT); com.android.i18n/etc/icu/<ICU_DATA's icu*.dat>; com.android.tzdata/<TZDATA_FILES>.
+/// - bin/<[`ART_PROGRAMS`]>: what artd execs below ANDROID_ART_ROOT, each where the build has it.
 /// - etc/security/cacerts -> /system/etc/security/cacerts (dangling outside the sandbox): Conscrypt's system CA dir is `$ANDROID_ROOT/etc/security/cacerts` when no APEX one exists; atld writes /system's from the distro bundle.
 pub fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Result<PathBuf> {
     let device = out.join("device");
@@ -729,6 +733,14 @@ pub fn stage_art(out: &Path, art: &Path, tree: &Path, pointer_bits: u32) -> Resu
     for f in runtime_libs(out)? {
         let name = f.file_name().context("a file name")?;
         link(&f, &lib.join(name))?;
+    }
+    let bin = art.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    for program in ART_PROGRAMS {
+        let built = device.join(program);
+        if built.is_file() {
+            link(&built, &bin.join(built.file_name().context("a file name")?))?;
+        }
     }
     let mut data = 0;
     for f in std::fs::read_dir(tree.join(ICU_DATA))? {

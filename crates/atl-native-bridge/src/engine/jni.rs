@@ -7,6 +7,8 @@
 
 use std::sync::OnceLock;
 
+use super::HostThread;
+
 use super::objects::{self, ENV as ENV_TABLE, Placed, VM as VM_TABLE, env, vm};
 use super::thread::write_word;
 use objects::host_slot;
@@ -31,8 +33,12 @@ pub fn guest_env(host: usize) -> usize {
     }
     let ht = super::thread::attach_current();
     // SAFETY: this thread's record, leaked until its detach; no other borrow of it is live here.
-    let slot = unsafe { &mut (*ht).env };
-    let obj = slot.get_or_insert_with(|| {
+    env_on(unsafe { &mut *ht }, host)
+}
+
+/// [`guest_env`] on a record the caller holds: one whose guest runs without an attach (the identity crossing test's stand-in thread). `host` is not null.
+pub fn env_on(ht: &mut HostThread, host: usize) -> usize {
+    let obj = ht.env.get_or_insert_with(|| {
         let mut specials = vec![
             (env::GetJavaVM, get_java_vm as *const () as usize),
             (env::RegisterNatives, register_natives as *const () as usize),

@@ -68,6 +68,11 @@ const CONSTANTS: &[(&str, &str)] = &[
     // a priv-app's privileged permission follows the privapp-permissions allowlist and an absent row fails the start (atl-services-types permission::privapp_allowlist), as on a device
     // whose product sets enforce. Unset reads as DISABLE (every priv-app gets every privileged permission; RoSystemProperties :76-81); AOSP's GSI sets disable (gsi_system_ext.prop, a TODO)
     ("ro.control_privapp_permissions", "enforce"),
+    // ART's dexopt settings, in every 64-bit-only device's images: core_64_bit_only.mk:27,30 (libartbase reads ro.zygote from the area to pick the ISAs artd compiles for; unset, getDexoptNeeded fails) and default_art_config.mk:230-231 (dex2oat's heap)
+    ("ro.zygote", "zygote64"),
+    ("dalvik.vm.dex2oat64.enabled", "true"),
+    ("dalvik.vm.dex2oat-Xms", "64m"),
+    ("dalvik.vm.dex2oat-Xmx", "512m"),
 ];
 
 /// DisplayMetrics.getDeviceDensity reads it (after `qemu.sf.lcd_density`) into DENSITY_DEVICE / DENSITY_DEVICE_STABLE; SurfaceFlinger likewise. A device's vendor build.prop states its panel's; here the host display's dpi (DisplayModel), the density the services report.

@@ -192,6 +192,8 @@ pub enum Profile {
     /// The package installer ([`Broker::spawn_installer`], plan 4b): AOSP's package parse and native-code choice over the caller's package dir and one output dir.
     /// Its own uid ([`INSTALLER_UID`]), no network namespace, not registered with binderd (no binder), the caller's environment alone, the installer allow-list ([`seccomp`]).
     Installer,
+    /// The dexopt helper ([`Broker::spawn_dexopt`]): atl-artd and the ART programs it starts, over one package's code and profile dirs. As [`Profile::Installer`] (uid, namespaces, plan), with its own allow-list.
+    Dexopt,
     /// AOSP's adbd ([`Broker::spawn_adbd`], plan adbd S2): a user namespace mapped by the setuid helpers ([`adb`]) so its drop_privileges runs unpatched, the host's network (its listener is loopback by property), the app seccomp program, not registered with binderd itself: its shell processes register through the binder door ([`door`]).
     Adb,
     /// A WebKit web process an app asked for ([`webspawn`]): built inside the app's mount namespace (bind sources are app paths) as a child of its pid namespace, the app's uid,
@@ -405,9 +407,9 @@ fn app_passwd(uid: u32) -> Option<String> {
     Some(format!("u{user}_{kind}{n}:x:{uid}:{uid}::{home}:/bin/sh\n"))
 }
 
-/// The plan of `spawn` (its mounts completed) in `profile` ([`Profile::App`], [`Profile::Installer`], [`Profile::WebProcess`]) over `root`: the shared view ([`zygote::view`]), its own pid namespace and fresh /proc,
+/// The plan of `spawn` (its mounts completed) in `profile` ([`Profile::App`], [`Profile::Installer`], [`Profile::Dexopt`], [`Profile::WebProcess`]) over `root`: the shared view ([`zygote::view`]), its own pid namespace and fresh /proc,
 /// `seccomp` installed last, Landlock over exactly the plan's paths, no capabilities, no user namespaces below its own. App: the context file, the host's network (INTERNET is the seccomp rule's),
-/// init's `/dev/socket`, a private `/tmp`; an app uid in any profile: its own `/etc/passwd` ([`app_passwd`]). Installer: the context file, loopback only, a new session, no hwbinder node, no `/tmp` (it writes nowhere but its output dir).
+/// init's `/dev/socket`, a private `/tmp`; an app uid in any profile: its own `/etc/passwd` ([`app_passwd`]). Installer and dexopt: the context file, loopback only, a new session, no hwbinder node, no `/tmp` (they write nowhere but their output dirs).
 /// Web process (flatpak-spawn `--sandbox --no-network`): no Android process, so no context file, `/dev/socket` or hwbinder; `/.flatpak-info` (WebKit's route switch, [`webspawn::FLATPAK_INFO`]),
 /// loopback only, its own ipc, uts and cgroup namespaces and session, a private `/tmp`.
 fn plan_of(
@@ -419,7 +421,7 @@ fn plan_of(
     nice: bool,
     landlock: atl_specialize::Landlock,
 ) -> atl_specialize::Plan {
-    let installer = profile == Profile::Installer;
+    let installer = matches!(profile, Profile::Installer | Profile::Dexopt);
     let web = profile == Profile::WebProcess;
     // a device's binderfs always has hwbinder; libhidl decides "no hwservicemanager" (NoHwServiceManager) only after access(/dev/hwbinder, R|W) succeeds and returns null without it
     // (ServiceManagement.cpp defaultServiceManager1_2), which getAllHalInstanceNames dereferences (keystore2's shared-secret negotiation). Nothing opens it: hwservicemanager is not installed.
@@ -1448,19 +1450,28 @@ impl WebSpawner {
 impl Broker {
     /// Starts the installer (plan 4b) in [`Profile::Installer`]: `spawn` runs as [`INSTALLER_UID`] and asks for nothing the profile does not give ([`installer_refusal`]).
     /// Its environment is `spawn.env` alone (no desktop variables, no app env), and it is not registered with binderd: an installer has no binder.
-    pub fn spawn_installer(&self, mut spawn: Spawn) -> io::Result<Process> {
+    pub fn spawn_installer(&self, spawn: Spawn) -> io::Result<Process> {
+        self.spawn_confined(Profile::Installer, spawn)
+    }
+
+    /// Starts the dexopt helper (atl-artd) in [`Profile::Dexopt`]: what [`Broker::spawn_installer`] gives and refuses, under the dexopt allow-list.
+    pub fn spawn_dexopt(&self, spawn: Spawn) -> io::Result<Process> {
+        self.spawn_confined(Profile::Dexopt, spawn)
+    }
+
+    fn spawn_confined(&self, profile: Profile, mut spawn: Spawn) -> io::Result<Process> {
         if let Some(why) = installer_refusal(&spawn) {
-            return Err(other(format!("installer spawn refused: {why}")));
+            return Err(other(format!("{profile:?} spawn refused: {why}")));
         }
         let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         complete_mounts(&mut spawn)?;
-        // the seccomp allow-list passes only AF_UNIX sockets (any other kills), and the namespace has no network anyway
+        // the allow-list passes only AF_UNIX sockets (any other kills), and the namespace has no network anyway
         let plan = plan_of(
             &spawn,
-            Profile::Installer,
+            profile,
             &host_root()?,
             &self.sources(&spawn),
-            seccomp::filter(Profile::Installer, true)?,
+            seccomp::filter(profile, true)?,
             false,
             self.landlock,
         );
@@ -1548,7 +1559,7 @@ impl Broker {
     }
 }
 
-/// Why [`Broker::spawn_installer`] refuses `spawn`: what the installer profile does not give (its uid, devices, rights, links, the context-manager role), else None.
+/// Why [`Broker::spawn_installer`] and [`Broker::spawn_dexopt`] refuse `spawn`: what their profiles do not give (its uid, devices, rights, links, the context-manager role), else None.
 fn installer_refusal(spawn: &Spawn) -> Option<&'static str> {
     if spawn.uid != INSTALLER_UID {
         Some("uid is not INSTALLER_UID")

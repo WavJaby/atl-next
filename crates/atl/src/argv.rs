@@ -178,6 +178,7 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         ("--launcher", Input::Launcher),
         ("--installer", Input::Installer),
         ("--installer-class-path", Input::InstallerClassPath),
+        ("--artd", Input::Artd),
     ] {
         a.push(flag.into());
         a.push(tree.path(input)?.into());
