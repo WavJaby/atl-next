@@ -484,7 +484,7 @@ pub fn probe(src: &Path, dst_parent: &Path) -> Result<Tier> {
     Ok(if ok { Tier::Reflink } else { Tier::Copy })
 }
 
-/// Copies dir `src` to the absent `dst` with the probed tier, through a temp name renamed into place; `base` (when given) goes to `dst/.base`; top-level entries of `src` named in `skip` are left out. Returns the tier.
+/// Copies dir `src` to the absent `dst` with the probed tier, through a temp name renamed into place; `base` (when given) goes to `dst/.base`; the paths of `skip`, relative to `src`, are left out (a nested one is copied, then removed: no data written where the copy is a reflink). Returns the tier.
 pub fn copy_tree(src: &Path, dst: &Path, base: Option<&str>, skip: &[&str]) -> Result<Tier> {
     // outside its namespace a ram dir is its empty mount point: a copy of it would be a base holding only the record
     ensure!(
@@ -533,6 +533,9 @@ pub fn copy_tree(src: &Path, dst: &Path, base: Option<&str>, skip: &[&str]) -> R
                 tmp.display()
             );
         }
+    }
+    for nested in skip.iter().filter(|s| s.contains('/')) {
+        remove_tree(&tmp.join(nested))?;
     }
     // the top dir keeps src's mode and mtime, as `cp -a -T` gave it: `bases` ranks by mtime
     let meta = std::fs::metadata(src).with_context(|| format!("reading {}", src.display()))?;
@@ -1167,13 +1170,13 @@ fn land_id(land: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What `publish` keeps of `ws/land`: all but the gate's target ([`BOOTSTRAP_DIR`]). Cargo reuses a target's outputs as fresh when the checkout's sources are older than them, and the unit key does not include the checkout path: a child would pass its gate on the land's artifacts. [`reset_land`] carries the land's own back.
+/// What `publish` keeps of `ws/land`: all but cross host dirs, cargo's `incremental` dirs (13 to 16 GiB of a base, about 6 GiB on disk; only a unit that is compiled again reads one, and a checkout keeps its own while it lives) and the gate's target ([`BOOTSTRAP_DIR`]). Cargo reuses a target's outputs as fresh when the checkout's sources are older than them, and the unit key does not include the checkout path: a child would pass its gate on the land's artifacts. [`reset_land`] carries the land's own back.
 pub(crate) fn copy_base(src: &Path, dst: &Path, skip: &[&str]) -> Result<Tier> {
     copy_tree(src, dst, None, skip)
 }
 
 /// Land's Publish: `ws/land` becomes `base/<HEAD of land>` under its exclusive lock (no build runs in it), through a temp name renamed into place; then the dir is laid again ([`relay_land`]). Returns the summary line.
-/// A pool dir is copied ([`copy_base`]). A ram dir (delta.rs) is published without mounting it: its lower reflinked, its upper applied (delta_publish.rs), so the data written to the pool is the upper's, the base's new content. Both leave out the gate state ([`BOOTSTRAP_DIR`]) and every cross host dir: those are parts, and a base holding one refuses its part (`part_judge`), e.g. after a killed part build.
+/// A pool dir is copied ([`copy_base`]). A ram dir (delta.rs) is published without mounting it: its lower reflinked, its upper applied (delta_publish.rs), so the data written to the pool is the upper's, the base's new content. Both leave out the gate state ([`BOOTSTRAP_DIR`]), every `incremental` dir of a cargo tree and every cross host dir: those are parts, and a base holding one refuses its part (`part_judge`), e.g. after a killed part build.
 pub fn publish(land: &Path) -> Result<String> {
     land_id(land)?;
     let ws = Layout::of(land)?.workspace().to_owned();
@@ -1200,8 +1203,8 @@ pub fn publish(land: &Path) -> Result<String> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
         let cross = crate::delta::cross_dirs(land)?;
-        let mut skip = vec![BOOTSTRAP_DIR];
-        skip.extend(cross.iter().map(String::as_str));
+        let mut skip = vec![BOOTSTRAP_DIR.to_owned()];
+        skip.extend(cross);
         // the mtimes ws/land was built against, into the base: a child's new dir restores them (`checkout_stamps`)
         let stamps = crate::checkout_stamps::record(land)?;
         match crate::delta::record(&src)? {
@@ -1210,6 +1213,8 @@ pub fn publish(land: &Path) -> Result<String> {
                 let file = src.join(crate::checkout_stamps::FILE);
                 std::fs::write(&file, stamps)
                     .with_context(|| format!("writing {}", file.display()))?;
+                skip.extend(crate::out_prune::incremental_dirs(&src)?);
+                let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
                 let tier = copy_base(&src, &dst, &skip)?;
                 count_tier(&ws, tier);
                 format!("out: base/{head} from ws/{id} ({})", tier.name())
@@ -1229,7 +1234,7 @@ fn publish_ram(
     rec: &crate::delta::Record,
     dst: &Path,
     stamps: &str,
-    skip: &[&str],
+    skip: &[String],
 ) -> Result<String> {
     let id = LAND_ID;
     let Some(_mounted) = crate::delta::try_mount_lock(ws, id)? else {
@@ -1256,10 +1261,17 @@ fn publish_ram(
     );
     let started = std::time::Instant::now();
     let file = crate::checkout_stamps::FILE;
-    let (tier, done) = crate::delta_publish::publish(&[&lower], Some(&upper), dst, skip, &|tmp| {
-        std::fs::write(tmp.join(file), stamps)
-            .with_context(|| format!("writing {}", tmp.join(file).display()))
-    })?;
+    // a tree is in the lower, the upper or both
+    let mut skip = skip.to_vec();
+    for dir in [&lower, &upper] {
+        skip.extend(crate::out_prune::incremental_dirs(dir)?);
+    }
+    let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+    let (tier, done) =
+        crate::delta_publish::publish(&[&lower], Some(&upper), dst, &skip, &|tmp| {
+            std::fs::write(tmp.join(file), stamps)
+                .with_context(|| format!("writing {}", tmp.join(file).display()))
+        })?;
     let tier = tier.context("a base's publish copies its lower")?;
     count_tier(ws, tier);
     count(ws, "publish-ram");
@@ -3401,7 +3413,14 @@ mod tests {
         );
         assert_eq!(checkout_id(&land).expect("id"), LAND_ID);
         let base_a = base_of(&ws, &a);
-        for p in ["target/debug/own", "gone", "dir/x", "kept"] {
+        for p in [
+            "target/debug/own",
+            "target/debug/.fingerprint/u/f",
+            "target/debug/incremental/old/s",
+            "gone",
+            "dir/x",
+            "kept",
+        ] {
             put(&base_a.join(p));
         }
         let laid = relay_land(&land, &ws, false).expect("lay");
@@ -3423,7 +3442,7 @@ mod tests {
         let merged = ws.join("merged.list");
         let list = "find . -mindepth 1 \\( -type d -printf '%P d %m %T@\\n' \\) -o -printf '%P %y %m %T@ %s\\n' | LC_ALL=C sort";
         let build = format!(
-            "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; cd \"$2\"; echo more >> target/debug/own; touch -d 2001-01-01 target/debug/own; rm gone; rm -rf dir && mkdir dir && echo y > dir/y; mkdir -p bootstrap/debug && echo s > bootstrap/debug/state; mkdir riscv64-gc && echo p > riscv64-gc/out; {list} > \"$3\""
+            "set -e; mount -t overlay overlay -o \"$1\" \"$2\"; cd \"$2\"; echo more >> target/debug/own; touch -d 2001-01-01 target/debug/own; rm gone; rm -rf dir && mkdir dir && echo y > dir/y; mkdir -p bootstrap/debug && echo s > bootstrap/debug/state; mkdir riscv64-gc && echo p > riscv64-gc/out; mkdir target/debug/incremental/new && echo s > target/debug/incremental/new/s; {list} > \"$3\""
         );
         let ok = Command::new("unshare")
             .args([
@@ -3467,6 +3486,7 @@ mod tests {
                     !l.starts_with("bootstrap")
                         && !l.starts_with("riscv64-gc")
                         && !l.starts_with(".base ")
+                        && !l.starts_with("target/debug/incremental")
                         && !l.starts_with(extra)
                 })
                 .map(|l| format!("{l}\n"))
@@ -3480,6 +3500,9 @@ mod tests {
                 && want.contains("bootstrap/debug/state"),
             "{want}"
         );
+        // neither the lower's sessions nor the upper's reach a base
+        assert!(want.contains("target/debug/incremental/new/s f"), "{want}");
+        assert!(!base_b.join("target/debug/incremental").exists());
         assert_eq!(
             strip(&got, crate::checkout_stamps::FILE),
             strip(&want, "-"),
@@ -3522,12 +3545,20 @@ mod tests {
         assert!(dir.join("bootstrap/debug/state").is_file() && dir.join("dir/y").is_file());
         assert!(!rec.dir(LAND_ID).exists(), "the old store dir stays behind");
         // a pool dir that stays pool is kept as it is by publish
+        put(&dir.join("target/debug/incremental/own/s"));
         put(&repo.join("h"));
         let c = commit("c");
         g(&land, &["checkout", "-q", "--detach", &c]);
         let line = publish(&land).expect("publish pool");
         assert!(line.contains("stays on tier pool"), "{line}");
         assert!(base_of(&ws, &c).join("dir/y").is_file());
+        assert!(
+            base_of(&ws, &c)
+                .join("target/debug/.fingerprint/u/f")
+                .is_file()
+        );
+        assert!(!base_of(&ws, &c).join("target/debug/incremental").exists());
+        assert!(dir.join("target/debug/incremental/own/s").is_file());
         let _ = Command::new("chmod")
             .args(["-R", "u+rwx"])
             .arg(&store)
