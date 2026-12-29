@@ -14,6 +14,7 @@ pub mod cgroup_scope;
 mod color_scheme;
 mod data_dir;
 mod device_name;
+pub mod download;
 mod fontconfig_cache;
 mod fonts;
 mod iio;

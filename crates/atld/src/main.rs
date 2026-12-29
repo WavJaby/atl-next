@@ -81,6 +81,7 @@ use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+mod ad_block;
 mod app_sizes;
 mod applog;
 mod cacerts;
@@ -318,6 +319,10 @@ struct Args {
     /// Passed as `ro.atl.overlay`; the value is required (`--debug-overlay on`).
     #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
     debug_overlay: OverlayMode,
+    /// Desktop adaptation: `on` blocks ads: every app with INTERNET reads the host's hosts file followed by the ad hosts of AdAway's list (downloaded at start when missing or a week old), at 0.0.0.0 and ::.
+    /// `off` (default): the host's names as they are. The value is required (`--block-ads on`).
+    #[arg(long, value_name = "off|on", default_value_t = atl::BlockAds::Off)]
+    block_ads: atl::BlockAds,
     /// Desktop adaptation: the left mouse button is one finger, its press / drag / release reach the app as touchscreen events (hover and the other buttons stay the mouse's). AOSP has no such conversion and touch-only games ignore the mouse.
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -2507,6 +2512,8 @@ struct Host {
     boot: Vec<String>,
     /// What every app process and the shell's command see ([`app_view`]).
     app_view: Vec<Mount>,
+    /// `--block-ads on`: the hosts file each app with INTERNET gets ([`ad_block`]).
+    ad_block: Option<ad_block::AdBlock>,
     /// Where each app process's cgroup leaf goes, and whether it takes a CPU weight.
     cgroups: atl_platform_host::cgroup_scope::AppCgroups,
     /// The zygote every app process is forked from ([`start_zygote`]).
@@ -3018,6 +3025,7 @@ impl Host {
         mounts.extend(self.package_mounts(&req.package, system));
         mounts.push(self.xdg_cache(&req.package)?);
         mounts.extend(self.profiles(&req.package)?);
+        mounts.extend(self.ad_block.as_ref().and_then(|b| b.mount(&req.rights)));
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
         // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {
@@ -4646,6 +4654,14 @@ fn run(a: &Args) -> Result<ExitCode> {
         })
         .collect();
     sources.push(ro_at_own_path(&code_view::shown(&r.data_root)));
+    let ad_block = match a.block_ads {
+        atl::BlockAds::Off => {
+            log(format_args!("block-ads: off"));
+            None
+        }
+        atl::BlockAds::On => ad_block::AdBlock::start(r.root.join("block-ads"), &r.cache_root)?,
+    };
+    sources.extend(ad_block.as_ref().map(|b| ro_at_own_path(b.dir())));
     sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
     if let Some(w) = &wayland {
         sources.push(ro_at_own_path(&w.socket));
@@ -4741,6 +4757,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         art_root: a.art_root.clone(),
         boot,
         app_view: view,
+        ad_block,
         zygote,
         zygote_ended,
         no_audio_service: a.no_audio_service,

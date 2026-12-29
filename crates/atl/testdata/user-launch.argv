@@ -14,6 +14,8 @@ true
 auto
 --debug-overlay
 off
+--block-ads
+off
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so
 --file

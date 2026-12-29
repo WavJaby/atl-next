@@ -11,7 +11,7 @@ use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use serde::Serialize;
 
-use crate::argv::{Session, atld_argv};
+use crate::argv::{BlockAds, Session, atld_argv};
 use crate::table::Input;
 use crate::tree::Tree;
 
@@ -134,6 +134,10 @@ pub struct StartSettings {
     /// `on` shows it from the start; `off` (default) starts hidden. Right Shift + F12 toggles it in either case; F12 is swallowed by the desktop, so the app never gets it. The value is required (`--debug-overlay on`).
     #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
     pub debug_overlay: OverlayMode,
+    /// Desktop adaptation: ad hosts answer 0.0.0.0 / :: to every app with INTERNET, so ads do not load; `off` (default): the host's names as they are.
+    /// `on` downloads AdAway's list at start (when missing or a week old). Ads from the host that serves the content stay; an ad that pays a reward pays none. The value is required (`--block-ads on`).
+    #[arg(long, value_name = "off|on", default_value_t = BlockAds::Off)]
+    pub block_ads: BlockAds,
 }
 
 impl Default for StartSettings {
@@ -144,6 +148,7 @@ impl Default for StartSettings {
             landlock: Landlock::Required,
             tilt_keys: TiltKeys::Auto,
             debug_overlay: OverlayMode::Off,
+            block_ads: BlockAds::Off,
         }
     }
 }
@@ -166,6 +171,7 @@ pub fn plan(
     session.landlock = settings.landlock;
     session.tilt_keys = settings.tilt_keys;
     session.debug_overlay = settings.debug_overlay;
+    session.block_ads = settings.block_ads;
     let target = match launch {
         Launch::Run(target) => {
             session.launch = Some(target.launch());

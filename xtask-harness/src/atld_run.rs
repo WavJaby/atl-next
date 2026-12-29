@@ -680,6 +680,7 @@ pub struct Runtime {
     omitted_services: Vec<String>,
     /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default (atld's own default, auto, would inject without a host sensor).
     tilt_keys: TiltKeys,
+    block_ads: atl::BlockAds,
     tilt_args: Vec<String>,
     /// A gate's own further atld arguments ([`Runtime::with_atld_args`]).
     atld_args: Vec<String>,
@@ -1400,6 +1401,7 @@ impl Runtime {
             sensor_service: true,
             omitted_services: Vec::new(),
             tilt_keys: TiltKeys::Off,
+            block_ads: atl::BlockAds::Off,
             tilt_args: Vec::new(),
             atld_args: Vec::new(),
             landlock: atl_broker::Landlock::Required,
@@ -2114,6 +2116,12 @@ impl Runtime {
         self
     }
 
+    /// atld `--block-ads` (off by default, as the product).
+    pub fn with_block_ads(mut self, mode: atl::BlockAds) -> Self {
+        self.block_ads = mode;
+        self
+    }
+
     /// An offline run (scenario `network offline`): atld and every process it starts see a network namespace with loopback up and nothing else -> no default route, so the product's host network
     /// (atl-platform-host-linux network.rs) reports none and the app sees what AOSP shows a device without connectivity; connects to anything but 127.0.0.1 / ::1 fail. Harness-side setup, no product path.
     pub fn offline(mut self) -> Self {
@@ -2706,6 +2714,7 @@ impl Runtime {
         session.idle_exit = atl_data_root::holder::IdleExitArg::Value(self.idle_exit);
         session.network_as_wifi = self.network_as_wifi;
         session.tilt_keys = self.tilt_keys;
+        session.block_ads = self.block_ads;
         session.flatpak_spawn = self.webspawn;
         // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
         if matches!(self.site, remote::Site::Remote(_)) {

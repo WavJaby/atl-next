@@ -322,7 +322,7 @@ pub trait NavigationReply: Send {
 pub enum LoadError {
     /// The load was cancelled (a new navigation replaced it).
     Cancelled = 1,
-    /// The host could not be resolved or reached, or another network failure.
+    /// The server refused, closed or reset the connection, or another network failure.
     Network = 2,
     /// The file or URL was not found.
     NotFound = 3,
@@ -330,6 +330,10 @@ pub enum LoadError {
     Other = 4,
     /// A URL whose scheme the engine has no loader for (a custom scheme, `intent:`, `market:`): nothing was loaded, the page stays.
     UnsupportedScheme = 5,
+    /// The host's name did not resolve, or nothing reaches its address.
+    HostLookup = 6,
+    /// The connection or the answer timed out.
+    Timeout = 7,
 }
 
 impl LoadError {
@@ -340,6 +344,8 @@ impl LoadError {
             2 => Self::Network,
             3 => Self::NotFound,
             5 => Self::UnsupportedScheme,
+            6 => Self::HostLookup,
+            7 => Self::Timeout,
             _ => Self::Other,
         }
     }

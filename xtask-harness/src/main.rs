@@ -19,6 +19,7 @@ mod audio_app;
 mod audio_pcm;
 mod billing;
 mod binder;
+mod block_ads;
 mod broadcast;
 mod check_gates;
 mod composer;
@@ -273,6 +274,8 @@ enum Test {
     Billing(billing::Args),
     /// A host whose only way out is an HTTP proxy (xtask-harness/testdata/host-proxy): atld in a namespace with only `lo`, `http_proxy` in its environment and the gate's own proxy; the network appears after the validation, HttpURLConnection and the WebView load through it, and the desktop's setting moves it. `--break-no-proxy` must turn it red.
     HostProxy(host_proxy::Args),
+    /// atld `--block-ads` off, then on (xtask-harness/testdata/block-ads): a listed name from ART, guest native code and a WebView. `--break-off` must turn it red.
+    BlockAds(block_ads::Args),
     /// The CTS instrumentation path: AOSP's `am instrument` runs a JUnit3 test APK (xtask-harness/testdata/instrument) through the services; its INSTRUMENTATION_* text is parsed and checked.
     ///
     /// Run 1: a passing, a failing and an erroring test: status codes 1/0, 1/-2, 1/-1, the final code -1, and the instrumented process killed once the run finished.
@@ -565,6 +568,9 @@ fn main() -> Result<ExitCode> {
             test: Test::HostProxy(args),
         } => host_proxy::run(&root, &args),
         Command::Test {
+            test: Test::BlockAds(args),
+        } => block_ads::run(&root, &args),
+        Command::Test {
             test: Test::Keystore(args),
         } => keystore::run(&root, &args),
         Command::Test {
@@ -797,6 +803,7 @@ fn verdict_name(command: &Command) -> Option<&'static str> {
             Test::SystemScan(_) => "system-scan",
             Test::Billing(_) => "billing",
             Test::HostProxy(_) => "host-proxy",
+            Test::BlockAds(_) => "block-ads",
             Test::Compositor(_) => "compositor",
             Test::Gralloc(_) => "gralloc",
             Test::Binder(_) => "binder",
