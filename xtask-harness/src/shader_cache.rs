@@ -4,7 +4,7 @@
 //! - start 1: both find their cache dir empty and load nothing from it: `two` comes after `one` stored the same program, so a shared cache would answer it;
 //! - start 2: each loads the program from the cache (Mesa's own `cache_info` line), and finds only its own marker file beside it;
 //! - host side: each package's dir ([`atl_data_root::xdg_cache_dir`]) holds its own marker and no other;
-//! - host side: each package's `primary.prof` ([`atl_data_root::profile_cur_dir`]) is written at its app's exit, in AOSP's 015 format; its ref dir stays empty;
+//! - host side: each package's `primary.prof` ([`atl_data_root::profile_cur_dir`]) is written when the fixture asks its ART for it (SIGUSR1; atld kills the app before an exit save), in AOSP's 015 format; its ref dir stays empty;
 //! - the app's environment names one cache, the app's own ([`DATA_XDG_CACHE`], which fontconfig finds no other way), never the desktop's, and no home, as on a device.
 //!
 //! [`RENDER_ENV`]: the software driver, on every host: WSL's d3d12 driver stores next to nothing. It is the test environment's choice, the product sets none of it.
@@ -278,7 +278,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             stored(dir) && markers(dir) == [name],
         ));
     }
-    // the app's ART saver forces its profile out at runtime shutdown (profile_saver.cc ProfileSaver::Stop); ref stays empty until atld's compile step writes it
+    // cur: written by the save the fixture forced; ref stays empty until atld's compile step writes it
     let cache = atl_data_root::cache_root(&data_root);
     for name in NAMES {
         let pkg = package(name);
