@@ -4,8 +4,7 @@
 //! Lifecycle, from AOSP: the move changes densityDpi (CONFIG_DENSITY) and screen size; the fixture declares no configChanges, so ActivityRecord.shouldRelaunchLocked (changes & ~info.getRealConfigChanged() != 0) relaunches the activity.
 //! The move keeps the window's dp size (sub-gate bounds), the opening size or the user's (`--user-resize`).
 //! Then rotation: once the relaunched instance has run its frames, the second output takes transform [`ROTATED_TRANSFORM`] in place. GDK reports no change for a half turn (same geometry), so only the platform layer's own
-//! wl_output listener (atl-platform-ui-linux outputs.rs) can see it; the services must take a second display, the same one at Surface.ROTATION_180. Only windowConfiguration changes, which is not a public
-//! config diff (ActivityRecord.getConfigurationChanges: `diffPublicOnly`), so there is no second relaunch.
+//! wl_output listener (atl-platform-ui-linux outputs.rs) can see it; the services must take a second display, the same one with the panel turned by 180 and still Surface.ROTATION_0 for apps (DisplayModel::from_monitor), declared or not. No configuration changes, so there is no second relaunch.
 
 use std::path::Path;
 use std::time::Duration;
@@ -166,7 +165,7 @@ pub fn drive(
 }
 
 /// The sub-gates: display (the services took a display at `moved`'s density), density (the last instance's Configuration and DisplayMetrics say it; the first said `opened`'s), relaunch (AOSP's: one relaunch, ended, two instances), frames (the relaunched instance drew and ran its frame callbacks).
-/// `declared` (`--declare-display`) adds the declared sub-gate and changes display: a declared display keeps rotation 0, so the turned output changes nothing.
+/// `declared` (`--declare-display`) adds the declared sub-gate.
 /// `second`: the log of the second process (`:moved`, [`moved_log`]), started after the move: its first-vsync display line must be the moved display (second-process), not the run's start display.
 /// `watch`: the log of the watch process (`:watch`, [`watch_log`]), running before the move ([`watch_check`]).
 #[allow(clippy::too_many_arguments)]
@@ -199,7 +198,6 @@ pub fn checks(
                     ..SCALED_OUTPUT
                 }
                 .display(),
-                declared.is_some(),
             ),
         ),
         ("density", density_check(app, opened.dpi, moved.dpi)),
@@ -304,7 +302,6 @@ fn displays(services: &str) -> Vec<DisplayModel> {
 
 /// One monitor report the services logged: the monitor the window reported, the display the services answer with, and whether it changed their display.
 pub(super) struct MonitorReport {
-    pub monitor: DisplayModel,
     pub display: DisplayModel,
     pub changed: bool,
 }
@@ -314,9 +311,8 @@ pub(super) fn display_reports(services: &str) -> Vec<MonitorReport> {
     services
         .lines()
         .filter_map(|l| {
-            let (monitor, shown) = l.strip_prefix(MONITOR_LINE)?.split_once(": display ")?;
+            let (_, shown) = l.strip_prefix(MONITOR_LINE)?.split_once(": display ")?;
             Some(MonitorReport {
-                monitor: DisplayModel::parse_arg(monitor.split_whitespace().next()?).ok()?,
                 display: DisplayModel::parse_arg(shown.split_whitespace().next()?).ok()?,
                 changed: !l.ends_with(UNCHANGED),
             })
@@ -324,48 +320,29 @@ pub(super) fn display_reports(services: &str) -> Vec<MonitorReport> {
         .collect()
 }
 
-/// The displays the services took: `moved`'s density, rate and rotation, then the same at the rotated output's rotation (`rotated`, [`ROTATED_TRANSFORM`]: Output::display derives it from wayland.xml).
+/// The displays the services took: `moved`'s density, rate and rotation, then the same with the rotated output's turn (`rotated`, [`ROTATED_TRANSFORM`]: Output::display derives it from wayland.xml).
 /// The size is the window's monitor as GDK reports it (logical size x scale), which wl_fixed rounding of 1.6 moves off the mode by a few pixels, so the size is shown, not judged.
 fn display_check(
     services: &str,
     moved: DisplayModel,
     rotated: DisplayModel,
-    declared: bool,
 ) -> Result<String, String> {
     let all = displays(services);
+    let turn = |d: &DisplayModel| (d.rotation, d.panel_half_turn);
     let same = |d: &DisplayModel, w: &DisplayModel| {
-        d.dpi == w.dpi && d.refresh_hz == w.refresh_hz && d.rotation == w.rotation
+        d.dpi == w.dpi && d.refresh_hz == w.refresh_hz && turn(d) == turn(w)
     };
-    if declared {
-        // a declared display keeps rotation 0 (the monitor's turn is invisible to the app): the turned output's own report (its monitor at the turned rotation) changes nothing.
-        // Its monitor is matched, not the last line: a repeat of the moved monitor is also an unchanged report and would stand in for a lost turn
-        let turned_unchanged = display_reports(services)
-            .iter()
-            .any(|r| r.monitor.rotation == rotated.rotation && !r.changed);
-        if all.len() == 1 && same(&all[0], &moved) && turned_unchanged {
-            return Ok(format!(
-                "{} then the turned output unchanged",
-                all[0].to_arg()
-            ));
-        }
-        return Err(format!(
-            "displays {:?}, want one change to dpi {} and an unchanged report of the monitor at rotation {}",
-            all.iter().map(DisplayModel::to_arg).collect::<Vec<_>>(),
-            moved.dpi,
-            rotated.rotation
-        ));
-    }
     // the window opened on the gates' display (no change), moved once, then its output turned
     if all.len() == 2 && same(&all[0], &moved) && same(&all[1], &rotated) {
         Ok(format!("{} then {}", all[0].to_arg(), all[1].to_arg()))
     } else {
         Err(format!(
-            "displays {:?}, want two changes: dpi {} at {} Hz rotation {}, then rotation {}",
+            "displays {:?}, want two changes: dpi {} at {} Hz (rotation, half turn) {:?}, then {:?}",
             all.iter().map(DisplayModel::to_arg).collect::<Vec<_>>(),
             moved.dpi,
             moved.refresh_hz,
-            moved.rotation,
-            rotated.rotation
+            turn(&moved),
+            turn(&rotated)
         ))
     }
 }
@@ -691,7 +668,7 @@ mod tests {
         assert_eq!(d.dpi, 256);
     }
 
-    /// wayland.xml counter-clockwise turns as Android's clockwise ROTATION_*: 180 stays 180, 90 is ROTATION_270 with the sides swapped, 270 is ROTATION_90.
+    /// wayland.xml counter-clockwise turns as Android's clockwise ROTATION_*: 180 is not told (ROTATION_0), 90 is ROTATION_270 with the sides swapped, 270 is ROTATION_90.
     #[test]
     fn output_transform_is_the_display_rotation() {
         let turned = |transform| {
@@ -703,35 +680,23 @@ mod tests {
             (d.rotation, d.width, d.height)
         };
         assert_eq!(turned(0), (0, 1920, 1200));
-        assert_eq!(turned(ROTATED_TRANSFORM), (2, 1920, 1200));
+        assert_eq!(turned(ROTATED_TRANSFORM), (0, 1920, 1200));
         assert_eq!(turned(1), (3, 1200, 1920));
         assert_eq!(turned(3), (1, 1200, 1920));
     }
 
-    /// Declared: the turn passes only on the turned monitor's own report. A lost turn whose place a repeat of the moved monitor's report takes (both unchanged) is red.
+    /// The half turn must reach the services: the moved display alone, or one still unturned, is red.
     #[test]
-    fn declared_display_needs_the_turns_own_report() {
-        let line = |monitor: &str, unchanged: bool| {
-            format!(
-                "services: monitor {monitor} from uid 10000: display 658x1462@60,256,0{}\n",
-                if unchanged { UNCHANGED } else { "" }
-            )
+    fn display_needs_the_half_turn() {
+        let line = |display: &str| {
+            format!("services: monitor {display} from uid 10000: display {display}\n")
         };
-        let (moved, turned) = ("1920x1200@60,256,0", "1920x1200@60,256,2");
-        let start = "services: monitor 1920x1200@60,160,0 from uid 10000: display 411x914@60,160,0 unchanged\n";
-        let display = DisplayModel::parse_arg("658x1462@60,256,0").expect("model");
-        let rotated = DisplayModel::parse_arg(turned).expect("model");
-        let check = |log: String| display_check(&log, display, rotated, true);
-        assert!(
-            check(format!(
-                "{start}{}{}",
-                line(moved, false),
-                line(turned, true)
-            ))
-            .is_ok()
-        );
-        let repeat = format!("{start}{}{}", line(moved, false), line(moved, true));
-        assert!(check(repeat).is_err());
+        let (moved, turned) = ("1920x1200@60,256,0", "1920x1200@60,256,0+180");
+        let model = |m: &str| DisplayModel::parse_arg(m).expect("model");
+        let check = |log: String| display_check(&log, model(moved), model(turned));
+        assert!(check(line(moved) + &line(turned)).is_ok());
+        assert!(check(line(moved)).is_err());
+        assert!(check(line(moved) + &line(moved)).is_err());
     }
 
     #[test]

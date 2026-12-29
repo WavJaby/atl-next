@@ -34,7 +34,7 @@ pub fn period_ns(refresh_hz: f32) -> i64 {
 }
 
 /// The default display: size in pixels as shown now (a quarter-turned panel's sides swapped: DisplayInfo.logicalWidth/Height), refresh rate in Hz, density in dots per inch (DisplayMetrics.densityDpi),
-/// rotation (Surface.ROTATION_*, the compositor's output transform: platform layer `Monitor::rotation`), the panel's size in mm when known (`physical_mm`).
+/// rotation (Surface.ROTATION_*, from the compositor's output transform: platform layer `Monitor::rotation`, see [`DisplayModel::from_monitor`]), the panel's size in mm when known (`physical_mm`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DisplayModel {
     pub width: i32,
@@ -42,6 +42,8 @@ pub struct DisplayModel {
     pub refresh_hz: f32,
     pub dpi: i32,
     pub rotation: i32,
+    /// The desktop turned the monitor by 180 degrees and apps are not told ([`DisplayModel::from_monitor`]): a reading in the panel's frame (a real accelerometer) takes the turn itself (atl-services sensor.rs).
+    pub panel_half_turn: bool,
     /// The panel's width and height in mm, natural orientation (the platform's `Monitor::physical_mm`); `None`: unknown (the host reports 0) or a declared display (no panel: AOSP's overlay). Source of the physical dpi (display.rs `physical_dpi`).
     pub physical_mm: Option<(u32, u32)>,
 }
@@ -55,6 +57,7 @@ impl Default for DisplayModel {
             refresh_hz: 60.0,
             dpi: DENSITY_DEFAULT,
             rotation: ROTATION_0,
+            panel_half_turn: false,
             physical_mm: None,
         }
     }
@@ -63,7 +66,9 @@ impl Default for DisplayModel {
 impl DisplayModel {
     /// The monitor as Android's display: its mode in physical pixels, its rate (`None`: the default's), and density `160 x scale` (maintainer, 2026-11-05: 1 dp = 1 desktop logical pixel; the density is
     /// not the panel's dpi, which is `physical_dpi` from `physical_mm`). The scale is physical per logical pixel (Wayland `wp_fractional_scale_v1` / GDK monitor scale). `quarter_turns` is the rotation (clockwise,
-    /// Surface.ROTATION_*), taken mod 4. `physical_mm`: the panel's size, `None` or a zero side = unknown.
+    /// Surface.ROTATION_*), taken mod 4.
+    /// A half turn is not told: the picture is upright for the person and the size is the same, and Android shows no app at ROTATION_180 by default (DisplayRotation.rotationForOrientation, config_allowAllRotations false; an upside-down mounted panel is hidden likewise), so games do not compensate for it (tilt read reversed). It reads as ROTATION_0 with [`DisplayModel::panel_half_turn`]. Quarter turns stay: they swap the sides.
+    /// `physical_mm`: the panel's size, `None` or a zero side = unknown.
     pub fn from_monitor(
         width: u32,
         height: u32,
@@ -73,12 +78,18 @@ impl DisplayModel {
         physical_mm: Option<(u32, u32)>,
     ) -> Self {
         let clamp = |v: u32| i32::try_from(v).unwrap_or(i32::MAX).max(1);
+        let half = quarter_turns % 4 == 2;
         DisplayModel {
             width: clamp(width),
             height: clamp(height),
             refresh_hz: refresh_hz.unwrap_or(DisplayModel::default().refresh_hz),
             dpi: (f64::from(DENSITY_DEFAULT) * scale).round().max(1.0) as i32,
-            rotation: i32::from(quarter_turns % 4),
+            rotation: if half {
+                ROTATION_0
+            } else {
+                i32::from(quarter_turns % 4)
+            },
+            panel_half_turn: half,
             physical_mm: physical_mm.filter(|&(w, h)| w > 0 && h > 0),
         }
     }
@@ -120,10 +131,10 @@ impl DisplayModel {
         }
     }
 
-    /// `WxH@hz,dpi,rotation[,mmW,mmH]`, e.g. `1920x1080@59.94,240,1`, or `2880x1800@120,256,0,302,189` with the panel's size. Sizes, rate and dpi must be positive, the rotation a Surface.ROTATION_* value (0..=3),
+    /// `WxH@hz,dpi,rotation[+180][,mmW,mmH]` (`+180`: [`DisplayModel::panel_half_turn`]), e.g. `1920x1080@59.94,240,1`, or `2880x1800@120,256,0,302,189` with the panel's size. Sizes, rate and dpi must be positive, the rotation a Surface.ROTATION_* value (0..=3),
     /// a panel side positive.
     pub fn parse_arg(s: &str) -> Result<Self, String> {
-        let bad = || format!("{s}: not WxH@hz,dpi,rotation[,mmW,mmH]");
+        let bad = || format!("{s}: not WxH@hz,dpi,rotation[+180][,mmW,mmH]");
         let (size, rest) = s.split_once('@').ok_or_else(bad)?;
         let (w, h) = size.split_once('x').ok_or_else(bad)?;
         let fields: Vec<&str> = rest.split(',').collect();
@@ -131,6 +142,10 @@ impl DisplayModel {
             [hz, dpi, rotation] => (hz, dpi, rotation, None),
             [hz, dpi, rotation, mm_w, mm_h] => (hz, dpi, rotation, Some((mm_w, mm_h))),
             _ => return Err(bad()),
+        };
+        let (rotation, panel_half_turn) = match rotation.strip_suffix("+180") {
+            Some(rotation) => (rotation, true),
+            None => (rotation, false),
         };
         let physical_mm = match panel {
             Some((mm_w, mm_h)) => Some((
@@ -145,6 +160,7 @@ impl DisplayModel {
             refresh_hz: hz.parse().map_err(|_| bad())?,
             dpi: dpi.parse().map_err(|_| bad())?,
             rotation: rotation.parse().map_err(|_| bad())?,
+            panel_half_turn,
             physical_mm,
         };
         // NaN fails the refresh-rate test too; to_arg omits an unknown panel size, so a zero side is refused
@@ -161,14 +177,19 @@ impl DisplayModel {
         }
     }
 
-    /// The `WxH@hz,dpi,rotation[,mmW,mmH]` form of this model: what atld passes on as `--monitor`, and what the registry carries.
+    /// The `WxH@hz,dpi,rotation[+180][,mmW,mmH]` form of this model: what atld passes on as `--monitor`, and what the registry carries.
     pub fn to_arg(&self) -> String {
         let panel = self
             .physical_mm
             .map_or_else(String::new, |(mm_w, mm_h)| format!(",{mm_w},{mm_h}"));
         format!(
-            "{}x{}@{},{},{}{panel}",
-            self.width, self.height, self.refresh_hz, self.dpi, self.rotation
+            "{}x{}@{},{},{}{}{panel}",
+            self.width,
+            self.height,
+            self.refresh_hz,
+            self.dpi,
+            self.rotation,
+            if self.panel_half_turn { "+180" } else { "" }
         )
     }
 }
@@ -208,7 +229,7 @@ impl Declaration {
 
 impl DisplayModel {
     /// The display every reader takes: the monitor itself with no declaration. Declared: the dp size at the monitor's density (px = round(dp x dpi / 160)), the monitor's dpi and refresh,
-    /// rotation 0 (the monitor's turn is how the panel is mounted, invisible to the app), no panel size (an overlay display has none: xdpi = densityDpi, AOSP OverlayDisplayAdapter).
+    /// rotation 0 (the monitor's turn is how the panel is mounted, invisible to the app; [`DisplayModel::panel_half_turn`] stays, readings need it), no panel size (an overlay display has none: xdpi = densityDpi, AOSP OverlayDisplayAdapter).
     /// Refused when a side falls outside MIN_PX..=MAX_PX.
     pub fn of(monitor: DisplayModel, declared: Option<Declaration>) -> Result<Self, String> {
         let Some(declared) = declared else {
@@ -234,6 +255,7 @@ impl DisplayModel {
             refresh_hz: monitor.refresh_hz,
             dpi: monitor.dpi,
             rotation: ROTATION_0,
+            panel_half_turn: monitor.panel_half_turn,
             physical_mm: None,
         })
     }
@@ -287,7 +309,7 @@ mod tests {
         );
     }
 
-    /// The laptop in portrait (a quarter turn): the shown size is 1600x2560, the panel's natural size stays 2560x1600; a half turn keeps the sides.
+    /// The laptop in portrait (a quarter turn): the shown size is 1600x2560, the panel's natural size stays 2560x1600; a half turn keeps the sides and is not told.
     #[test]
     fn rotation_and_natural_size() {
         let p = DisplayModel::from_monitor(1600, 2560, None, 1.6, 1, None);
@@ -295,11 +317,11 @@ mod tests {
         let p = DisplayModel::from_monitor(1600, 2560, None, 1.6, 3, None);
         assert_eq!(p.natural_size(), (2560, 1600));
         let f = DisplayModel::from_monitor(2560, 1600, None, 1.6, 2, None);
-        assert_eq!((f.rotation, f.natural_size()), (2, (2560, 1600)));
+        assert_eq!((f.rotation, f.natural_size()), (0, (2560, 1600)));
     }
 
     /// Hand values: 658x1462 at 120 Hz, 256 dpi turned a quarter is 1462x658 with rotation 1, whose natural size is 658x1462 again. Turned to 0 or to its own rotation it is the same model;
-    /// a half turn keeps the sides.
+    /// a half turn keeps the sides and is not told.
     #[test]
     fn turned_swaps_the_sides_of_the_natural_size() {
         let unturned = DisplayModel {
@@ -308,6 +330,7 @@ mod tests {
             refresh_hz: 120.0,
             dpi: 256,
             rotation: 0,
+            panel_half_turn: false,
             physical_mm: None,
         };
         let turned = unturned.turned(1);
@@ -319,6 +342,7 @@ mod tests {
                 refresh_hz: 120.0,
                 dpi: 256,
                 rotation: 1,
+                panel_half_turn: false,
                 physical_mm: None,
             }
         );
@@ -333,6 +357,19 @@ mod tests {
     }
 
     /// Fractional rates and other sizes parse; the form round-trips.
+    /// wl_output 180: apps see the unturned display of the same size, the flag kept through the registry's form; quarter turns are told.
+    #[test]
+    fn a_half_turn_is_not_told_to_apps() {
+        let at = |turns| DisplayModel::from_monitor(1920, 1080, Some(60.0), 1.0, turns, None);
+        let half = at(2);
+        assert_eq!((half.width, half.height, half.rotation), (1920, 1080, 0));
+        assert!(half.panel_half_turn && !at(0).panel_half_turn);
+        assert_eq!(half.to_arg(), "1920x1080@60,160,0+180");
+        assert_eq!(DisplayModel::parse_arg(&half.to_arg()), Ok(half));
+        assert_eq!((at(1).rotation, at(3).rotation), (1, 3));
+        assert!(!at(1).panel_half_turn && !at(3).panel_half_turn);
+    }
+
     #[test]
     fn parse_and_round_trip() {
         let m = DisplayModel::parse_arg("1920x1080@59.94,240,3").expect("parse");

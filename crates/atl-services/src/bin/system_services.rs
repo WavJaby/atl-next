@@ -1267,6 +1267,7 @@ fn main() -> Result<()> {
             a.sensor_injection.as_deref(),
             (!a.no_sensor_focus_check).then(|| Arc::clone(&focus)),
         );
+        hub.follow_panel(tasks.panel_half_turn());
         writeln!(
             std::io::stderr(),
             "sensor: {} sensors listed",

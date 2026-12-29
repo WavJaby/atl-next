@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::desktop_bounds::{ActivityInput, Rect, initial_bounds};
@@ -225,6 +226,8 @@ pub struct Tasks<C> {
     state: Mutex<State<C>>,
     /// The host's UI language tag (BCP-47), fixed at start; every service's global configuration reads it here, none keeps a copy.
     locale: Option<String>,
+    /// [`DisplayModel::panel_half_turn`] of the display now, written under `state'`s lock; the sensor hub reads it per reading (sensor.rs `follow_panel`)
+    panel_half_turn: Arc<AtomicBool>,
     /// by pid, each app process's window list receiver (lock order: this, then `state`)
     sinks: Mutex<Vec<(i32, WindowSink<C>)>>,
 }
@@ -275,8 +278,14 @@ impl<C: Clone + PartialEq> Tasks<C> {
         Ok(Tasks {
             state: Mutex::new(State::new(declared, display)),
             locale,
+            panel_half_turn: Arc::new(AtomicBool::new(display.panel_half_turn)),
             sinks: Mutex::default(),
         })
+    }
+
+    /// Whether the desktop turned the panel by 180 without apps being told, following each monitor report ([`Tasks::set_monitor`]).
+    pub fn panel_half_turn(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.panel_half_turn)
     }
 
     /// The display now: [`DisplayModel::of`] of the monitor and the declaration, turned by the fixed-orientation rotation ([`Tasks::request_orientation`]), unchanged by any window's size ([`Tasks::set_monitor`]).
@@ -631,6 +640,8 @@ impl<C: Clone + PartialEq> Tasks<C> {
             display = display.turned(st.rotation);
         }
         let old = std::mem::replace(&mut st.display, display);
+        self.panel_half_turn
+            .store(display.panel_half_turn, Ordering::Relaxed);
         if display == old {
             return Ok((DisplayChange::Unchanged, display));
         }
