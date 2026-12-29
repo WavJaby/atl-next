@@ -2345,7 +2345,7 @@ const FIRST_CONFIG: &str = "firstConfig";
 const FIXED_FORMATS: [i32; 4] = [0x1, 0x2, 0x4, 0x2B];
 /// The line atl_jni_test.c `guestLog` writes through the guest's liblog, as the launcher's logdw receiver records it (`<W> liblog/<tag>: <text>`, log.rs `format`): priority, tag and text all checked.
 const GUEST_LOG: &str = " W liblog/AtlJniGuest: guest liblog 42";
-/// The NativeBridge core's line at each thread's detach (atl-native-bridge engine/thread.rs `detach`): `attached A, detached D`. By the run's end every thread that ran guest code has exited except the main thread: A = D + 1.
+/// The NativeBridge core's line at each thread's detach (atl-native-bridge engine/thread.rs `detach`): `attached A, detached D`. By the run's end every thread that ran guest code has exited except the main thread and, once a guest data source was closed, AOSP's `mediaCloser`.
 const BRIDGE1_DETACH: &str = "atl-native-bridge: thread detached (attached ";
 /// The log prefix of atl_jni_es1.c's lines, `row <y> <hex>` (RGBA bytes, row 0 first) and `version ...`: liblog writes ` W liblog/<tag>: <text>`, the tag `AtlEs1`.
 const ES1_LOG: &str = "liblog/AtlEs1: ";
@@ -2745,12 +2745,14 @@ fn bridge1_call_failures(
             .split_once(", detached ")?;
         Some((a.parse::<u32>().ok()?, d.parse::<u32>().ok()?))
     });
+    // the main thread; after mediaProbe also AOSP's `mediaCloser` (RemoteMediaExtractor.cpp: one per process, never ends), which runs the guest data source's close callback
+    let live = 1 + u32::from(!deferred.contains(&"mediaProbe"));
     match balance {
-        Some((a, d)) if a == d + 1 => {}
+        Some((a, d)) if a == d + live => {}
         // no row that starts a thread ran (a 32-bit fixture defers them), so no thread detached
         None if deferred.contains(&"tlsCounterFreshThread") && deferred.contains(&"threadSum") => {}
         other => whys.push(format!(
-            "bridge1 threads: want attached = detached + 1 (the main thread), got {other:?}"
+            "bridge1 threads: want attached = detached + {live} (threads that never end), got {other:?}"
         )),
     }
     rows.extend(whys.into_iter().map(RowMiss::Wrong));
