@@ -1247,7 +1247,7 @@ static void *media_extract(void *read_at)
         'R', 'I', 'F', 'F', (36 + 2 * MEDIA_FRAMES) & 0xff, (36 + 2 * MEDIA_FRAMES) >> 8, 0, 0, 'W', 'A', 'V', 'E',
         'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0,
         'd', 'a', 't', 'a', (2 * MEDIA_FRAMES) & 0xff, (2 * MEDIA_FRAMES) >> 8, 0, 0};
-    uint8_t wav[MEDIA_WAV_BYTES], pcm[2 * MEDIA_FRAMES], sample[4096];
+    uint8_t wav[MEDIA_WAV_BYTES], pcm[2 * MEDIA_FRAMES], sample[2 * MEDIA_FRAMES]; // a sample may hold the whole track: AOSP's readSampleData refuses a smaller buffer (-ENOMEM)
     memcpy(wav, header, sizeof header);
     for (int k = 44; k < MEDIA_WAV_BYTES; k++) wav[k] = (uint8_t)(k * 7);
     struct media_source s = {wav, (int)syscall(__NR_memfd_create, "atl-media", 0), 0};
