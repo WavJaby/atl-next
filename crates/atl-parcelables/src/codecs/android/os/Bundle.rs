@@ -6,7 +6,7 @@
 //! Descriptors are not refused here. AOSP refuses them where it takes a Bundle from an app (`hasFileDescriptors()` in ActivityManagerService / BroadcastController: [`Bundle::has_file_descriptors`]); the services do the same at those call sites.
 //! `entries` / `put_all` need the body as bytes and refuse (counted) a body with objects (Parcel::marshal, patches/aosp/frameworks/native/0003); `Bundle` has no `PartialEq`: a body with objects has no bytes to compare.
 //! `put`, `parcelable` and `put_parcelable` work on the entries' byte ranges instead ([`entry_spans`]): a new body is the old body's ranges and the new entry, each copied with `append_from`, which carries the objects inside a range to the new object table.
-//! A range is never cut through an object because entries start and end at value boundaries; a binder value's width is libbinder's own (read it back at its position), every other kind's is its wire form.
+//! A range is never cut through an object because entries start and end at value boundaries; every value is walked by its wire form (a binder by [`FLAT_BINDER_BYTES`]).
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -183,6 +183,8 @@ const VAL_SPARSEARRAY: i32 = 12;
 const VAL_BYTEARRAY: i32 = 13;
 const VAL_STRINGARRAY: i32 = 14;
 const VAL_IBINDER: i32 = 15;
+/// Parcel.writeStrongBinder on a kernel Parcel: a `flat_binder_object` (header type u32, flags u32, binder u64, cookie u64) and the int32 stability word (Parcel::finishFlattenBinder).
+const FLAT_BINDER_BYTES: usize = 24 + 4;
 const VAL_PARCELABLEARRAY: i32 = 16;
 const VAL_OBJECTARRAY: i32 = 17;
 pub(crate) const VAL_INTARRAY: i32 = 18;
@@ -305,16 +307,16 @@ struct Span {
 }
 
 /// Where each entry of `body` (a map body: int32 count, then per entry a String16 key and a Parcel.writeValue value) lies, and the data they lie in. Values are walked past by wire form, never decoded:
-/// a length-prefixed kind by its prefix, a binder (VAL_IBINDER, a flat object and a stability word whose width is libbinder's) by reading it back at its position. A kind outside the walk, or
+/// a length-prefixed kind by its prefix, a binder (VAL_IBINDER) by [`FLAT_BINDER_BYTES`]. A kind outside the walk, or
 /// bytes left over after the last entry, are refused (counted): the ranges would not be trustworthy.
 fn entry_spans(body: &Parcel) -> Result<(Vec<u8>, Vec<Span>)> {
     let (bytes, _) = body.data_with_objects();
-    let spans = spans_in(body, &bytes, 0, bytes.len())?;
+    let spans = spans_in(&bytes, 0, bytes.len())?;
     Ok((bytes, spans))
 }
 
 /// The entries of the map body at `bytes[from..to]` (`bytes` = `body`'s data; a nested Bundle's body lies inside its parent's): [`entry_spans`] of one level, with offsets into `bytes`.
-fn spans_in(body: &Parcel, bytes: &[u8], from: usize, to: usize) -> Result<Vec<Span>> {
+fn spans_in(bytes: &[u8], from: usize, to: usize) -> Result<Vec<Span>> {
     let region = bytes.get(from..to).ok_or(StatusCode::NOT_ENOUGH_DATA)?;
     let mut w = Words(region);
     let offset = |w: &Words| to - w.0.len();
@@ -328,15 +330,7 @@ fn spans_in(body: &Parcel, bytes: &[u8], from: usize, to: usize) -> Result<Vec<S
             .ok_or_else(|| crate::refuse("android.os.Bundle (null key)"))?;
         let kind = w.i32()?;
         let value = offset(&w);
-        if kind == VAL_IBINDER {
-            let p = body.borrowed_ref();
-            p.set_data_position_checked(len_i32(value)?)?;
-            r_binder(p)?;
-            let next = usize::try_from(p.get_data_position()).map_err(|_| StatusCode::BAD_VALUE)?;
-            w = Words(bytes.get(next..to).ok_or(StatusCode::NOT_ENOUGH_DATA)?);
-        } else {
-            w.skip_value(kind)?;
-        }
+        w.skip_value(kind)?;
         spans.push(Span {
             key,
             kind,
@@ -391,7 +385,7 @@ fn kind_name(kind: i32, class: Option<String>) -> String {
 const KEY_TYPES_DEPTH: usize = 4;
 
 /// `key=Type` per entry of `spans`, space-joined; a Bundle value is followed by its own entries in braces.
-fn render_spans(body: &Parcel, bytes: &[u8], spans: &[Span], depth: usize) -> String {
+fn render_spans(bytes: &[u8], spans: &[Span], depth: usize) -> String {
     let word = |at: usize| {
         let chunk = bytes.get(at..at + 4)?;
         Some(i32::from_ne_bytes(chunk.try_into().ok()?))
@@ -414,9 +408,9 @@ fn render_spans(body: &Parcel, bytes: &[u8], spans: &[Span], depth: usize) -> St
                 Some(n) => {
                     // the length word, the magic, then the body
                     let from = s.value + 8;
-                    match spans_in(body, bytes, from, from + n as usize) {
+                    match spans_in(bytes, from, from + n as usize) {
                         Ok(inner) => {
-                            format!("{{{}}}", render_spans(body, bytes, &inner, depth - 1))
+                            format!("{{{}}}", render_spans(bytes, &inner, depth - 1))
                         }
                         Err(e) => format!("{{unwalkable {e:?}}}"),
                     }
@@ -495,7 +489,7 @@ impl Bundle {
             Ok((bytes, spans)) => format!(
                 "{} keys: {}",
                 spans.len(),
-                render_spans(&body, &bytes, &spans, KEY_TYPES_DEPTH)
+                render_spans(&bytes, &spans, KEY_TYPES_DEPTH)
             ),
             Err(e) => format!("unwalkable {e:?}"),
         }
@@ -796,12 +790,13 @@ impl Bundle {
 
     /// The text entries in map order: VAL_STRING and CharSequence values as their plain text (spans dropped), every other key with `None`.
     /// A value the walk cannot pass (a kind with no modelled form, an unknown span, a bad length) stops it: the entries before it stay in
-    /// `entries`, and `lost` names its key and kind. The refusal is counted by `refuse`. A body with binder or file descriptor objects has no bytes: `Err`.
+    /// `entries`, and `lost` names its key and kind. The refusal is counted by `refuse`. Objects in the body are walked past like any bytes, never interpreted.
     pub fn texts(&self) -> Result<Texts> {
         if self.body.lock().get_data_size() == 0 {
             return Ok(Texts::default());
         }
-        let bytes = self.body_bytes()?;
+        // not `body_bytes`: apps put a picture's descriptor, a PendingIntent or a session token beside the texts, and `marshal` refuses those
+        let (bytes, _) = self.body.lock().data_with_objects();
         let mut w = Words(&bytes);
         let n = w.i32()?;
         let mut out = Texts::default();
@@ -919,18 +914,21 @@ impl Words<'_> {
                 let n = self.count()?.unwrap_or(0);
                 self.skip(n.next_multiple_of(4))
             }
-            VAL_INTARRAY | VAL_BOOLEANARRAY | VAL_FLOATARRAY | VAL_SHORTARRAY | VAL_CHARARRAY => self.skip_array(4),
+            VAL_INTARRAY | VAL_BOOLEANARRAY | VAL_FLOATARRAY | VAL_SHORTARRAY | VAL_CHARARRAY => {
+                self.skip_array(4)
+            }
             VAL_LONGARRAY | VAL_DOUBLEARRAY => self.skip_array(8),
             // writeSparseBooleanArray: count (-1 null), then an int key and an int-sized byte per entry
             VAL_SPARSEBOOLEANARRAY => self.skip_array(8),
             // writeSize: two ints; writeSizeF: two floats
             VAL_SIZE | VAL_SIZEF => self.skip(8),
+            VAL_IBINDER => self.skip(FLAT_BINDER_BYTES),
             _ => Err(crate::refuse("android.os.Bundle (value type)")),
         }
     }
 }
 
-/// A body's bytes as [`SpanWire`]. A binder (a flat object) has no bytes here: refused, as `texts` refuses binder bodies.
+/// A body's bytes as [`SpanWire`]. A binder inside a span (EasyEditSpan) is not modelled: refused.
 impl SpanWire for Words<'_> {
     fn int32(&mut self) -> Result<i32> {
         self.i32()
@@ -1123,22 +1121,6 @@ mod tests {
         }
     }
 
-    /// A Spanned CharSequence (TextUtils.writeToParcel): kind 0, the String8, then per span its id, payload, start, end and flags; 0 ends.
-    fn spanned(text: &str, spans: &[(i32, Vec<u8>)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        word(&mut out, 0);
-        string8(&mut out, text);
-        for (id, payload) in spans {
-            word(&mut out, *id);
-            out.extend_from_slice(payload);
-            for w in [0, 4, 0] {
-                word(&mut out, w);
-            }
-        }
-        word(&mut out, 0);
-        out
-    }
-
     fn payload(words: &[i32]) -> Vec<u8> {
         let mut out = Vec::new();
         for w in words {
@@ -1158,8 +1140,16 @@ mod tests {
                 VAL_CHARSEQUENCE,
                 spanned("Hello", &[(7, payload(&[1, 0])), (2, payload(&[0xff0000]))]),
             ),
-            ("android.text", VAL_CHARSEQUENCE, spanned("link", &[(11, url)])),
-            ("android.subText", VAL_CHARSEQUENCE, spanned("bold", &[(7, payload(&[1, 0]))])),
+            (
+                "android.text",
+                VAL_CHARSEQUENCE,
+                spanned("link", &[(11, url)]),
+            ),
+            (
+                "android.subText",
+                VAL_CHARSEQUENCE,
+                spanned("bold", &[(7, payload(&[1, 0]))]),
+            ),
         ]);
         let t = b.texts().expect("texts");
         assert_eq!(t.lost, None);
@@ -1173,7 +1163,7 @@ mod tests {
         );
     }
 
-    /// An unmodelled kind (VAL_IBINDER 15) after the title: the title stays, the rest is lost and the cause names key and kind.
+    /// An unmodelled kind (99) after the title: the title stays, the rest is lost and the cause names key and kind.
     #[test]
     fn unreadable_value_keeps_the_texts_before_it() {
         let b = bundle_of(&[
@@ -1182,13 +1172,16 @@ mod tests {
                 put_string(&mut p, &Some("T".into()));
                 p
             }),
-            ("k", 15, Vec::new()),
+            ("k", 99, Vec::new()),
             ("android.text", VAL_STRING, Vec::new()),
         ]);
         let t = b.texts().expect("texts");
-        assert_eq!(t.entries, vec![("android.title".to_owned(), Some("T".to_owned()))]);
+        assert_eq!(
+            t.entries,
+            vec![("android.title".to_owned(), Some("T".to_owned()))]
+        );
         let lost = t.lost.expect("a lost value");
-        assert!(lost.starts_with("key k kind 15: "), "{lost}");
+        assert!(lost.starts_with("key k kind 99: "), "{lost}");
     }
 
     /// Hostile lengths (negative, past the body) stop the walk as refusals, not panics.
@@ -1218,7 +1211,10 @@ mod tests {
         ]);
         let t = b.texts().expect("texts");
         assert_eq!(t.lost, None);
-        assert_eq!(t.entries.last(), Some(&("android.title".to_owned(), Some("T".to_owned()))));
+        assert_eq!(
+            t.entries.last(),
+            Some(&("android.title".to_owned(), Some("T".to_owned())))
+        );
     }
 
     /// A Parcelable value reads back as the type it was written from, only under its own class; `put` replaces the key and keeps mHasIntent.
@@ -1263,5 +1259,88 @@ mod tests {
                 ("x".to_owned(), Value::String(Some("y".to_owned())))
             ]
         );
+    }
+
+    /// A notification with a picture descriptor and a binder among its extras: both texts are read, and the walk's binder width is libbinder's.
+    #[test]
+    fn texts_read_a_body_with_objects() {
+        let mut body = Parcel::new();
+        let string = |p: &mut Parcel, s: &str| p.write(&Some(s.to_owned())).expect("string");
+        body.write(&4i32).expect("count");
+        string(&mut body, "android.title");
+        body.write(&VAL_STRING).expect("kind");
+        string(&mut body, "T");
+
+        string(&mut body, "android.picture");
+        body.write(&VAL_PARCELABLE).expect("kind");
+        let prefix = body.get_data_position();
+        body.write(&0i32).expect("length");
+        let start = body.get_data_position();
+        string(&mut body, "android.os.ParcelFileDescriptor");
+        let fd = std::fs::File::open("/dev/null").expect("/dev/null");
+        body.write(&binder::ParcelFileDescriptor::new(fd))
+            .expect("descriptor");
+        let end = body.get_data_position();
+        body.set_data_position_checked(prefix).expect("seek");
+        body.write(&(end - start)).expect("length");
+        body.set_data_position_checked(end).expect("seek");
+
+        string(&mut body, "android.token");
+        body.write(&VAL_IBINDER).expect("kind");
+        let at = body.get_data_position();
+        body.write(&test_binder()).expect("binder");
+        assert_eq!(body.get_data_position() - at, FLAT_BINDER_BYTES as i32);
+
+        string(&mut body, "android.text");
+        body.write(&VAL_STRING).expect("kind");
+        string(&mut body, "after");
+        assert!(body.marshal().is_err(), "the body holds objects");
+
+        let b = Bundle {
+            magic: BUNDLE_MAGIC,
+            body: Body::new(body),
+            has_intent: false,
+        };
+        let t = b.texts().expect("texts");
+        assert_eq!(t.lost, None);
+        let text = |key: &str| {
+            t.entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(text("android.title").as_deref(), Some("T"));
+        assert_eq!(text("android.text").as_deref(), Some("after"));
+        assert_eq!(t.entries.len(), 4);
+        assert!(
+            b.key_types()
+                .contains("android.token=IBinder android.text=String")
+        );
+    }
+
+    fn test_binder() -> binder::SpIBinder {
+        use binder::binder_impl::{Binder, BorrowedParcel, TransactionCode};
+        use binder::{BinderFeatures, Interface, declare_binder_interface};
+        pub trait ITest: Interface {}
+        declare_binder_interface! {
+            ITest["atl.test.ITest"] {
+                native: BnTest(on_transact),
+                proxy: BpTest,
+            }
+        }
+        fn on_transact(
+            _: &dyn ITest,
+            _: TransactionCode,
+            _: &BorrowedParcel<'_>,
+            _: &mut BorrowedParcel<'_>,
+        ) -> std::result::Result<(), StatusCode> {
+            Err(StatusCode::UNKNOWN_TRANSACTION)
+        }
+        impl ITest for BpTest {}
+        impl ITest for Binder<BnTest> {}
+        struct Token;
+        impl Interface for Token {}
+        impl ITest for Token {}
+        BnTest::new_binder(Token, BinderFeatures::default()).as_binder()
     }
 }
