@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 31 Dec 2026 03:55:08 +0800
+Subject: [PATCH] hwui: punch an opaque hole with Clear, not DstOut
+
+DstOut at alpha 1 reads each destination pixel to multiply it by zero. A
+software canvas on uncached memory pays that read (seconds per window on a
+discrete GPU's linear buffer). Clear writes without reading. The pixels
+are equal at binary coverage (punchHole's own non-AA paint); under an
+antialiased clip, Skia rounds the two differently: partly covered edge
+pixels differ by one step. Other alpha values keep DstOut.
+
+Upstream-Status: Pending
+Patch-Reason: punchHole is internal to libhwui; no launcher, loader or environment setting chooses its blend mode
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ libs/hwui/SkiaCanvas.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libs/hwui/SkiaCanvas.cpp b/libs/hwui/SkiaCanvas.cpp
+index 7f5ca44f7cebfeae2a2068cbaae62254317f71c7..097caceefc08901e483e38bf5b8a99f4aca5288c 100644
+--- a/libs/hwui/SkiaCanvas.cpp
++++ b/libs/hwui/SkiaCanvas.cpp
+@@ -268,7 +268,9 @@ void SkiaCanvas::punchHole(const SkRRect& rect, float alpha) {
+     SkPaint paint = SkPaint();
+     paint.setColor(SkColors::kBlack);
+     paint.setAlphaf(alpha);
+-    paint.setBlendMode(SkBlendMode::kDstOut);
++    // Opaque hole: DstOut at alpha 1 is d * (1 - 1) = 0, also scaled by coverage, so Clear gives
++    // the same pixels without reading the destination (a CPU canvas on uncached memory pays that read).
++    paint.setBlendMode(alpha == 1.0f ? SkBlendMode::kClear : SkBlendMode::kDstOut);
+     mCanvas->drawRRect(rect, paint);
+ }
+ 
