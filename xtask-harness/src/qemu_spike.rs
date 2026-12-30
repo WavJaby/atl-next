@@ -1203,7 +1203,10 @@ fn cross_cas16_gate(
         cmd.arg(bin).arg("--engine-so");
         cmd
     };
-    cas16_gate(out, c.isa.starts_with("riscv64"), &run)
+    let riscv = cross::cargo_target(root, &c.host)?
+        .triple
+        .starts_with("riscv64");
+    cas16_gate(out, riscv, &run)
 }
 
 /// tests/refused.rs under qemu-user on the host row's baseline CPU: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side), every gate on `so`, then each of [`REFUSED_BREAKS`]. The runs are independent processes and run side by side.
