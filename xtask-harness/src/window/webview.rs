@@ -1129,7 +1129,7 @@ fn web_pids(atld: u32) -> Vec<u32> {
 }
 
 /// [`web_pids`], each probed for its confinement.
-fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
+pub(super) fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
     web_pids(atld)
         .into_iter()
         .map(|pid| WebProcess {
@@ -1142,6 +1142,78 @@ fn probe_web_processes(atld: u32) -> Vec<WebProcess> {
             .map_err(|e| format!("getpriority: {e}")),
         })
         .collect()
+}
+
+/// The web processes' main-thread nices at one step of the covering rule (atl-webview-linux `report_covers`, atl-broker `web_nice`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NiceAt {
+    pub step: String,
+    pub nices: Vec<i32>,
+}
+
+/// The nice of web processes nobody covers the window with.
+pub(super) const SMALL_PAGE_NICE: i32 = 10;
+/// A covering verdict's way to the web processes (a frame, the report, the broker's syscalls); generous for a loaded host.
+const NICE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a verdict expected to stay gets to change wrongly before it is read: many frames.
+const NICE_STILL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The nice of web processes whose page covers the window, from the rule: normal where this process's RLIMIT_NICE (atld's too) allows the way back.
+pub(super) fn covering_nice() -> i32 {
+    if atl_thread_tier::granted() >= 20 {
+        0
+    } else {
+        SMALL_PAGE_NICE
+    }
+}
+
+fn web_nices(atld: u32) -> Vec<i32> {
+    web_pids(atld)
+        .into_iter()
+        .filter_map(|pid| {
+            let pid = rustix::process::Pid::from_raw(pid.cast_signed());
+            rustix::process::getpriority_process(pid).ok()
+        })
+        .collect()
+}
+
+/// The nices at `step`. `still`: the verdict is to stay, so read after [`NICE_STILL`]; else read once every process has `want`, or at [`NICE_WAIT`].
+pub(super) fn nice_at(atld: u32, step: &str, want: i32, still: bool) -> NiceAt {
+    if still {
+        std::thread::sleep(NICE_STILL);
+    }
+    let end = std::time::Instant::now() + NICE_WAIT;
+    let nices = loop {
+        let n = web_nices(atld);
+        let done = !n.is_empty() && n.iter().all(|&x| x == want);
+        if still || done || std::time::Instant::now() >= end {
+            break n;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    NiceAt {
+        step: step.to_owned(),
+        nices,
+    }
+}
+
+/// Every web process had nice `want` at `step`.
+pub(super) fn nice_check(
+    liveness: &Result<Liveness, String>,
+    step: &str,
+    want: i32,
+) -> Result<String, String> {
+    let at = liveness
+        .as_ref()
+        .map_err(Clone::clone)?
+        .web_nice
+        .iter()
+        .find(|n| n.step == step)
+        .ok_or_else(|| format!("step `{step}` was not reached"))?;
+    if at.nices.is_empty() || at.nices.iter().any(|&n| n != want) {
+        return Err(format!("web process nices {:?}, want {want}", at.nices));
+    }
+    Ok(format!("web process nices {:?}", at.nices))
 }
 
 /// The fixture's renderer-gate lines (Main.java startRendererGate).

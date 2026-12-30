@@ -14,6 +14,9 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+# the webspawn channel's covering report
+atl-broker = { path = "../atl-broker" }
+libc.workspace = true
 atl-platform-ui-api = { path = "../atl-platform-ui-api" }
 tracing.workspace = true
 webkit6.workspace = true

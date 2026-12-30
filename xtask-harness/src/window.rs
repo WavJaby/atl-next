@@ -1680,6 +1680,8 @@ struct Liveness {
     web_processes: Option<Vec<webview::WebProcess>>,
     /// WebView stage: the web processes under atld at each phase of the renderer gate.
     renderer: Option<webview::Renderer>,
+    /// WebView overlay and ad stages: the web processes' nices at each step of the covering rule.
+    web_nice: Vec<webview::NiceAt>,
     /// The budgets of the absences that are misses (a pong, an ack, a minimize that never came), in order. A remote run's live.json carries none: its misses are judged (wait.rs `Miss`).
     #[serde(skip)]
     absent: Vec<Budget>,
@@ -1845,6 +1847,7 @@ fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent,
     })
 }
@@ -2011,6 +2014,7 @@ fn drive_resize(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent,
     })
 }
@@ -3639,8 +3643,8 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 Some(capture_probe) => webview::drive(p, &log, capture_probe, atld_pid),
                 None => Err(Miss::Wrong("no capture probe".to_owned())),
             },
-            (Stage::WebViewOverlay, _, _) => webview_overlay::drive(p, &log, tap_origin),
-            (Stage::WebViewAd, _, _) => webview_ad::drive(p, &log),
+            (Stage::WebViewOverlay, _, _) => webview_overlay::drive(p, &log, tap_origin, atld_pid),
+            (Stage::WebViewAd, _, _) => webview_ad::drive(p, &log, atld_pid),
             (Stage::UiBlock, _, _) => ui_block::drive(p, &log),
             // local only: the nested compositor's output is the gate output, whose rate the checks judge against too
             (Stage::SlowDisplay, _, _) => {
@@ -3990,7 +3994,7 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             c.subs
         }
         (Stage::WebViewAd, Some(_)) => {
-            let c = webview_ad::checks(&app);
+            let c = webview_ad::checks(&app, &liveness);
             timed = c.timed;
             c.subs
         }

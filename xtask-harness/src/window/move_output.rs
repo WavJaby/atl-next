@@ -160,6 +160,7 @@ pub fn drive(
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent: Vec::new(),
     })
 }

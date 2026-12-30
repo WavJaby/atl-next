@@ -1437,6 +1437,7 @@ pub fn drive(
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent,
     })
 }
@@ -1502,6 +1503,7 @@ pub fn drive_mouse_touch(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss>
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent,
     })
 }
