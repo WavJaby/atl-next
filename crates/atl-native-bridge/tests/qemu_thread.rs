@@ -4,7 +4,7 @@
 //! Env (xtask qemu_thread.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_NB_BOOT (the engine boot executable, crates/atl-qemu-boot), ATL_NB_THREADEXE (fixture.c, PIE), ATL_NB_LINKER, ATL_NB_VDSO (the arm64 NB images; `<nb>/libnative_bridge_guest_libc` among the guest library directories).
 //! Expected values come from the property store and the fixture's C source, never from the engine: xtask seeds `atl.qt.p.<i>` and `atl.qt.expect` into the area (ATL_PROP_AREA), and the provider's foreach must count exactly `atl.qt.expect` of them; qt_join(x) = x + 1000 (fixture.c `QT_JOIN_OFFSET`); the destructor stores the value its thread's key held at exit.
 //! Checks: (s) started, (p) foreach counts the seeded properties, (j) pthread_create's routine got its argument and its result reached pthread_join, (d) the key destructor ran at thread exit with the thread's value, (g) a guest thread's `pthread_getattr_np(pthread_self())` contains its sp and reports the size its attr asked for (fixture.c `QT_SMALL_STACK`), or bionic's default without an attr, which a fresh attr answers too, with a guard of one host page (the engine's default, bionic `PTHREAD_GUARD_SIZE`), (i) two host threads in concurrent down calls each keep a 64 KiB stack pattern intact while the other's is live, with sp in their own reported range and the two ranges disjoint, (k) guest setjmp / longjmp round trip from a deeper frame (fixture.c `QT_JMP_VALUE`, volatile local kept), (m) siglongjmp restores the mask sigsetjmp(b, 1) saved (SIGUSR1 unblocked again). Both run the guest libc's bionic setjmp.S: the NBS patch drops the arm64 setjmp stubs, so no host side exists. (x) a guest thread's pthread_exit, one frame below its routine, hands join its value (fixture.c `QT_EXIT_OFFSET`) and its key destructor runs with the thread's value. (r) getaddrinfo("localhost", "80", AF_INET stream, AI_CANONNAME) read in bionic's addrinfo layout (family, socktype, protocol, addrlen, port 80, 127.0.0.1, canonname), getnameinfo numeric back to "127.0.0.1" / "80", freeaddrinfo, gethostbyname("127.0.0.1"), gethostbyaddr(127.0.0.1) names it (engine/netdb.rs; fixture.c `qt_resolve`). (q) tr-first blocker 4: one guest handle per thread (engine/thread.rs `THREADS`): pthread_kill(handle, SIGUSR2) runs the handler on the target (its pthread_self equals the handle), the target's pthread_self equals pthread_create's handle, pthread_gettid_np(handle) is the target's gettid, join hands back the target's pthread_self, the creator's own handle differs (fixture.c `qt_kill`). (c) thread churn: created + joined guest threads give back every `Active::reserve` block (engine `unmap_window`, ABI 4.2; break `qt_keep_windows`) and leave no host heap or resident growth past `CHURN_BOUND` per thread (QEMU patch 0007, the ARM CPU finalizer; engine break `keep-cpu`).
-//! (w) a raw `clone` with exit signal 0 forks: a plain wait answers ECHILD, a `__WCLONE` wait the child, which has as many threads as a `fork` child: QEMU's RCU thread is rebuilt in both (fixture.c `qt_clone_signal`).
+//! (w) a raw `clone` with exit signal 0 forks: a plain wait answers ECHILD, a `__WCLONE` wait the child, which has as many threads as a `fork` child: QEMU's RCU thread is rebuilt in both (fixture.c `qt_clone_signal`). (f) a guest `fork()` while four guest threads spin: the child, with its one CPU and free engine locks, raw-clones a grandchild (which stops every CPU the child has), reaps it and exits 42 within the deadline (fixture.c `qt_fork`; QEMU's fork_start / fork_end, `atl_engine.fork_start`).
 //! Output: `qemu-thread: (x) ok` per check, `(x) FAIL <why>` otherwise, and one `qemu-thread: call-cost` line (not a check: the round trip of a no-op guest call on this thread). Exit 0 when all pass.
 #![expect(
     clippy::disallowed_types,
@@ -28,7 +28,7 @@ use atl_native_bridge::engine::{Config, Guest, qemu};
 use object::{Object, ObjectSymbol, read::elf::ElfFile64};
 
 /// The fixture functions the host calls, in the order `Expected::values` holds them.
-const SYMBOLS: [&str; 22] = [
+const SYMBOLS: [&str; 23] = [
     "qt_props_count",
     "qt_props_expected",
     "qt_join",
@@ -51,6 +51,7 @@ const SYMBOLS: [&str; 22] = [
     "qt_prop_unset",
     "qt_clone_signal",
     "qt_fresh_attr",
+    "qt_fork",
 ];
 /// bionic `PTHREAD_STACK_SIZE_DEFAULT` on LP64 (pthread_internal.h: 1 MiB less the 32 KiB `SIGNAL_STACK_SIZE_WITHOUT_GUARD`): what a fresh attr answers, and the guest stack of a thread created without an attr.
 const DEFAULT_STACK: u64 = (1 << 20) - (32 << 10);
@@ -281,6 +282,19 @@ fn started(r: Result<Guest, String>) -> u64 {
         } else {
             Err(format!(
                 "qt_clone_signal failed steps {cloned:#b} (bit 1 clone, 2 plain wait not ECHILD, 3 __WCLONE wait, 4 status, 5 not a fork child's threads; from bit 8 the clone child's wait status, from bit 24 the fork child's)"
+            ))
+        },
+    );
+
+    // SAFETY: as above; qt_fork creates spinning threads, forks, reaps the child with a deadline and joins them.
+    let forked = unsafe { guest.call(addr(22), 0, 0, 0) } as u64;
+    ok &= check(
+        'f',
+        if forked == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "qt_fork failed steps {forked:#b} (bit 1 create, 2 fork, 3 the child hung and was killed, 4 its status; from bit 8 the wait status)"
             ))
         },
     );

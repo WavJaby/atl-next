@@ -466,3 +466,68 @@ long qt_clone_signal(void) {
     // both wait statuses above the step bits, for the failure text
     return st == forked && !bad ? 0 : bad | (long)(st != forked) << 5 | (long)st << 8 | (long)forked << 24;
 }
+
+// A guest fork() while other guest threads run: the child must have one CPU, the engine's locks free. QT_SPINNERS threads run translated code all along; the child's raw clone(SIGCHLD) stops every CPU it believes is there, so a child that inherited theirs waits for ever. The child answers QT_FORK_STATUS. Failed steps as bits: 1 pthread_create, 2 fork, 3 the child hung (killed after QT_FORK_WAIT_MS), 4 its status, from bit 8 that wait status.
+#define QT_SPINNERS 4
+#define QT_FORK_STATUS 42
+#define QT_FORK_WAIT_MS 20000
+
+static volatile int qt_spin_stop;
+static volatile unsigned qt_spinning;
+
+static void *qt_spin_routine(void *arg) {
+    __atomic_add_fetch(&qt_spinning, 1, __ATOMIC_SEQ_CST);
+    while (!qt_spin_stop) {
+    }
+    return arg;
+}
+
+long qt_fork(void) {
+    pthread_t t[QT_SPINNERS];
+    long bad = 0;
+    int made = 0, st = 0;
+    qt_spin_stop = 0;
+    qt_spinning = 0;
+    for (; made < QT_SPINNERS; made++) {
+        if (pthread_create(&t[made], 0, qt_spin_routine, 0) != 0) {
+            bad |= 1L << 1;
+            break;
+        }
+    }
+    while (qt_spinning < (unsigned)made) {
+        usleep(1000);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        long grand = syscall(SYS_clone, (long)SIGCHLD, 0L, 0L, 0L, 0L);
+        if (grand == 0) {
+            syscall(SYS_exit_group, 0);
+        }
+        int reaped = 0;
+        if (grand < 0 || waitpid((pid_t)grand, &reaped, 0) != grand || reaped != 0) {
+            syscall(SYS_exit_group, 1);
+        }
+        syscall(SYS_exit_group, QT_FORK_STATUS);
+    }
+    if (pid < 0) {
+        bad |= 1L << 2;
+    } else {
+        int waited = 0;
+        pid_t got;
+        while ((got = waitpid(pid, &st, WNOHANG)) == 0 && waited++ < QT_FORK_WAIT_MS) {
+            usleep(1000);
+        }
+        if (got == 0) {
+            bad |= 1L << 3;
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        } else if (got != pid || !WIFEXITED(st) || WEXITSTATUS(st) != QT_FORK_STATUS) {
+            bad |= 1L << 4 | (long)st << 8;
+        }
+    }
+    qt_spin_stop = 1;
+    while (made > 0) {
+        pthread_join(t[--made], 0);
+    }
+    return bad;
+}

@@ -644,6 +644,30 @@ static void lookup_invalidated_rounds(void) {
 
 enum { FAR_SITES = 128, FAR_PAGES = 4, FAR_FILL = 1 << 14, FAR_THREADS = 6, FAR_MS = 1500 };
 
+// `add x0, x0, x1` FILL_ADDS times, x1 = 0 but unknown to the translator: no add can be folded, so each takes a host insn, 2 bytes or more. That bounds the code memory of a block from below on every host
+enum { FILL_ADDS = 40, FILL_WORDS = FILL_ADDS + 2, SEG_BLOCKS = 1 << 15 };
+#define MIN_CODE(blocks) ((long)(blocks) * FILL_ADDS * 2)
+_Static_assert(MIN_CODE(FAR_FILL) > 1 << 20, "far_links: sites and targets more than 1 MB apart");
+_Static_assert(MIN_CODE(SEG_BLOCKS) > 2 << 20, "code_segments: over 2 MB of code");
+typedef int (*add_t)(long, long);
+static void fill_adds(uint32_t *at) {
+    for (int k = 0; k < FILL_ADDS; k++) at[k] = 0x8b010000u;
+}
+
+// over 2 MB of blocks, each ends with a direct jump to the next: every such exit is taken before it is linked, wherever in the code memory its block lies, then run linked
+static void code_segments(void) {
+    uint32_t(*b)[FILL_WORDS] = map(NULL, SEG_BLOCKS * sizeof *b, PROT_READ | PROT_WRITE);
+    CHECK(b, "map");
+    for (int i = 0; i < SEG_BLOCKS; i++) {
+        fill_adds(b[i]);
+        b[i][FILL_ADDS] = 0x91000400u;  // add x0, x0, #1
+        b[i][FILL_ADDS + 1] = i == SEG_BLOCKS - 1 ? RET : b_to(4);
+    }
+    CHECK(!mprotect(b, SEG_BLOCKS * sizeof *b, PROT_READ | PROT_EXEC), "rx");
+    for (int n = 0; n < 3; n++) CHECK(((add_t)b[0])(n, 0) == n + SEG_BLOCKS, "every block of the chain, once");
+    munmap(b, SEG_BLOCKS * sizeof *b);
+}
+
 // site i, 64 bytes: `cbnz w0, target i; mov w0, #0; ret`, so that it is translated without its target
 // target i: `mov w0, #n; movk w0, #i, lsl #16; ret`, n is what the writer changes
 struct far {
@@ -673,9 +697,9 @@ static void *far_reader(void *p) {
     return NULL;
 }
 
-// sites, then FAR_FILL other blocks (at least 128 bytes of code memory each: 2 MB), then the targets: every first link is a far one, made while all threads run the sites. Each rewrite unlinks a page of targets, and the next calls link the sites to the new blocks
+// sites, then FAR_FILL other blocks (MIN_CODE: over 1 MB, the reach of a short jump), then the targets: every first link is a far one, made while all threads run the sites. Each rewrite unlinks a page of targets, and the next calls link the sites to the new blocks
 static void far_links(void) {
-    uint32_t(*fill)[2] = map(NULL, FAR_FILL * sizeof *fill, PROT_READ | PROT_WRITE);
+    uint32_t(*fill)[FILL_WORDS] = map(NULL, FAR_FILL * sizeof *fill, PROT_READ | PROT_WRITE);
     static struct far f;
     memset(&f, 0, sizeof f);
     f.sites = map(NULL, pg * 2 + FAR_PAGES * pg, PROT_READ | PROT_WRITE | PROT_EXEC);
@@ -694,11 +718,11 @@ static void far_links(void) {
     for (int i = 0; i < FAR_THREADS; i++) CHECK(!pthread_create(&t[i], NULL, far_reader, &f), "thread");
     for (int i = 0; i < FAR_SITES; i++) CHECK(((far_t)far_site(&f, i))(0) == 0, "a site without its target");
     for (uint32_t i = 0; i < FAR_FILL; i++) {
-        fill[i][0] = mov_w0(i);
-        fill[i][1] = RET;
+        fill_adds(fill[i]);
+        fill[i][FILL_ADDS] = RET;
     }
     CHECK(!mprotect(fill, FAR_FILL * sizeof *fill, PROT_READ | PROT_EXEC), "rx");
-    for (uint32_t i = 0; i < FAR_FILL; i++) CHECK(((fn_t)fill[i])() == (int)i, "fill");
+    for (uint32_t i = 0; i < FAR_FILL; i++) CHECK(((add_t)fill[i])(i, 0) == (int)i, "fill");
     f.go = 1;
     int64_t end = now_ns() + FAR_MS * 1000000ll;
     for (uint32_t n = 1; n < 65536 && !f.wrong && !f.stale && now_ns() < end; n++) {
@@ -1070,6 +1094,7 @@ static const struct {
     {"lookup-fpcr", lookup_fpcr},
     {"lookup-btype", lookup_btype},
     {"lookup-invalidated", lookup_invalidated_rounds},
+    {"code-segments", code_segments},
     {"far-links", far_links},
     {"ret-changed", ret_changed},
     {"ret-race", ret_race},

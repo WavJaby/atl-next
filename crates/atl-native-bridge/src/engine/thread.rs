@@ -254,14 +254,23 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// bionic `__clone_for_fork` (fork.cpp) on a glibc host: `fork()` from the calling thread, which alone survives in the child. Parent: the child's pid, or -1 with the guest's errno set. Child: 0, its record carries its own tid and cached pid (bionic's `clone(CLONE_CHILD_SETTID, &self->tid)` and `set_cached_pid(gettid())`), and every other thread's entry is gone (their records stay as bionic's own thread list leaves them, but no handle maps to a glibc thread that no longer exists).
-/// This file's locks are held across the fork, so the child never inherits one that another thread held. Engine state outside this file (JNI handle tables, the symbol-handle cache) is not held: the child is expected to `exec` or `_exit` before it crosses to any of it.
+/// This file's locks are held across the fork, so the child never inherits one that another thread held; the engine's bracket (`Active::around_fork`) gives the child one guest CPU and free engine locks. Bridge state outside this file (JNI handle tables, the symbol-handle cache) is not held: the child is expected to `exec` or `_exit` before it crosses to any of it.
 pub fn fork() -> i32 {
     let record = current();
     let mut threads = locked(&THREADS);
     let _dtors = locked(&GUEST_DTORS);
     let _tls = locked(&STATIC_TLS);
-    // SAFETY: plain fork of a multi-threaded process; the child continues in guest code that, as after any fork, only runs until `exec` / `_exit`.
-    let pid = unsafe { libc::fork() };
+    // errno read before `fork_end` can overwrite it
+    let mut errno = 0;
+    // the engine's bracket last: a CPU `fork_start` waits for may be waiting on one of the locks above
+    let pid = active().around_fork(|| {
+        // SAFETY: plain fork of a multi-threaded process; the child continues in guest code that, as after any fork, only runs until `exec` / `_exit`.
+        let pid = unsafe { libc::fork() };
+        if pid == -1 {
+            errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        }
+        pid
+    });
     match pid {
         // deliberate break (`--features break-fork_keep_ids`): the child keeps the parent's tid and cached pid (g2 `forkIds`)
         0 if cfg!(atl_nb_fork_keep_ids) => {}
@@ -282,10 +291,7 @@ pub fn fork() -> i32 {
                 );
             }
         }
-        -1 => {
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            set_guest_errno(errno);
-        }
+        -1 => set_guest_errno(errno),
         _ => {}
     }
     pid

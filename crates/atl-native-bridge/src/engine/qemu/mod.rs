@@ -57,6 +57,9 @@ struct Engine {
 unsafe impl Send for Engine {}
 // SAFETY: as for Send.
 unsafe impl Sync for Engine {}
+/// The guest fork bracket (`atl_engine.fork_start` / `fork_end`).
+pub(crate) mod fork;
+
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 /// The trap callback [`boot`] installed; [`host_trap`] reaches it.
 static ON_TRAP: OnceLock<OnTrap> = OnceLock::new();

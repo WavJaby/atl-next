@@ -106,6 +106,9 @@ typedef struct atl_engine {
     uint64_t (*fault_pc)(atl_engine_handle *engine, void *ucontext);
     /* The stack window of the running trap: ATL_LANE_STACK words, the argument slots at the trapping code's sp, one guest stack slot each (aarch64 8 bytes, arm 4 bytes, zero-extended); a slot past the guest's readable memory reads 0. */
     void (*stack_window)(atl_engine_handle *engine, atl_trap *trap, uint64_t *out);
+    /* 6.1: brackets the host fork() of a guest fork, on the forking guest thread inside its trap (QEMU's fork_start / fork_end): fork_start stops every guest CPU and takes QEMU's locks; fork_end (pid: fork()'s answer) releases them and, in the child, drops the other threads' CPUs. The host takes its own locks first: a CPU that fork_start waits for may be waiting for one of them. */
+    void (*fork_start)(atl_engine_handle *engine);
+    void (*fork_end)(atl_engine_handle *engine, int32_t pid);
 } atl_engine;
 
 #endif /* ATL_ENGINE_H */

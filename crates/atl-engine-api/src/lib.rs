@@ -180,6 +180,11 @@ pub type FaultPcFn =
 pub type StackWindowFn =
     unsafe extern "C" fn(engine: *mut AtlEngineHandle, trap: *mut AtlTrap, out: *mut u64);
 
+/// `atl_engine::fork_start`: before the host `fork()` of a guest fork, on the forking guest thread (header).
+pub type ForkStartFn = unsafe extern "C" fn(engine: *mut AtlEngineHandle);
+/// `atl_engine::fork_end`: after it, in parent (`pid` > 0 or -1) and child (0).
+pub type ForkEndFn = unsafe extern "C" fn(engine: *mut AtlEngineHandle, pid: i32);
+
 /// `atl_engine`: the table the engine `.so` exports as `atl_engine`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -214,6 +219,10 @@ pub struct AtlEngine {
     pub fault_pc: Option<FaultPcFn>,
     /// The stack arguments of a running trap, read only for a call that takes some.
     pub stack_window: Option<StackWindowFn>,
+    /// 6.1: see the header.
+    pub fork_start: Option<ForkStartFn>,
+    /// 6.1: see the header.
+    pub fork_end: Option<ForkEndFn>,
 }
 
 /// Admits an engine table this host can drive, or refuses it by name. Refuses another major, a size below this host's table size (minor versions only append, so this also refuses an older minor), and a table missing any entry. The core loader and the gate both call it.
@@ -245,6 +254,8 @@ pub fn check_engine_table(table: &AtlEngine) -> Result<(), String> {
         ("unmap_window", table.unmap_window.is_none()),
         ("fault_pc", table.fault_pc.is_none()),
         ("stack_window", table.stack_window.is_none()),
+        ("fork_start", table.fork_start.is_none()),
+        ("fork_end", table.fork_end.is_none()),
     ]
     .into_iter()
     .filter_map(|(name, none)| none.then_some(name))
@@ -309,6 +320,8 @@ mod tests {
     extern "C" fn fault_pc(_: *mut AtlEngineHandle, _: *mut c_void) -> u64 {
         0
     }
+    extern "C" fn fork_start(_: *mut AtlEngineHandle) {}
+    extern "C" fn fork_end(_: *mut AtlEngineHandle, _: i32) {}
     extern "C" fn stack_window(_: *mut AtlEngineHandle, _: *mut AtlTrap, _: *mut u64) {}
 
     /// Every entry set, at `major.minor`.
@@ -329,6 +342,8 @@ mod tests {
             unmap_window: Some(unmap_window),
             fault_pc: Some(fault_pc),
             stack_window: Some(stack_window),
+            fork_start: Some(fork_start),
+            fork_end: Some(fork_end),
         }
     }
 

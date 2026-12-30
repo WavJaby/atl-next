@@ -137,6 +137,9 @@ mod abi_check {
     const _: () = assert!(offset_of!(AtlEngine, fault_pc) as u64 == l::ATL_OFFSET_ENGINE_FAULT_PC);
     const _: () =
         assert!(offset_of!(AtlEngine, stack_window) as u64 == l::ATL_OFFSET_ENGINE_STACK_WINDOW);
+    const _: () =
+        assert!(offset_of!(AtlEngine, fork_start) as u64 == l::ATL_OFFSET_ENGINE_FORK_START);
+    const _: () = assert!(offset_of!(AtlEngine, fork_end) as u64 == l::ATL_OFFSET_ENGINE_FORK_END);
     const _: () = assert!(size_of::<AtlStack>() as u64 == l::ATL_SIZEOF_STACK);
     const _: () = assert!(offset_of!(AtlStack, size) as u64 == l::ATL_OFFSET_STACK_SIZE);
     const _: () = assert!(offset_of!(AtlStack, guard) as u64 == l::ATL_OFFSET_STACK_GUARD);
@@ -469,6 +472,23 @@ mod capi {
         }
     }
 
+    /// 6.1: the guest's fork bracket, QEMU's own (linux-user do_fork). `fork_end`'s child keeps only this thread's CPU, so both need one.
+    unsafe extern "C" fn fork_start(engine: *mut AtlEngineHandle) {
+        if !is_engine(engine) || !crate::attach::on_guest_thread() {
+            fail("fork_start: a bad engine, or a thread with no guest CPU");
+        }
+        // SAFETY: an attached thread inside its trap, outside cpu_exec.
+        unsafe { (crate::engine::lib().fork_start)() };
+    }
+
+    unsafe extern "C" fn fork_end(engine: *mut AtlEngineHandle, pid: i32) {
+        if !is_engine(engine) {
+            fail("fork_end: a bad engine");
+        }
+        // SAFETY: after this thread's fork_start.
+        unsafe { (crate::engine::lib().fork_end)(pid) };
+    }
+
     /// The table the engine `.so` exports (version script: `atl_engine` is the only global symbol of its kind).
     #[cfg(atl_qe_abi_major_next)]
     const BREAK_MAJOR: u32 = 1;
@@ -493,5 +513,7 @@ mod capi {
         unmap_window: Some(unmap_window),
         fault_pc: Some(fault_pc),
         stack_window: Some(stack_window),
+        fork_start: Some(fork_start),
+        fork_end: Some(fork_end),
     };
 }

@@ -42,6 +42,12 @@ pub(crate) type CpuRestoreStateFn = unsafe extern "C" fn(*mut u8, usize) -> bool
 pub(crate) type AdjustSignalPcFn = unsafe extern "C" fn(*mut usize, bool) -> c_int;
 /// `bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)` (accel/tcg/user-exec.c, our patch): no return when it handled the refusal.
 pub(crate) type SplitRefusedFn = unsafe extern "C" fn(*mut u8, *mut c_void, usize) -> bool;
+#[cfg(feature = "engine-so")]
+/// `void fork_start(void)` (linux-user/main.c): stops every guest CPU, takes QEMU's locks across a fork.
+pub(crate) type ForkStartFn = unsafe extern "C" fn();
+#[cfg(feature = "engine-so")]
+/// `void fork_end(pid_t)` (linux-user/main.c): releases them; in the child (0) only the calling thread's CPU stays.
+pub(crate) type ForkEndFn = unsafe extern "C" fn(libc::pid_t);
 /// `int host_to_target_signal(int)` / `int target_to_host_signal(int)` (linux-user/signal.c): QEMU's signal number tables (the guest's rt signals sit above the host's glibc-reserved ones, SIGABRT has its own host number).
 pub(crate) type SignalMapFn = unsafe extern "C" fn(c_int) -> c_int;
 /// The running-trap word of the calling thread (include/user/cpu_loop.h, our patch): `uint32_t atl_trap_enter(void)`, `bool atl_trap_leave(uint32_t)`, `bool atl_trap_end(void)`.
@@ -68,6 +74,11 @@ pub(crate) struct Lib {
     pub(crate) guest_base: &'static usize,
     /// `guest_addr_max` (linux-user/main.c): the highest guest address (`h2g_valid`, include/user/guest-host.h).
     pub(crate) guest_addr_max: &'static usize,
+    /// `fork_start` / `fork_end` (linux-user/main.c), QEMU's own fork bracket (do_fork).
+    #[cfg(feature = "engine-so")]
+    pub(crate) fork_start: ForkStartFn,
+    #[cfg(feature = "engine-so")]
+    pub(crate) fork_end: ForkEndFn,
     /// `page_get_flags` (accel/tcg/user-exec.c): the QEMU page flags of a guest address.
     pub(crate) page_get_flags: PageGetFlagsFn,
     /// `page_set_flags(start, last, set, clear)` (accel/tcg/user-exec.c): `last` inclusive, needs the mmap lock.
@@ -214,6 +225,8 @@ mod linked_syms {
         pub(super) fn atl_trap_enter();
         pub(super) fn atl_trap_leave();
         pub(super) fn atl_trap_end();
+        pub(super) fn fork_start();
+        pub(super) fn fork_end();
         pub(super) static tcg_splitwx_diff: isize;
         pub(super) static guest_base: usize;
         pub(super) static guest_addr_max: usize;
@@ -255,6 +268,8 @@ fn linked(name: &[u8]) -> Option<*mut c_void> {
         b"atl_trap_enter" => s::atl_trap_enter as *const (),
         b"atl_trap_leave" => s::atl_trap_leave as *const (),
         b"atl_trap_end" => s::atl_trap_end as *const (),
+        b"fork_start" => s::fork_start as *const (),
+        b"fork_end" => s::fork_end as *const (),
         b"tcg_splitwx_diff" => return Some(&raw const s::tcg_splitwx_diff as *mut c_void),
         b"guest_base" => return Some(&raw const s::guest_base as *mut c_void),
         b"guest_addr_max" => return Some(&raw const s::guest_addr_max as *mut c_void),
@@ -525,6 +540,10 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
     let trap_enter = sym(handle, c"atl_trap_enter")?;
     let trap_leave = sym(handle, c"atl_trap_leave")?;
     let trap_end = sym(handle, c"atl_trap_end")?;
+    #[cfg(feature = "engine-so")]
+    let fork_start = sym(handle, c"fork_start")?;
+    #[cfg(feature = "engine-so")]
+    let fork_end = sym(handle, c"fork_end")?;
     let lib = Lib {
         // SAFETY: cpu_loop is `void cpu_loop(CPUArchState *)` (include/user/cpu_loop.h with P1).
         cpu_loop: unsafe { std::mem::transmute::<*mut c_void, CpuLoopFn>(cpu_loop) },
@@ -574,6 +593,12 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
         trap_leave: unsafe { std::mem::transmute::<*mut c_void, TrapLeaveFn>(trap_leave) },
         // SAFETY: `bool atl_trap_end(void)` (linux-user/main.c, our patch).
         trap_end: unsafe { std::mem::transmute::<*mut c_void, TrapEndFn>(trap_end) },
+        // SAFETY: `void fork_start(void)` (linux-user/user-internals.h).
+        #[cfg(feature = "engine-so")]
+        fork_start: unsafe { std::mem::transmute::<*mut c_void, ForkStartFn>(fork_start) },
+        // SAFETY: `void fork_end(pid_t)`, as fork_start.
+        #[cfg(feature = "engine-so")]
+        fork_end: unsafe { std::mem::transmute::<*mut c_void, ForkEndFn>(fork_end) },
         thread: crate::attach::Api::resolve(handle)?,
         handle,
         on_trap,
