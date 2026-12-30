@@ -390,6 +390,21 @@ struct WebProcess {
 impl WebProcess {
     /// Every thread of both groups to `nice`. The launcher's group first: a program not yet in its own session is still in it.
     fn renice(&self, nice: i32) {
+        // 0 needs the target's soft RLIMIT_NICE at 20, and a program not yet confined still has atld's soft limit: raise it here, so a report landing between fork and confine holds
+        if nice == 0 {
+            let h = Some(granted_nice());
+            for pid in [self.launcher, self.program] {
+                let limit = rustix::process::Rlimit {
+                    current: h,
+                    maximum: h,
+                };
+                let _ = rustix::process::prlimit(
+                    Pid::from_raw(pid),
+                    rustix::process::Resource::Nice,
+                    limit,
+                );
+            }
+        }
         for group in [self.launcher, self.program] {
             // a group that ended, or a host that refuses, leaves the process as it was
             let _ = rustix::process::setpriority_pgrp(Pid::from_raw(group), nice);
@@ -2343,6 +2358,50 @@ mod tests {
         ] {
             assert_eq!(web_nice(covers, h), want, "covers={covers} H={h}");
         }
+    }
+
+    /// A covering report before the program confined (soft RLIMIT_NICE still low) still brings it to 0: the order forced on a child at soft 0, nice 10.
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a test: a real child stands in for a web process"
+    )]
+    fn renice_raises_the_targets_soft_limit() {
+        use rustix::process::{Resource, Rlimit};
+        use std::os::unix::process::CommandExt;
+        let h = granted_nice();
+        if h < 20 {
+            return; // no way back on this host
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let id = i32::try_from(child.id()).unwrap();
+        let pid = Pid::from_raw(id);
+        rustix::process::prlimit(
+            pid,
+            Resource::Nice,
+            Rlimit {
+                current: Some(0),
+                maximum: Some(h),
+            },
+        )
+        .unwrap();
+        rustix::process::setpriority_process(pid, THREAD_PRIORITY_BACKGROUND).unwrap();
+        let init = rustix::process::pidfd_open(pid.unwrap(), rustix::process::PidfdFlags::empty())
+            .unwrap();
+        WebProcess {
+            launcher: id,
+            program: id,
+            init,
+        }
+        .renice(0);
+        let nice = rustix::process::getpriority_process(pid).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(nice, 0);
     }
 
     /// The installer profile refuses what it does not give: another uid, a device, a manifest right, a link, the context-manager role. The spawn it accepts has none of them.
