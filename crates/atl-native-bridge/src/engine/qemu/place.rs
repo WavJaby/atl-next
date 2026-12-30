@@ -103,7 +103,7 @@ pub fn bind_result(target: usize, sig: Sig) -> Option<usize> {
         return None;
     }
     TARGETS[slot]
-        .set((target, sig))
+        .set((target, sig, super::typed::lookup(sig)))
         .expect("a pool slot is bound once: NEXT only grows");
     Some(placed().base + slot * THUNK_BYTES)
 }

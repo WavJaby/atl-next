@@ -1474,8 +1474,15 @@ fn missing_prototype(soname: &str) -> &'static str {
     }
 }
 
+thread_local! {
+    /// Every prototype [`sig_literal`] wrote since the last take.
+    static SIGS: std::cell::RefCell<Vec<(atl_bridgegen::jni::Class, Vec<atl_bridgegen::jni::Class>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The `Sig` literal of a prototype's lanes (engine/objects.rs `Sig`): its result class and parameter classes, which the QEMU crossing places by (dispatch.rs `call_host`).
 fn sig_literal(ret: atl_bridgegen::jni::Class, params: &[atl_bridgegen::jni::Class]) -> String {
+    SIGS.with_borrow_mut(|s| s.push((ret, params.to_vec())));
     let params: Vec<String> = params.iter().map(|c| format!("Class::{c:?}")).collect();
     format!(
         "Sig {{ ret: Class::{ret:?}, params: Some(&[{}]) }}",
@@ -3602,7 +3609,10 @@ fn main() -> Result<()> {
         ),
     )?;
     let mut ilp32: Vec<(&str, Ilp32Rows)> = Vec::new();
+    // the prototypes the aarch64 table binds: the typed entries' set (engine/qemu/typed.rs)
+    let mut typed = Vec::new();
     for (module, g) in &tables {
+        SIGS.take();
         let (code, rows) = bindings_table(
             &up,
             &host,
@@ -3613,11 +3623,18 @@ fn main() -> Result<()> {
             x86_counted,
         )?;
         std::fs::write(out.join(format!("bindings_table_{module}.rs")), code)?;
+        if module == "qemu_arm64" {
+            typed = SIGS.take();
+        }
         if !rows.is_empty() {
             ilp32.push((&g.row.arch, rows));
         }
     }
     std::fs::write(out.join("ilp32_rows.txt"), ilp32_rows_txt(&ilp32))?;
+    std::fs::write(
+        out.join("entry_table.rs"),
+        atl_bridgegen::entry::rust(&typed),
+    )?;
     buildscript::rerun_if_changed(&arches);
     for rel in std::iter::once(&HEADER)
         .chain(std::iter::once(&JNI_HEADER))

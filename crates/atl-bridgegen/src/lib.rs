@@ -17,6 +17,7 @@ pub mod c;
 pub mod converter;
 pub mod down;
 pub mod engine_abi;
+pub mod entry;
 pub mod front;
 pub mod ilp32;
 pub mod ir;

@@ -23,7 +23,9 @@ use super::{Config, HostThread, unsupported};
 
 mod arch;
 mod place;
+mod typed;
 
+use super::dispatch::typed_entry;
 pub use super::dispatch::{Answer, Frame, OnTrap, Trap, on_trap};
 pub use arch::Arch;
 pub(super) use place::{DownSlot, down_abi};
@@ -196,9 +198,22 @@ unsafe extern "C" fn fault(
     unsafe { f(sig, info.cast(), uc) }
 }
 
-/// `atl_host.entry`: no binding has a typed call yet, so every thunk traps.
-unsafe extern "C" fn host_entry(_ctx: *mut c_void, _id: u32, _out: *mut AtlEntry) -> c_int {
-    1
+/// `atl_host.entry`: the typed call of the binding `id` (dispatch.rs `typed_entry`); 1 keeps the trap.
+///
+/// # Safety
+/// `out` points at a writable `atl_entry` (the ABI).
+unsafe extern "C" fn host_entry(_ctx: *mut c_void, id: u32, out: *mut AtlEntry) -> c_int {
+    let Some((function, target)) = typed_entry(id) else {
+        return 1;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        out.write(AtlEntry {
+            function: Some(function),
+            target,
+        })
+    };
+    0
 }
 
 /// The engine's host trap for BOOT and REPORT (`atl_host.trap`): decodes the kind, records BOOT's auxv, and calls the callback [`boot`] installed. Answers x0.

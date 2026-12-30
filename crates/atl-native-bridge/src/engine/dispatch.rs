@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use atl_engine_api::{AtlLanes, LANE_STACK};
+use atl_engine_api::{AtlLanes, EntryFn, LANE_STACK};
 
 use super::jni;
 use super::objects::{self, Class, Refused, Sig};
@@ -50,8 +50,32 @@ pub struct Answer {
 /// A trap callback. Its answer is [`Answer`] (REPORT ignores it).
 pub type OnTrap = fn(Trap<'_>) -> Answer;
 
-/// The host function and lanes of each pool slot, read by the binding trap ([`call_binding`]). The QEMU placement sets a slot once (`place::bind_result`), so a slot is bound before any trap reads it.
-pub(super) static TARGETS: [OnceLock<(usize, Sig)>; THUNKS] = [const { OnceLock::new() }; THUNKS];
+/// The host function, lanes and typed entry of each pool slot, read by the binding trap ([`call_binding`]) and by the translator ([`typed_entry`]). The QEMU placement sets a slot once (`place::bind_result`) before it gives out the thunk's address, so a slot is bound before any guest code of it is translated.
+pub(super) static TARGETS: [OnceLock<(usize, Sig, Option<EntryFn>)>; THUNKS] =
+    [const { OnceLock::new() }; THUNKS];
+
+/// The typed call of the binding thunk `id` and the word it gets as its target: the host function, or under the counter the slot ([`count_typed`]). None for a JNI id, an unbound slot or a prototype without one, whose thunks trap. `qe_id` skews this route as it skews the trap's.
+pub(super) fn typed_entry(id: u32) -> Option<(EntryFn, usize)> {
+    let id = usize::try_from(id).ok().filter(|&i| i >= OBJECT_STUBS)?;
+    let slot = id + ID_SKEW;
+    let &(target, _, entry) = TARGETS.get(slot)?.get()?;
+    let word = if cfg!(feature = "crossing-count") {
+        slot
+    } else {
+        target
+    };
+    Some((entry?, word))
+}
+
+/// A typed call under the counter: counts slot `slot` as [`call_binding`] does and answers its host function.
+#[cfg(feature = "crossing-count")]
+pub(super) fn count_typed(slot: usize) -> usize {
+    let Some(&(target, ..)) = TARGETS[slot].get() else {
+        unsupported("qemu crossing: typed call of an unbound slot")
+    };
+    crate::counters::count_binding(slot, target);
+    target
+}
 
 /// The default trap callback: a JNI trap calls the host object's table (`call_object`), a binding trap its host target (`call_binding`), each with the lanes read by the process guest's convention (qemu/arch.rs `Arch::rules`) and answered in its result registers. Other kinds abort until a route is built; BOOT is the start, answered by `qemu::run` or by the gate's own callback.
 pub fn on_trap(trap: Trap<'_>) -> Answer {
@@ -91,7 +115,7 @@ pub(super) fn call_binding(
     else {
         unsupported("qemu crossing: binding id past the pool")
     };
-    let Some(&(target, sig)) = TARGETS[slot].get() else {
+    let Some(&(target, sig, _)) = TARGETS[slot].get() else {
         unsupported("qemu crossing: binding trap for an unbound slot")
     };
     #[cfg(feature = "crossing-count")]
@@ -273,7 +297,7 @@ mod variadic;
 use variadic as host_call;
 
 /// Calls `target` with the guest lanes `lanes` and answers its result by `sig.ret`: a double from the fp result register (its bits in v0), a float as its low 32 bits with the upper ones clear (AArch64 reads s0; LP64D's fa0 holds it NaN-boxed), a void as x0 = 0, anything else from x0; then shaped into the guest's result registers ([`guest_answer`]).
-/// The lanes enter in the guest's convention `guest` and are rewritten in place into the host call's image ([`up_lanes`]); `stack` gives the guest's stack window, asked only where an argument lies there.
+/// The lanes enter in the guest's convention `guest` and are replaced by the host call's image ([`up_lanes`]); `stack` gives the guest's stack window, asked only where an argument lies there.
 /// Then `host_words` (integer argument index, host value) replace those arguments in the image: host values the guest's word cannot carry (an object call's host object and jvalue array); every argument before each is one word. `jni`: the JNI function an object call runs, which names a refused result (ART's functions have no dynamic symbol).
 /// Breaks: `v_drop` zeroes the fp lanes; `drop_stack` moves the stack words down one; `ret_int` reads an fp result from x0; per host, `al_zero` (variadic.rs) and `up_no_nanbox` (riscv64.rs).
 fn call_host(
@@ -377,7 +401,7 @@ fn symbol_name(addr: usize) -> String {
 /// Integer words read from a 32-bit guest for a call with no prototype, their types unknown, so zero-extended whole: r0..r3 and twelve stack words, which AAPCS64's image holds whole (eight registers, sixteen stack words).
 const RAW_WORDS: [Class; 16] = [Class::Long { signed: false }; 16];
 
-/// Turns the guest's lanes (convention `guest`) into the image of convention `to`, which the host call reads ([`call_host`]), and answers the image's stack words. Where every parameter keeps its register ([`in_registers`]) only the words the host reads differently are rewritten ([`shape`]) and the stack is not asked for; else `stack` gives the guest's window and [`place`] fills a new image (a 32-bit guest's pairs joined). Without a prototype: a 64-bit guest's registers and stack words as they are, a 32-bit guest's as zero-extended words ([`RAW_WORDS`]). None when the image cannot carry them (R-1).
+/// Turns the guest's lanes (convention `guest`) into the image of convention `to`, which the host call reads ([`call_host`]), and answers the image's stack words. [`place`] fills a new image (a 32-bit guest's pairs joined) from the guest's registers and the window `stack` gives, which is not asked for where every parameter keeps its register ([`in_registers`]). Without a prototype: a 64-bit guest's registers and stack words as they are, a 32-bit guest's as zero-extended words ([`RAW_WORDS`]). None when the image cannot carry them (R-1).
 fn up_lanes(
     guest: HostRules,
     to: HostRules,
@@ -393,11 +417,11 @@ fn up_lanes(
         }
         None => &RAW_WORDS,
     };
-    if in_registers(params, guest, to) {
-        shape(params, guest, to, lanes)?;
-        return Some([0; UP_STACK]);
-    }
-    let window = stack();
+    let window = if in_registers(params, guest, to) {
+        [0; LANE_STACK]
+    } else {
+        stack()
+    };
     let mut image = AtlLanes::default();
     let mut words = [0; UP_STACK];
     place(
@@ -417,28 +441,6 @@ fn in_registers(params: &[Class], from: HostRules, to: HostRules) -> bool {
     from.word_bits == to.word_bits
         && fp <= from.fp_lanes.min(to.fp_lanes)
         && params.len() - fp <= from.int_lanes.min(to.int_lanes)
-}
-
-/// Rewrites, in place, the register arguments of `params` as `to`'s callee reads them ([`convert`], a float boxed). Only for [`in_registers`] calls.
-fn shape(params: &[Class], from: HostRules, to: HostRules, lanes: &mut AtlLanes) -> Option<()> {
-    let (mut x, mut v) = (0, 0);
-    for &class in params {
-        let (slot, word) = if class.is_fp() {
-            v += 1;
-            (Slot::V(v - 1), lanes.fp[v - 1])
-        } else {
-            x += 1;
-            (Slot::X(x - 1, 1), lanes.regs[x - 1])
-        };
-        write_slot(
-            (&mut lanes.regs, &mut lanes.fp, &mut []),
-            slot,
-            class,
-            convert(class, word, from, to),
-            to,
-        )?;
-    }
-    Some(())
 }
 
 /// Stack words of the image a host up call carries: what `host_call` passes (variadic.rs `first8`, x86_64; the bridgegen `lane_refusal` build check of proxy rows assumes the same).
@@ -1281,9 +1283,9 @@ mod place_tests {
         signed: true,
     };
 
-    /// Eight integers and floats all in registers: the lanes are rewritten where they lie (psABI: an `int8_t` sign-extended to 64 bits, a float NaN-boxed; a pointer and a double as they are) and the guest's stack is not asked for.
+    /// Eight integers and floats all in registers: each keeps its register (psABI: an `int8_t` sign-extended to 64 bits, a float NaN-boxed; a pointer and a double as they are) and the guest's stack is not asked for.
     #[test]
-    fn up_in_registers_rewrites_in_place_without_the_stack() {
+    fn up_in_registers_places_without_the_stack() {
         let i8c = Class::Int {
             bits: 8,
             signed: true,
