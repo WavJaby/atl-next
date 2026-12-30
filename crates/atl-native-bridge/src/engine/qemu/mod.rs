@@ -7,14 +7,15 @@
 //! The JNI stubs are pool ids below `OBJECT_STUBS`, routed to the host object's own table (`dispatch::call_object`, integer lanes, Q6-2). A thread gets its guest CPU on its first guest call (`attach_current`, `detach_current`; `Engine::attach`).
 
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atl_engine_api::{
     ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-    AtlStack, AtlTrap, LANE_STACK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+    AtlStack, AtlTrap, CAS16_LOCK_ENV, HOST_CAS16_LOCK, LANE_STACK, PROT_EXEC, PROT_READ,
+    PROT_WRITE, TrapKind, check_engine_table,
 };
 
 use super::image::Image;
@@ -138,6 +139,7 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
         trap_ex: Some(host_trap_ex),
         fault_report: Some(host_fault_report),
         entry: Some(host_entry),
+        flags: host_flags(std::env::var_os(CAS16_LOCK_ENV).as_deref()),
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: host and exe live for the call (the ABI); engine is an out parameter. create returns after BOOT answered.
@@ -152,6 +154,15 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
         })
         .map_err(|_| "qemu crossing: engine set twice".to_owned())?;
     place::init_pool(arch)
+}
+
+/// `atl_host.flags` of this process, from the value of its [`CAS16_LOCK_ENV`].
+fn host_flags(cas16_lock: Option<&OsStr>) -> u32 {
+    if cas16_lock.is_some_and(|v| v == "1") {
+        HOST_CAS16_LOCK
+    } else {
+        0
+    }
 }
 
 /// `atl_host.fault_report`: the engine is about to hand a guest fault to QEMU, which then takes the guest's action (handler or default) -> report first, as identity does before a guest handler. Signal context.
@@ -652,6 +663,15 @@ mod tests {
     use super::*;
     use crate::engine::dispatch::call_binding;
     use crate::engine::objects::{Class, Sig};
+
+    /// Only `1` asks the engine for the lock.
+    #[test]
+    fn cas16_lock_env_sets_the_host_flag() {
+        assert_eq!(host_flags(Some(OsStr::new("1"))), HOST_CAS16_LOCK);
+        for off in [None, Some(""), Some("0"), Some("10")] {
+            assert_eq!(host_flags(off.map(OsStr::new)), 0, "{off:?}");
+        }
+    }
 
     /// A binding trap runs the host function of its slot with the eight argument words and answers with its result.
     #[test]

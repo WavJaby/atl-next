@@ -1943,7 +1943,7 @@ mod engine_so {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-        AtlStack, AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        AtlStack, AtlTrap, HOST_CAS16_LOCK, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     /// The auxv pointer BOOT delivered (x0), written by the host trap on the boot helper.
@@ -2043,6 +2043,17 @@ mod engine_so {
 
     fn env(name: &str) -> Result<String, String> {
         std::env::var(name).map_err(|_| format!("{name} unset"))
+    }
+
+    /// `atl_host` `size` and `flags` by `ATL_SPIKE_CAS16` (xtask judges the engine line of each): unset = no switch, `lock` = `HOST_CAS16_LOCK`, `old` = a 7.0 host, whose `size` ends before `flags`, with every bit set behind it.
+    fn host_mode() -> Result<(u32, u32), String> {
+        let full = std::mem::size_of::<AtlHost>() as u32;
+        match std::env::var("ATL_SPIKE_CAS16").ok().as_deref() {
+            None => Ok((full, 0)),
+            Some("lock") => Ok((full, HOST_CAS16_LOCK)),
+            Some("old") => Ok((std::mem::offset_of!(AtlHost, flags) as u32, u32::MAX)),
+            Some(m) => Err(format!("ATL_SPIKE_CAS16 {m}: lock or old")),
+        }
     }
 
     fn dlsym_in(handle: *mut c_void, name: &CStr) -> Result<*mut c_void, String> {
@@ -2153,15 +2164,17 @@ mod engine_so {
             table,
             engine: AtomicPtr::new(std::ptr::null_mut()),
         }));
+        let (size, flags) = host_mode()?;
         let host = AtlHost {
             major: ABI_MAJOR,
             minor: ABI_MINOR,
-            size: std::mem::size_of::<AtlHost>() as u32,
+            size,
             ctx: std::ptr::from_ref(probe).cast_mut().cast(),
             trap: Some(trap),
             trap_ex: Some(trap_ex),
             fault_report: Some(fault_report),
             entry: Some(no_entry),
+            flags,
         };
         let create = table.create.ok_or("engine table has no create")?;
         // SAFETY: host, boot (NUL-terminated) and the handle out parameter (in the leaked probe) outlive the call; the ABI's create.

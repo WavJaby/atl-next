@@ -59,7 +59,7 @@ const ATOMIC_INSNS: [&str; 7] = [
 /// Limit of one run of check 11, `timeout` seconds; its two phases take 3 s each.
 const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
 /// What the engine prints when `-atl-cas16-lock` is in effect.
-const CAS16_LOCK_LINE: &str = "atl-engine: cas16 lock";
+pub(crate) const CAS16_LOCK_LINE: &str = "atl-engine: cas16 lock";
 /// SIGILL: how a core without V answers the probe's vsetvli.
 const SIGILL: i32 = 4;
 
