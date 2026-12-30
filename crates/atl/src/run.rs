@@ -11,7 +11,7 @@ use atl_services_types::compositor_registry::{OverlayMode, TiltKeys};
 use atl_specialize::Landlock;
 use serde::Serialize;
 
-use crate::argv::{BlockAds, Session, atld_argv};
+use crate::argv::{BlockAds, InAppPurchases, Session, atld_argv};
 use crate::table::Input;
 use crate::tree::Tree;
 
@@ -138,6 +138,10 @@ pub struct StartSettings {
     /// `on` downloads AdAway's list at start (when missing or a week old). Ads from the host that serves the content stay; an ad that pays a reward pays none. The value is required (`--block-ads on`).
     #[arg(long, value_name = "off|on", default_value_t = BlockAds::Off)]
     pub block_ads: BlockAds,
+    /// `off`: no app finds a store's billing service (BillingClient reports BILLING_UNAVAILABLE), so a tap cannot open a payment sheet; `on` (default): purchases work as the store provides them.
+    /// Licence checks are not touched. The value is required (`--in-app-purchases off`).
+    #[arg(long, value_name = "on|off", default_value_t = InAppPurchases::On)]
+    pub in_app_purchases: InAppPurchases,
 }
 
 impl Default for StartSettings {
@@ -149,6 +153,7 @@ impl Default for StartSettings {
             tilt_keys: TiltKeys::Auto,
             debug_overlay: OverlayMode::Off,
             block_ads: BlockAds::Off,
+            in_app_purchases: InAppPurchases::On,
         }
     }
 }
@@ -172,6 +177,7 @@ pub fn plan(
     session.tilt_keys = settings.tilt_keys;
     session.debug_overlay = settings.debug_overlay;
     session.block_ads = settings.block_ads;
+    session.in_app_purchases = settings.in_app_purchases;
     let target = match launch {
         Launch::Run(target) => {
             session.launch = Some(target.launch());

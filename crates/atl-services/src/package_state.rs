@@ -107,9 +107,21 @@ struct Stored {
 pub struct PackageUserStates {
     file: Option<PathBuf>,
     packages: Mutex<BTreeMap<String, Overrides>>,
+    /// `--in-app-purchases off`: billing services read as disabled ([`crate::packages::Packages::service_enabled`]). This run's setting, never saved.
+    purchases_off: bool,
 }
 
 impl PackageUserStates {
+    /// This state for a run with in-app purchases `on`, or off.
+    pub fn with_in_app_purchases(mut self, on: bool) -> Self {
+        self.purchases_off = !on;
+        self
+    }
+
+    pub fn in_app_purchases(&self) -> bool {
+        !self.purchases_off
+    }
+
     /// The state saved in `dir` (entries are dropped by [`Self::prune`] after the install). A missing file is the empty state; an unreadable one (I/O, JSON, another version) is the empty state, counted and logged
     /// (the next save replaces it).
     pub fn load(dir: &Path) -> Self {
@@ -119,6 +131,7 @@ impl PackageUserStates {
         PackageUserStates {
             file: Some(file),
             packages: Mutex::new(packages),
+            purchases_off: false,
         }
     }
 

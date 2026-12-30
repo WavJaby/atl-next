@@ -3,6 +3,7 @@
 //! through its `<queries><intent>` (the responder has no forceQueryable), binds it with the implicit Intent + setPackage, and asks isBillingSupported / isBillingSupportedExtraParams.
 //! - default (setting on, `Runtime::with_billing_unavailable`): the query finds the one service, the bind connects to it, both calls answer 3 (BILLING_UNAVAILABLE), an unlisted code is unanswered;
 //! - `--off` (no vending package, exact AOSP without Play): the query is empty, bindService answers false and nothing connects.
+//! - `--purchases-off` (the responder placed, atld `--in-app-purchases off`): the client sees what `--off` shows.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,6 +29,9 @@ pub struct Args {
     /// The setting off: the run places no vending package, so the client must see AOSP without Play (empty query, failed bind).
     #[arg(long)]
     off: bool,
+    /// The responder placed and atld `--in-app-purchases off`: its service reads as disabled, so the client sees the same as `--off`.
+    #[arg(long, conflicts_with = "off")]
+    purchases_off: bool,
     /// Print the app's whole log.
     #[arg(long, short)]
     verbose: bool,
@@ -109,6 +113,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         rt.with_billing_unavailable()?
     };
+    let rt = if args.purchases_off {
+        rt.with_in_app_purchases(atl::InAppPurchases::Off)
+    } else {
+        rt
+    };
+    let hidden = args.off || args.purchases_off;
     let work = rt.out.join("billing");
     let apk = rt
         .apk
@@ -149,12 +159,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if args.verbose {
         println!("---- app log\n{text}");
     }
-    let setting = if args.off { "off" } else { "on" };
+    let setting = match (args.off, args.purchases_off) {
+        (true, _) => "off",
+        (_, true) => "purchases off",
+        _ => "on",
+    };
     let checks = [
-        ("query and bind", text.contains(want(args.off))),
+        ("query and bind", text.contains(want(hidden))),
         (
             "the connection's answers",
-            if args.off {
+            if hidden {
                 !text.contains(CONNECTED)
             } else {
                 text.contains(ANSWER)

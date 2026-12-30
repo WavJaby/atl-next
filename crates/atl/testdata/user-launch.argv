@@ -16,6 +16,8 @@ auto
 off
 --block-ads
 off
+--in-app-purchases
+on
 --file
 $OUT/egl/libEGL_atl.so=/vendor/lib64/egl/libEGL_atl.so
 --file

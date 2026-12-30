@@ -36,6 +36,8 @@ const CATEGORY_LAUNCHER: &str = "android.intent.category.LAUNCHER";
 const ACTION_MANAGE_PERMISSIONS: &str = "android.intent.action.MANAGE_PERMISSIONS";
 const ACTION_DOMAINS_NEED_VERIFICATION: &str = "android.intent.action.DOMAINS_NEED_VERIFICATION";
 const CATEGORY_DEFAULT: &str = "android.intent.category.DEFAULT";
+/// The bind action of a store billing service (Play Billing library BillingClient).
+const BILLING_BIND: &str = "com.android.vending.billing.InAppBillingService.BIND";
 /// AOSP's Provision (packages/apps/Provision), the setup wizard of a device without a vendor's.
 pub(crate) const PROVISION_PACKAGE: &str = "com.android.provision";
 /// Build.VERSION_CODES.R: FILTER_APPLICATION_QUERY is enabled from R on (PackageManager.java:5684-5686), so an app below it sees every package.
@@ -320,6 +322,27 @@ impl Packages {
         )
     }
 
+    /// [`Packages::enabled`] for a `<service>` of `p` as `caller` sees it. With in-app purchases off, a service holding a filter for the store's billing bind action is a disabled component
+    /// to every caller outside `p`: the app finds no billing service, as on a device without a store that sells.
+    pub fn service_enabled(
+        &self,
+        caller: u32,
+        p: &PackageRecord,
+        c: &ComponentInfo,
+        flags: i64,
+    ) -> bool {
+        let class = c.item.name.as_deref().unwrap_or_default();
+        let billing_off = flags & MATCH_DISABLED_COMPONENTS == 0
+            && !self.user.in_app_purchases()
+            && permission::app_id(caller) != permission::app_id(p.uid)
+            && p.intents(Kind::ServiceIntents, class).iter().any(|i| {
+                i.intent_filter
+                    .as_ref()
+                    .is_some_and(|f| f.actions.iter().flatten().any(|a| a == BILLING_BIND))
+            });
+        !billing_off && self.enabled(c, flags)
+    }
+
     /// A stored component cut to the caller's `flags` (PackageInfoUtils.generate*Info): meta-data only with GET_META_DATA (the component's and its ApplicationInfo's); false = filtered out, a
     /// component [`Packages::enabled`] rejects for `flags` (PackageStateUtils.isEnabledAndMatches).
     pub fn answer(&self, c: &mut ComponentInfo, flags: i64) -> bool {
@@ -360,9 +383,17 @@ impl Packages {
 
     /// getServiceInfo's answer (ComputerEngine.getServiceInfo): `p`'s stored ServiceInfo filtered by `flags` ([`Packages::answer`]); None for a class the package does not declare or a disabled one
     /// without MATCH_DISABLED_COMPONENTS.
-    pub fn service_info(&self, p: &PackageRecord, class: &str, flags: i64) -> Option<ServiceInfo> {
+    pub fn service_info(
+        &self,
+        caller: u32,
+        p: &PackageRecord,
+        class: &str,
+        flags: i64,
+    ) -> Option<ServiceInfo> {
         let mut out = p.service(class)?.clone();
-        self.answer(&mut out.component, flags).then_some(out)
+        (self.service_enabled(caller, p, &out.component, flags)
+            && self.answer(&mut out.component, flags))
+        .then_some(out)
     }
 
     /// getPermissionControllerPackageName: PMS.getRequiredPermissionControllerLPr (PackageManagerService.java:2700-2716) resolves ACTION_MANAGE_PERMISSIONS + CATEGORY_DEFAULT among system
@@ -535,7 +566,10 @@ impl Packages {
         let mut out: Vec<(&PackageRecord, &SyncAdapterType)> = Vec::new();
         for p in &self.list {
             for a in &p.sync_adapters {
-                if self.service_info(p, &a.service, 0).is_none() {
+                if self
+                    .service_info(permission::SYSTEM_UID, p, &a.service, 0)
+                    .is_none()
+                {
                     continue;
                 }
                 let key = |t: &SyncAdapterType| (t.authority.clone(), t.account_type.clone());
@@ -2581,7 +2615,7 @@ mod tests {
         })]);
         let packages = Packages::default();
         let with = packages
-            .service_info(&r, class, GET_META_DATA)
+            .service_info(permission::SYSTEM_UID, &r, class, GET_META_DATA)
             .expect("declared");
         assert!(with.component.direct_boot_aware && !with.component.exported);
         let entries = with
@@ -2593,12 +2627,19 @@ mod tests {
             .expect("entries");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].0, keys[0]);
-        let without = packages.service_info(&r, class, 0).expect("declared");
+        let without = packages
+            .service_info(permission::SYSTEM_UID, &r, class, 0)
+            .expect("declared");
         assert!(without.component.item.meta_data.is_none());
         // break: a class the package does not declare is not found by name
         assert!(
             packages
-                .service_info(&r, "com.google.firebase.components.Other", GET_META_DATA)
+                .service_info(
+                    permission::SYSTEM_UID,
+                    &r,
+                    "com.google.firebase.components.Other",
+                    GET_META_DATA
+                )
                 .is_none()
         );
     }

@@ -325,7 +325,7 @@ impl Inner {
         };
         let Some(decl) = p
             .service(&component.class)
-            .filter(|s| packages.enabled(&s.component, 0))
+            .filter(|s| packages.service_enabled(caller_uid, p, &s.component, 0))
         else {
             return Lookup::NotFound(Some("no enabled <service>"));
         };
