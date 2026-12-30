@@ -323,5 +323,21 @@ fn write_raw(fd: usize, buf: &[u8]) {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-compile_error!("crossing-count: the raw write is x86_64 only (counters.rs write_raw)");
+#[cfg(target_arch = "riscv64")]
+fn write_raw(fd: usize, buf: &[u8]) {
+    const SYS_WRITE: usize = 64;
+    // SAFETY: write(2) reads `buf.len()` bytes at `buf.as_ptr()`, which the slice keeps valid for the call. `ecall` changes only a0; it uses no stack and no TLS.
+    unsafe {
+        std::arch::asm!(
+            "ecall",
+            in("a7") SYS_WRITE,
+            inlateout("a0") fd => _,
+            in("a1") buf.as_ptr(),
+            in("a2") buf.len(),
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+compile_error!("crossing-count: the raw write is x86_64 and riscv64 only (counters.rs write_raw)");
