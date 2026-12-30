@@ -18,6 +18,7 @@
 //! 10. tbinval: the guest program of `test qemu` (testdata/qemu/tbinval.c: translated code follows changes to the guest's pages; return stack cases) under the same `qemu-aarch64`, on the baseline model alone (the return stack has no V code; about a minute a model). The only gate with a host that has the return stack: on x86_64 the `ret-` cases prove the expected results alone.
 //!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
 //! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp of 16 bytes, for which this host stops all other threads, loses no plain 8- or 4-byte store into the same 16 bytes, waits for no thread asleep in a syscall, and ends when its store faults; on all cores, then with more threads than cores (QEMU patch `16-byte cmpxchg in place, others stopped`).
+//! 12. atomics (testdata/qemu/atomics.c, baseline): 4- and 8-byte atomics of several threads, translated inline (QEMU patch `inline 32- and 64-bit cmpxchg and fetch-and-op`); then `a64int` of `test qemu`.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -32,7 +33,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::ndk::NdkTarget;
 use xtask::user_qemu;
 
-use crate::{arches, cross, deps, qemu, qemu_gate, qemu_spike, verdict};
+use crate::{arches, cross, deps, qemu, qemu_a64int, qemu_gate, qemu_spike, verdict};
 
 const CMD: &str = "rv-qemu";
 const FIXTURES: &str = "xtask-harness/testdata/rv-qemu";
@@ -45,6 +46,16 @@ const UNIT_CRATES: [&str; 2] = ["atl-property-service", "atl-native-bridge"];
 const GUEST: &str = "arm64";
 /// The case of check 10's program that two emulators cannot run dependably.
 const TBINVAL_SKIP: &str = "ret-race";
+/// The inline forms the atomics fixture must be translated to (`-d out_asm`).
+const ATOMIC_INSNS: [&str; 7] = [
+    "lr.w.aq.rl",
+    "lr.d.aq.rl",
+    "sc.d.rl",
+    "amoadd.d.aq.rl",
+    "amoor.w.aq.rl",
+    "amoxor.d.aq.rl",
+    "amoswap.w.aq.rl",
+];
 /// Limit of one run of check 11, `timeout` seconds; its two phases take 3 s each.
 const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
 /// SIGILL: how a core without V answers the probe's vsetvli.
@@ -215,6 +226,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let fp2 = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_fp2.c")], &work.join("tcg_fp2"))?;
     let tbinval = qemu_gate::build_guest(root, &build, &work, qemu_gate::TBINVAL_SRC, "tbinval")?;
+    let atomics = qemu_gate::build_guest(root, &build, &work, qemu_gate::ATOMICS_SRC, "atomics")?;
     let exclusive = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_exclusive.c")], &work.join("tcg_exclusive"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
@@ -284,6 +296,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             check("fp2", run.fp2(model, &engine, &fp2, &work)?);
             if model.baseline {
                 check("tbinval", run.tbinval(model, &engine, &tbinval)?);
+                check("atomics", run.atomics(model, &engine, &atomics, &work)?);
+                let guest = || {
+                    let mut cmd = run.command(model, None);
+                    cmd.arg(&engine);
+                    cmd
+                };
+                check(
+                    "a64int",
+                    qemu_a64int::run(root, &build, &guest, &work).map_err(|e| format!("{e:#}")),
+                );
             }
             check("exclusive", run.exclusive(model, &engine, &exclusive)?);
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
@@ -677,6 +699,45 @@ impl Runner {
                 start.elapsed().as_secs_f64()
             )
         }))
+    }
+
+    /// Check 12: the atomics fixture on both CPU kinds, and the insns its blocks were translated to.
+    fn atomics(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+        work: &Path,
+    ) -> Result<Result<String, String>> {
+        let log = work.join("atomics.asm");
+        for cpu in ["max", "neoverse-n1"] {
+            let mut cmd = self.command(model, None);
+            cmd.arg(engine)
+                .args(["-cpu", cpu, "-d", "out_asm", "-D"])
+                .arg(&log)
+                .arg(guest);
+            let output = self.output(cmd, "the atomics check")?;
+            if !output.status.success() || output.stdout != qemu_gate::ATOMICS_OK.as_bytes() {
+                return Ok(Err(format!(
+                    "-cpu {cpu}: {}, {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout).trim_end()
+                )));
+            }
+            let asm = std::fs::read_to_string(&log)
+                .with_context(|| format!("reading {}", log.display()))?;
+            let missing: Vec<&str> = ATOMIC_INSNS
+                .into_iter()
+                .filter(|i| !asm.contains(i))
+                .collect();
+            if !missing.is_empty() {
+                return Ok(Err(format!(
+                    "-cpu {cpu}: no {} in the translated code",
+                    missing.join(", ")
+                )));
+            }
+        }
+        Ok(Ok("max and neoverse-n1, inline forms seen".to_owned()))
     }
 
     fn exclusive(

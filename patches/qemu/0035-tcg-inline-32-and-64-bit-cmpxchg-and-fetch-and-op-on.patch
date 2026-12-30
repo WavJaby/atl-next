@@ -1,0 +1,730 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 23:32:05 +0800
+Subject: [PATCH] tcg: inline 32- and 64-bit cmpxchg and fetch-and-op on
+ riscv64
+
+Guest stxr, cas, ldadd, ldset, ldclr, ldeor and swp of 4 and 8 bytes
+reached a helper of about 100 host insns around one lr/sc or amo.  Two
+new ops, atl_cas and atl_amo, emit that lr.aqrl/sc.rl loop or amo.aqrl
+in the translated block; a misaligned address calls the helper out of
+line.  Other sizes, byte orders, min/max, *_fetch, plugins and hosts
+keep the helper.
+
+Upstream-Status: Pending
+Patch-Reason: translated code is generated inside QEMU, no launcher, loader or environment can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: MIT
+ include/tcg/tcg-opc.h            |   8 ++
+ include/tcg/tcg.h                |  11 ++
+ tcg/optimize.c                   |  11 ++
+ tcg/riscv64/tcg-target-con-set.h |   2 +
+ tcg/riscv64/tcg-target-has.h     |   1 +
+ tcg/riscv64/tcg-target.c.inc     | 179 +++++++++++++++++++++++++++++++
+ tcg/tcg-has.h                    |   3 +
+ tcg/tcg-op-ldst.c                |  97 ++++++++++++-----
+ tcg/tcg.c                        |  87 ++++++++++++++-
+ 9 files changed, 373 insertions(+), 26 deletions(-)
+
+diff --git a/include/tcg/tcg-opc.h b/include/tcg/tcg-opc.h
+index e873c614807d96f1e6676b27a65bac8f5724e9e3..a126baeb7996babbebcf20670073dde5debb37ea 100644
+--- a/include/tcg/tcg-opc.h
++++ b/include/tcg/tcg-opc.h
+@@ -133,6 +133,14 @@ DEF(qemu_st, 0, 2, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ DEF(qemu_ld2, 2, 1, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ DEF(qemu_st2, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
+ 
++/*
++ * 32- and 64-bit atomics of guest memory, inline: ret, addr, cmp, new, oi
++ * and ret, addr, val, oi, TCGAtlAmo.  Only for blocks with CF_PARALLEL; a
++ * misaligned address calls the cpu_atomic_* helper out of line.
++ */
++DEF(atl_cas, 1, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
++DEF(atl_amo, 1, 2, 2, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT)
++
+ /*
+  * Float op on the host FPU, helper call out of line: see tcg_gen_fp_host.
+  * No SIDE_EFFECTS: that syncs the globals, which the helper does not read.
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index e0e7c0aa08049ecb3a4b8d7b002751e860eb12ed..9023db8a7576a9ba941b4d343082a0f82b9d34e4 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -412,6 +412,7 @@ struct TCGContext {
+     /* These structures are private to tcg-target.c.inc.  */
+     QSIMPLEQ_HEAD(, TCGLabelQemuLdst) ldst_labels;
+     QSIMPLEQ_HEAD(, TCGLabelFp) fp_labels;
++    QSIMPLEQ_HEAD(, TCGLabelAtl) atl_labels;
+     struct TCGLabelPoolData *pool_labels;
+ 
+     TCGLabel *exitreq_label;
+@@ -844,6 +845,16 @@ typedef enum TCGFpRound {
+     TCG_FP_RMM,             /* to nearest, ties away from zero */
+ } TCGFpRound;
+ 
++/* The operation of INDEX_op_atl_amo. */
++typedef enum TCGAtlAmo {
++    TCG_ATL_AMO_ADD,
++    TCG_ATL_AMO_AND,
++    TCG_ATL_AMO_OR,
++    TCG_ATL_AMO_XOR,
++    TCG_ATL_AMO_SWAP,
++    TCG_ATL_AMO_NONE,       /* no inline form */
++} TCGAtlAmo;
++
+ /* Bits for TCGOpDef->flags, 8 bits available, all used.  */
+ enum {
+     /* Instruction exits the translation block.  */
+diff --git a/tcg/optimize.c b/tcg/optimize.c
+index fbde3b6ee52f78dbed361e0eade92e5fc6cb3002..6d60892bb6945ee7c1b525d0285385c48538dc0e 100644
+--- a/tcg/optimize.c
++++ b/tcg/optimize.c
+@@ -2521,6 +2521,13 @@ static bool fold_qemu_st(OptContext *ctx, TCGOp *op)
+     return true;
+ }
+ 
++/* atl_cas, atl_amo: guest memory too, and they have an output. */
++static bool fold_atl_atomic(OptContext *ctx, TCGOp *op)
++{
++    ctx->prev_mb = NULL;
++    return finish_folding(ctx, op);
++}
++
+ static bool fold_remainder(OptContext *ctx, TCGOp *op)
+ {
+     if (fold_const2(ctx, op) ||
+@@ -3338,6 +3345,10 @@ void tcg_optimize(TCGContext *s)
+         case INDEX_op_qemu_st2:
+             done = fold_qemu_st(&ctx, op);
+             break;
++        case INDEX_op_atl_cas:
++        case INDEX_op_atl_amo:
++            done = fold_atl_atomic(&ctx, op);
++            break;
+         case INDEX_op_rems:
+         case INDEX_op_remu:
+             done = fold_remainder(&ctx, op);
+diff --git a/tcg/riscv64/tcg-target-con-set.h b/tcg/riscv64/tcg-target-con-set.h
+index d0ad057b4be1e79160d3f15a1d3588193a196da2..dc24014325f5bb091ece405cfc29e99661717423 100644
+--- a/tcg/riscv64/tcg-target-con-set.h
++++ b/tcg/riscv64/tcg-target-con-set.h
+@@ -14,9 +14,11 @@ C_O0_I2(rz, r)
+ C_O0_I2(r, rz)
+ C_O1_I1(r, r)
+ C_O1_I2(r, r, r)
++C_O1_I2(r, r, rz)
+ C_O1_I2(r, r, ri)
+ C_O1_I2(r, r, rI)
+ C_N1_I2(r, r, rM)
++C_N1_I3(r, r, rz, rz)
+ C_O1_I3(r, rz, rz, r)
+ C_O1_I4(r, r, rI, rM, rM)
+ C_O0_I2(v, r)
+diff --git a/tcg/riscv64/tcg-target-has.h b/tcg/riscv64/tcg-target-has.h
+index fc580a76026695dad8233657d4f764c7cf5d1727..7defc88d4661e733226e5908e345659e09cecf1c 100644
+--- a/tcg/riscv64/tcg-target-has.h
++++ b/tcg/riscv64/tcg-target-has.h
+@@ -14,6 +14,7 @@
+ #define TCG_TARGET_HAS_qemu_ldst_i128   0
+ #define TCG_TARGET_HAS_tst              0
+ #define TCG_TARGET_HAS_fp_host          1  /* lp64d */
++#define TCG_TARGET_HAS_atl_atomic       1  /* user mode only: tcg_op_supported */
+ 
+ /* vector instructions */
+ #define TCG_TARGET_HAS_v64              (cpuinfo & CPUINFO_ZVE64X)
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 6fc614264ce15b0cb5fd62bf0672cb933e52b411..717fb1569672ca34f2773805629145fe14ea002b 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -229,6 +229,22 @@ typedef enum {
+ 
+     OPC_FENCE = 0x0000000f,
+ 
++    /* A: only for INDEX_op_atl_cas and atl_amo */
++    OPC_LR_W_AQRL = 0x1600202f,
++    OPC_LR_D_AQRL = 0x1600302f,
++    OPC_SC_W_RL = 0x1a00202f,
++    OPC_SC_D_RL = 0x1a00302f,
++    OPC_AMOADD_W_AQRL = 0x0600202f,
++    OPC_AMOADD_D_AQRL = 0x0600302f,
++    OPC_AMOSWAP_W_AQRL = 0x0e00202f,
++    OPC_AMOSWAP_D_AQRL = 0x0e00302f,
++    OPC_AMOXOR_W_AQRL = 0x2600202f,
++    OPC_AMOXOR_D_AQRL = 0x2600302f,
++    OPC_AMOOR_W_AQRL = 0x4600202f,
++    OPC_AMOOR_D_AQRL = 0x4600302f,
++    OPC_AMOAND_W_AQRL = 0x6600202f,
++    OPC_AMOAND_D_AQRL = 0x6600302f,
++
+     /* F, D: only for INDEX_op_fp_host, on ft0-ft2; rm = RNE unless or'ed in */
+     OPC_FADD_S = 0x00000053,
+     OPC_FSUB_S = 0x08000053,
+@@ -2663,6 +2679,169 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
+     .base.static_constraint = C_NotImplemented,
+ };
+ 
++/*
++ * INDEX_op_atl_cas, atl_amo: the A extension on the guest address itself.
++ * lr.aqrl / sc.rl as in cpu_atomic_cmpxchg*, amo*.aqrl as in qatomic_fetch_*.
++ * Between lr and sc only the bne: some cores drop the reservation at any
++ * load, so every operand and the host address are in registers before the lr,
++ * and the loop keeps the form the ISA promises forward progress for.
++ * A fault needs nothing here: host_signal_write tells lr from sc and amo.
++ */
++
++/* A misaligned address leaves for the helper; returns the host address. */
++static TCGReg tcg_out_atl_addr(TCGContext *s, TCGLabelAtl *l)
++{
++    unsigned a_mask = memop_size(get_memop(l->oi)) - 1;
++    TCGReg base = l->addr;
++
++    tcg_out_opc_imm(s, OPC_ANDI, TCG_REG_TMP0, l->addr, a_mask);
++    l->slow_ptr = s->code_ptr;
++    tcg_out_opc_branch(s, OPC_BNE, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++
++    if (s->addr_type == TCG_TYPE_I32) {
++        base = TCG_REG_TMP1;
++        tcg_out_ext32u(s, base, l->addr);
++    }
++    if (guest_base != 0) {
++        tcg_out_opc_reg(s, OPC_ADD, TCG_REG_TMP1, base, TCG_GUEST_BASE_REG);
++        base = TCG_REG_TMP1;
++    }
++    return base;
++}
++
++/* After either path: the result as the guest access asks. */
++static void tcg_out_atl_done(TCGContext *s, TCGLabelAtl *l)
++{
++    MemOp opc = get_memop(l->oi);
++
++    /* The slow path's call clobbers vtype. */
++    init_setting_vtype(s);
++    l->raddr = tcg_splitwx_to_rx(s->code_ptr);
++    if (l->type == TCG_TYPE_I64 && (opc & MO_SIZE) == MO_32 &&
++        !(opc & MO_SIGN)) {
++        tcg_out_ext32u(s, l->ret, l->ret);
++    }
++}
++
++static TCGLabelAtl *tcg_out_atl_label(TCGContext *s, TCGType type,
++                                      TCGAtlAmo amo, TCGReg ret, TCGReg addr,
++                                      TCGReg cmp, TCGReg val, MemOpIdx oi)
++{
++    TCGLabelAtl *l = tcg_malloc(sizeof(*l));
++
++    *l = (TCGLabelAtl){ .type = type, .oi = oi, .amo = amo, .ret = ret,
++                        .addr = addr, .cmp = cmp, .val = val };
++    QSIMPLEQ_INSERT_TAIL(&s->atl_labels, l, next);
++    return l;
++}
++
++static void tgen_atl_cas(TCGContext *s, TCGType type, TCGReg ret, TCGReg addr,
++                         TCGReg cmp, TCGReg val, MemOpIdx oi)
++{
++    TCGLabelAtl *l = tcg_out_atl_label(s, type, TCG_ATL_AMO_NONE, ret, addr,
++                                       cmp, val, oi);
++    bool is64 = (get_memop(oi) & MO_SIZE) == MO_64;
++    TCGReg base = tcg_out_atl_addr(s, l);
++
++    /* lr.w sign-extends: so must the value it is compared with. */
++    if (!is64) {
++        tcg_out_ext32s(s, TCG_REG_TMP2, cmp);
++        cmp = TCG_REG_TMP2;
++    }
++
++    /* 4-byte insns throughout: A has no compressed forms. */
++    tcg_out32(s, encode_r(is64 ? OPC_LR_D_AQRL : OPC_LR_W_AQRL,
++                          ret, base, TCG_REG_ZERO));
++    tcg_out_opc_branch(s, OPC_BNE, ret, cmp, 12);       /* to done */
++    tcg_out32(s, encode_r(is64 ? OPC_SC_D_RL : OPC_SC_W_RL,
++                          TCG_REG_TMP0, base, val));
++    tcg_out_opc_branch(s, OPC_BNE, TCG_REG_TMP0, TCG_REG_ZERO, -12);
++    tcg_out_atl_done(s, l);
++}
++
++static const TCGOutOpAtlCas outop_atl_cas = {
++    /* ret is written by the lr while addr, cmp and val are still in use. */
++    .base.static_constraint = C_N1_I3(r, r, rz, rz),
++    .out = tgen_atl_cas,
++};
++
++static void tgen_atl_amo(TCGContext *s, TCGType type, TCGAtlAmo amo,
++                         TCGReg ret, TCGReg addr, TCGReg val, MemOpIdx oi)
++{
++    static const RISCVInsn insn[TCG_ATL_AMO_NONE][2] = {
++        [TCG_ATL_AMO_ADD] = { OPC_AMOADD_W_AQRL, OPC_AMOADD_D_AQRL },
++        [TCG_ATL_AMO_AND] = { OPC_AMOAND_W_AQRL, OPC_AMOAND_D_AQRL },
++        [TCG_ATL_AMO_OR] = { OPC_AMOOR_W_AQRL, OPC_AMOOR_D_AQRL },
++        [TCG_ATL_AMO_XOR] = { OPC_AMOXOR_W_AQRL, OPC_AMOXOR_D_AQRL },
++        [TCG_ATL_AMO_SWAP] = { OPC_AMOSWAP_W_AQRL, OPC_AMOSWAP_D_AQRL },
++    };
++    TCGLabelAtl *l = tcg_out_atl_label(s, type, amo, ret, addr,
++                                       TCG_REG_ZERO, val, oi);
++    bool is64 = (get_memop(oi) & MO_SIZE) == MO_64;
++    TCGReg base = tcg_out_atl_addr(s, l);
++
++    tcg_out32(s, encode_r(insn[amo][is64], ret, base, val));
++    tcg_out_atl_done(s, l);
++}
++
++static const TCGOutOpAtlAmo outop_atl_amo = {
++    .base.static_constraint = C_O1_I2(r, r, rz),
++    .out = tgen_atl_amo,
++};
++
++static bool tcg_out_atl_slow_path(TCGContext *s, TCGLabelAtl *l)
++{
++    static const void * const helpers[TCG_ATL_AMO_NONE + 1][2] = {
++        [TCG_ATL_AMO_ADD] = { cpu_atomic_fetch_addl_le_mmu,
++                              cpu_atomic_fetch_addq_le_mmu },
++        [TCG_ATL_AMO_AND] = { cpu_atomic_fetch_andl_le_mmu,
++                              cpu_atomic_fetch_andq_le_mmu },
++        [TCG_ATL_AMO_OR] = { cpu_atomic_fetch_orl_le_mmu,
++                             cpu_atomic_fetch_orq_le_mmu },
++        [TCG_ATL_AMO_XOR] = { cpu_atomic_fetch_xorl_le_mmu,
++                              cpu_atomic_fetch_xorq_le_mmu },
++        [TCG_ATL_AMO_SWAP] = { cpu_atomic_xchgl_le_mmu,
++                               cpu_atomic_xchgq_le_mmu },
++        [TCG_ATL_AMO_NONE] = { cpu_atomic_cmpxchgl_le_mmu,
++                               cpu_atomic_cmpxchgq_le_mmu },
++    };
++    MemOp opc = get_memop(l->oi);
++    bool is64 = (opc & MO_SIZE) == MO_64;
++    bool is_cas = l->amo == TCG_ATL_AMO_NONE;
++    /* The helpers take the values as uint32_t, sign-extended by the ABI. */
++    MemOp val_ext = is64 ? MO_UQ : MO_SL;
++    TCGMovExtend mov[3] = {
++        { .dst = 1, .src = l->addr, .dst_type = TCG_TYPE_I64,
++          .src_type = s->addr_type,
++          .src_ext = s->addr_type == TCG_TYPE_I32 ? MO_UL : MO_UQ },
++    };
++    unsigned n = 1;
++
++    if (!reloc_bimm12(l->slow_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
++        return false;
++    }
++
++    if (is_cas) {
++        mov[n] = (TCGMovExtend){ .dst = n + 1, .src = l->cmp,
++            .dst_type = TCG_TYPE_I64, .src_type = l->type, .src_ext = val_ext };
++        n++;
++    }
++    mov[n] = (TCGMovExtend){ .dst = n + 1, .src = l->val,
++        .dst_type = TCG_TYPE_I64, .src_type = l->type, .src_ext = val_ext };
++    n++;
++    tcg_out_helper_load_slots(s, n, mov, &ldst_helper_param);
++
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_A0, TCG_AREG0);
++    tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[n + 1],
++                 make_memop_idx(opc & ~MO_SIGN, get_mmuidx(l->oi)));
++    tcg_out_movi(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[n + 2],
++                 (uintptr_t)l->raddr);
++    tcg_out_call_int(s, helpers[l->amo][is64], false);
++    tcg_out_mov(s, l->type, l->ret, TCG_REG_A0);
++    tcg_out_goto(s, l->raddr);
++    return true;
++}
++
+ static const tcg_insn_unit *tb_ret_addr;
+ 
+ /*
+diff --git a/tcg/tcg-has.h b/tcg/tcg-has.h
+index a7ba0e3f324d2ed2ca34384bbdf6e93badb37b70..5943bded99abf9a6308c8447902a1f2b626938ae 100644
+--- a/tcg/tcg-has.h
++++ b/tcg/tcg-has.h
+@@ -36,6 +36,9 @@
+ #else
+ #define TCG_TARGET_MAYBE_vec            1
+ #endif
++#ifndef TCG_TARGET_HAS_atl_atomic
++#define TCG_TARGET_HAS_atl_atomic       0
++#endif
+ #ifndef TCG_TARGET_HAS_fp_host
+ #define TCG_TARGET_HAS_fp_host          0
+ #endif
+diff --git a/tcg/tcg-op-ldst.c b/tcg/tcg-op-ldst.c
+index ab010a84e19234427243c756848d8c98214ae152..5c2c60a7dae35f85d1a5c5e5788c4934bc9ab2e9 100644
+--- a/tcg/tcg-op-ldst.c
++++ b/tcg/tcg-op-ldst.c
+@@ -713,6 +713,27 @@ void tcg_gen_nonatomic_cmpxchg_chk(TCGType val_type, TCGTemp *retv,
+     tcg_gen_nonatomic_cmpxchg_int(val_type, retv, addr, cmpv, newv, idx, memop);
+ }
+ 
++/* Whether the backend does this atomic access inline: atl_cas, atl_amo. */
++static bool atl_atomic_inline(TCGType type, MemOp memop)
++{
++    unsigned size = memop & MO_SIZE;
++
++    return tcg_op_supported(INDEX_op_atl_cas, type, 0) &&
++           (size == MO_32 || size == MO_64) &&
++           (memop & MO_BSWAP) == MO_LE &&
++           memop_alignment_bits(memop) <= size &&
++           tcg_ctx->plugin_insn == NULL;
++}
++
++/* The op's MemOpIdx: MO_SIGN stays, it says how a 32-bit result fills an i64. */
++static MemOpIdx atl_atomic_oi(MemOp memop, unsigned idx)
++{
++    MemOp canon = tcg_canonicalize_memop(memop & ~MO_SIGN,
++                                         (memop & MO_SIZE) == MO_64, 0);
++
++    return make_memop_idx(canon | (memop & MO_SIGN), idx);
++}
++
+ static void tcg_gen_atomic_cmpxchg_int(TCGType type, TCGTemp *retv,
+                                        TCGTemp *addr, TCGTemp *cmpv,
+                                        TCGTemp *newv, unsigned idx,
+@@ -728,6 +749,18 @@ static void tcg_gen_atomic_cmpxchg_int(TCGType type, TCGTemp *retv,
+         return;
+     }
+ 
++    if (atl_atomic_inline(type, memop)) {
++        TCGOp *op = tcg_emit_op(INDEX_op_atl_cas, 5);
++
++        TCGOP_TYPE(op) = type;
++        op->args[0] = temp_arg(retv);
++        op->args[1] = temp_arg(addr);
++        op->args[2] = temp_arg(cmpv);
++        op->args[3] = temp_arg(newv);
++        op->args[4] = atl_atomic_oi(memop, idx);
++        return;
++    }
++
+     a64 = maybe_extend_addr64(addr);
+ 
+     if ((memop & MO_SIZE) == MO_64) {
+@@ -902,12 +935,26 @@ static void do_nonatomic_op(TCGType type, TCGTemp *ret, TCGTemp *addr,
+ 
+ static void do_atomic_op(TCGType type, TCGTemp *ret, TCGTemp *addr,
+                          TCGTemp *val, unsigned idx, MemOp orig_memop,
+-                         void * const table[])
++                         void * const table[], TCGAtlAmo amo)
+ {
+-    TCGv_i64 a64 = maybe_extend_addr64(addr);
++    TCGv_i64 a64;
+     MemOp memop = orig_memop;
+     MemOpIdx oi;
+ 
++    if (amo != TCG_ATL_AMO_NONE && atl_atomic_inline(type, memop)) {
++        TCGOp *op = tcg_emit_op(INDEX_op_atl_amo, 5);
++
++        TCGOP_TYPE(op) = type;
++        op->args[0] = temp_arg(ret);
++        op->args[1] = temp_arg(addr);
++        op->args[2] = temp_arg(val);
++        op->args[3] = atl_atomic_oi(memop, idx);
++        op->args[4] = amo;
++        return;
++    }
++
++    a64 = maybe_extend_addr64(addr);
++
+     if ((memop & MO_SIZE) == MO_64) {
+         gen_atomic_op_i64 gen;
+ 
+@@ -998,7 +1045,7 @@ static void do_atomic_op_i128(TCGv_i128 ret, TCGTemp *addr, TCGv_i128 val,
+     tcg_gen_movi_i64(TCGV128_HIGH(ret), 0);
+ }
+ 
+-#define GEN_ATOMIC_HELPER128(NAME, OP, NEW)                             \
++#define GEN_ATOMIC_HELPER128(NAME, OP, NEW, AMO)                             \
+ static void * const table_##NAME[(MO_SIZE | MO_BSWAP) + 1] = {          \
+     [MO_8] = gen_helper_atomic_##NAME##b,                               \
+     [MO_16 | MO_LE] = gen_helper_atomic_##NAME##w_le,                   \
+@@ -1018,7 +1065,7 @@ void tcg_gen_atomic_##NAME##_chk(TCGType val_type, TCGTemp *ret,        \
+     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));     \
+     tcg_debug_assert(idx < NB_MMU_MODES);                               \
+     if (tcg_ctx->gen_tb->cflags & CF_PARALLEL) {                        \
+-        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME); \
++        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME, AMO); \
+     } else {                                                            \
+         do_nonatomic_op(val_type, ret, addr, val, idx, memop, NEW,      \
+                         tcg_gen_##OP);                                  \
+@@ -1031,14 +1078,14 @@ void tcg_gen_atomic_##NAME##_chk_i128(TCGv_i128 ret, TCGTemp *addr,     \
+     tcg_debug_assert(addr_type == tcg_ctx->addr_type);                  \
+     tcg_debug_assert((memop & MO_SIZE) == MO_128);                      \
+     if (tcg_ctx->gen_tb->cflags & CF_PARALLEL) {                        \
+-        do_atomic_op_i128(ret, addr, val, idx, memop, table_##NAME);    \
++        do_atomic_op_i128(ret, addr, val, idx, memop, table_##NAME);         \
+     } else {                                                            \
+         do_nonatomic_op_i128(ret, addr, val, idx, memop, NEW,           \
+                              tcg_gen_##OP);                             \
+     }                                                                   \
+ }
+ 
+-#define GEN_ATOMIC_HELPER(NAME, OP, NEW)                                \
++#define GEN_ATOMIC_HELPER(NAME, OP, NEW, AMO)                                \
+ static void * const table_##NAME[(MO_SIZE | MO_BSWAP) + 1] = {          \
+     [MO_8] = gen_helper_atomic_##NAME##b,                               \
+     [MO_16 | MO_LE] = gen_helper_atomic_##NAME##w_le,                   \
+@@ -1056,37 +1103,37 @@ void tcg_gen_atomic_##NAME##_chk(TCGType val_type, TCGTemp *ret,        \
+     tcg_debug_assert(memop_size(memop) <= tcg_type_size(val_type));     \
+     tcg_debug_assert(idx < NB_MMU_MODES);                               \
+     if (tcg_ctx->gen_tb->cflags & CF_PARALLEL) {                        \
+-        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME); \
++        do_atomic_op(val_type, ret, addr, val, idx, memop, table_##NAME, AMO); \
+     } else {                                                            \
+         do_nonatomic_op(val_type, ret, addr, val, idx, memop, NEW,      \
+                         tcg_gen_##OP);                                  \
+     }                                                                   \
+ }
+ 
+-GEN_ATOMIC_HELPER(fetch_add, add, 0)
+-GEN_ATOMIC_HELPER128(fetch_and, and, 0)
+-GEN_ATOMIC_HELPER128(fetch_or, or, 0)
+-GEN_ATOMIC_HELPER(fetch_xor, xor, 0)
+-GEN_ATOMIC_HELPER(fetch_smin, smin, 0)
+-GEN_ATOMIC_HELPER(fetch_umin, umin, 0)
+-GEN_ATOMIC_HELPER(fetch_smax, smax, 0)
+-GEN_ATOMIC_HELPER(fetch_umax, umax, 0)
+-
+-GEN_ATOMIC_HELPER(add_fetch, add, 1)
+-GEN_ATOMIC_HELPER(and_fetch, and, 1)
+-GEN_ATOMIC_HELPER(or_fetch, or, 1)
+-GEN_ATOMIC_HELPER(xor_fetch, xor, 1)
+-GEN_ATOMIC_HELPER(smin_fetch, smin, 1)
+-GEN_ATOMIC_HELPER(umin_fetch, umin, 1)
+-GEN_ATOMIC_HELPER(smax_fetch, smax, 1)
+-GEN_ATOMIC_HELPER(umax_fetch, umax, 1)
++GEN_ATOMIC_HELPER(fetch_add, add, 0, TCG_ATL_AMO_ADD)
++GEN_ATOMIC_HELPER128(fetch_and, and, 0, TCG_ATL_AMO_AND)
++GEN_ATOMIC_HELPER128(fetch_or, or, 0, TCG_ATL_AMO_OR)
++GEN_ATOMIC_HELPER(fetch_xor, xor, 0, TCG_ATL_AMO_XOR)
++GEN_ATOMIC_HELPER(fetch_smin, smin, 0, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(fetch_umin, umin, 0, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(fetch_smax, smax, 0, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(fetch_umax, umax, 0, TCG_ATL_AMO_NONE)
++
++GEN_ATOMIC_HELPER(add_fetch, add, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(and_fetch, and, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(or_fetch, or, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(xor_fetch, xor, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(smin_fetch, smin, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(umin_fetch, umin, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(smax_fetch, smax, 1, TCG_ATL_AMO_NONE)
++GEN_ATOMIC_HELPER(umax_fetch, umax, 1, TCG_ATL_AMO_NONE)
+ 
+ static void tcg_gen_mov2(TCGType type, TCGTemp *r, TCGTemp *a, TCGTemp *b)
+ {
+     tcg_gen_mov(type, r, b);
+ }
+ 
+-GEN_ATOMIC_HELPER128(xchg, mov2, 0)
++GEN_ATOMIC_HELPER128(xchg, mov2, 0, TCG_ATL_AMO_SWAP)
+ 
+ #undef GEN_ATOMIC_HELPER
+ #undef GEN_ATOMIC_HELPER128
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index a0b1c8e32a4646ee6cd2c5647440f3decec70fe6..536f0de772a14b005d22c8385048fb6dacafa97f 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -56,6 +56,7 @@
+ #include "elf.h"
+ #include "exec/log.h"
+ #include "tcg/tcg-ldst.h"
++#include "accel/tcg/cpu-ldst-common.h"
+ #include "tcg/tcg-temp-internal.h"
+ #include "tcg-internal.h"
+ #include "tcg/perf.h"
+@@ -81,6 +82,11 @@ typedef struct TCGLabelFp TCGLabelFp;
+ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l);
+ #endif
+ 
++typedef struct TCGLabelAtl TCGLabelAtl;
++#if TCG_TARGET_HAS_atl_atomic
++static bool tcg_out_atl_slow_path(TCGContext *s, TCGLabelAtl *l);
++#endif
++
+ /* The CIE and FDE header definitions will be common to all hosts.  */
+ typedef struct {
+     uint32_t len __attribute__((aligned((sizeof(void *)))));
+@@ -132,10 +138,21 @@ struct TCGLabelFp {
+     QSIMPLEQ_ENTRY(TCGLabelFp) next;
+ };
+ 
++/* Misaligned path of an INDEX_op_atl_cas or atl_amo. */
++struct TCGLabelAtl {
++    TCGType type;           /* of the guest values */
++    MemOpIdx oi;            /* with MO_SIGN for a 32-bit result */
++    TCGAtlAmo amo;          /* NONE: compare and swap */
++    TCGReg ret, addr, cmp, val;
++    const tcg_insn_unit *raddr;   /* where the fast path goes on */
++    tcg_insn_unit *slow_ptr;
++    QSIMPLEQ_ENTRY(TCGLabelAtl) next;
++};
++
+ static void tcg_register_jit_int(const void *buf, size_t size,
+                                  const void *debug_frame,
+                                  size_t debug_frame_size)
+-    __attribute__((unused));
++__attribute__((unused));
+ 
+ /* Forward declarations for functions declared and used in tcg-target.c.inc. */
+ static void tcg_out_tb_start(TCGContext *s);
+@@ -825,6 +842,24 @@ static int tcg_out_fp_finalize(TCGContext *s)
+     return 0;
+ }
+ 
++static int tcg_out_atl_finalize(TCGContext *s)
++{
++#if TCG_TARGET_HAS_atl_atomic
++    TCGLabelAtl *l;
++
++    QSIMPLEQ_FOREACH(l, &s->atl_labels, next) {
++        if (!tcg_out_atl_slow_path(s, l)) {
++            return -2;
++        }
++        /* As in tcg_out_ldst_finalize. */
++        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
++            return -1;
++        }
++    }
++#endif
++    return 0;
++}
++
+ static int tcg_out_pool_finalize(TCGContext *s)
+ {
+     TCGLabelPoolData *p = s->pool_labels;
+@@ -887,6 +922,7 @@ static int tcg_out_pool_finalize(TCGContext *s)
+ #define C_O1_I4(O1, I1, I2, I3, I4)     C_PFX5(c_o1_i4_, O1, I1, I2, I3, I4),
+ 
+ #define C_N1_I2(O1, I1, I2)             C_PFX3(c_n1_i2_, O1, I1, I2),
++#define C_N1_I3(O1, I1, I2, I3)         C_PFX4(c_n1_i3_, O1, I1, I2, I3),
+ #define C_N1O1_I1(O1, O2, I1)           C_PFX3(c_n1o1_i1_, O1, O2, I1),
+ #define C_N2_I1(O1, O2, I1)             C_PFX3(c_n2_i1_, O1, O2, I1),
+ 
+@@ -913,6 +949,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode, TCGType, unsigned);
+ #undef C_O1_I3
+ #undef C_O1_I4
+ #undef C_N1_I2
++#undef C_N1_I3
+ #undef C_N1O1_I1
+ #undef C_N2_I1
+ #undef C_O2_I1
+@@ -939,6 +976,7 @@ typedef struct TCGConstraintSet {
+ #define C_O1_I4(O1, I1, I2, I3, I4)     { 1, 4, { #O1, #I1, #I2, #I3, #I4 } },
+ 
+ #define C_N1_I2(O1, I1, I2)             { 1, 2, { "&" #O1, #I1, #I2 } },
++#define C_N1_I3(O1, I1, I2, I3)         { 1, 3, { "&" #O1, #I1, #I2, #I3 } },
+ #define C_N1O1_I1(O1, O2, I1)           { 2, 1, { "&" #O1, #O2, #I1 } },
+ #define C_N2_I1(O1, O2, I1)             { 2, 1, { "&" #O1, "&" #O2, #I1 } },
+ 
+@@ -961,6 +999,7 @@ static const TCGConstraintSet constraint_sets[] = {
+ #undef C_O1_I3
+ #undef C_O1_I4
+ #undef C_N1_I2
++#undef C_N1_I3
+ #undef C_N1O1_I1
+ #undef C_N2_I1
+ #undef C_O2_I1
+@@ -982,6 +1021,7 @@ static const TCGConstraintSet constraint_sets[] = {
+ #define C_O1_I4(O1, I1, I2, I3, I4)     C_PFX5(c_o1_i4_, O1, I1, I2, I3, I4)
+ 
+ #define C_N1_I2(O1, I1, I2)             C_PFX3(c_n1_i2_, O1, I1, I2)
++#define C_N1_I3(O1, I1, I2, I3)         C_PFX4(c_n1_i3_, O1, I1, I2, I3)
+ #define C_N1O1_I1(O1, O2, I1)           C_PFX3(c_n1o1_i1_, O1, O2, I1)
+ #define C_N2_I1(O1, O2, I1)             C_PFX3(c_n2_i1_, O1, O2, I1)
+ 
+@@ -1120,6 +1160,18 @@ typedef struct TCGOutOpFpHostVec {
+                 const TCGArg *ofs, intptr_t status_ofs, uint32_t desc);
+ } TCGOutOpFpHostVec;
+ 
++typedef struct TCGOutOpAtlCas {
++    TCGOutOp base;
++    void (*out)(TCGContext *s, TCGType type, TCGReg ret, TCGReg addr,
++                TCGReg cmp, TCGReg val, MemOpIdx oi);
++} TCGOutOpAtlCas;
++
++typedef struct TCGOutOpAtlAmo {
++    TCGOutOp base;
++    void (*out)(TCGContext *s, TCGType type, TCGAtlAmo amo, TCGReg ret,
++                TCGReg addr, TCGReg val, MemOpIdx oi);
++} TCGOutOpAtlAmo;
++
+ typedef struct TCGOutOpUnary {
+     TCGOutOp base;
+     void (*out_rr)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1);
+@@ -1155,6 +1207,11 @@ typedef struct TCGOutOpLea {
+                 TCGReg a2, unsigned sh, tcg_target_long imm);
+ } TCGOutOpLea;
+ 
++static void tcg_out_helper_load_slots(TCGContext *s, unsigned nmov,
++                                      TCGMovExtend *mov,
++                                      const TCGLdstHelperParam *parm)
++    __attribute__((unused));
++
+ #include "tcg-target.c.inc"
+ 
+ #ifndef CONFIG_TCG_INTERPRETER
+@@ -1224,6 +1281,10 @@ static const TCGOutOp * const all_outop[NB_OPS] = {
+     OUTOP(INDEX_op_addcio, TCGOutOpBinary, outop_addcio),
+     OUTOP(INDEX_op_addco, TCGOutOpBinary, outop_addco),
+     OUTOP(INDEX_op_and, TCGOutOpBinary, outop_and),
++#if TCG_TARGET_HAS_atl_atomic
++    OUTOP(INDEX_op_atl_cas, TCGOutOpAtlCas, outop_atl_cas),
++    OUTOP(INDEX_op_atl_amo, TCGOutOpAtlAmo, outop_atl_amo),
++#endif
+     OUTOP(INDEX_op_andc, TCGOutOpBinary, outop_andc),
+     OUTOP(INDEX_op_brcond, TCGOutOpBrcond, outop_brcond),
+     OUTOP(INDEX_op_bswap16, TCGOutOpBswap, outop_bswap16),
+@@ -2510,6 +2571,11 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
+     case INDEX_op_fp_host_vec:
+         return type == TCG_TYPE_I32 && TCG_TARGET_HAS_fp_host;
+ 
++    case INDEX_op_atl_cas:
++    case INDEX_op_atl_amo:
++        tcg_debug_assert(type <= TCG_TYPE_REG);
++        return TCG_TARGET_HAS_atl_atomic && !tcg_use_softmmu;
++
+     case INDEX_op_qemu_ld2:
+     case INDEX_op_qemu_st2:
+         tcg_debug_assert(type == TCG_TYPE_I128);
+@@ -3075,6 +3141,8 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
+             case INDEX_op_qemu_st:
+             case INDEX_op_qemu_ld2:
+             case INDEX_op_qemu_st2:
++            case INDEX_op_atl_cas:
++            case INDEX_op_atl_amo:
+                 {
+                     const char *s_al, *s_tlb, *s_op, *s_at;
+                     MemOpIdx oi = op->args[k++];
+@@ -5940,6 +6008,18 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
+         }
+         break;
+ 
++#if TCG_TARGET_HAS_atl_atomic
++    case INDEX_op_atl_cas:
++        outop_atl_cas.out(s, type, new_args[0], new_args[1], new_args[2],
++                          new_args[3], new_args[4]);
++        break;
++
++    case INDEX_op_atl_amo:
++        outop_atl_amo.out(s, type, new_args[4], new_args[0], new_args[1],
++                          new_args[2], new_args[3]);
++        break;
++#endif
++
+     case INDEX_op_brcond:
+         {
+             const TCGOutOpBrcond *out = &outop_brcond;
+@@ -6878,6 +6958,7 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ 
+     QSIMPLEQ_INIT(&s->ldst_labels);
+     QSIMPLEQ_INIT(&s->fp_labels);
++    QSIMPLEQ_INIT(&s->atl_labels);
+     s->pool_labels = NULL;
+ 
+     s->gen_insn_data =
+@@ -6993,6 +7074,10 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+     if (i < 0) {
+         return i;
+     }
++    i = tcg_out_atl_finalize(s);
++    if (i < 0) {
++        return i;
++    }
+     i = tcg_out_pool_finalize(s);
+     if (i < 0) {
+         return i;

@@ -742,6 +742,47 @@ static void far_links(void) {
     munmap(f.sites, pg * 2 + FAR_PAGES * pg);
 }
 
+// compare-and-swap and fetch-or as the first write to a page that holds translated code, 4 and 8 bytes: the host instruction faults on the protected page and must be told apart from a read
+static void *atomic_idle(void *p) {
+    return p;
+}
+
+#define LSE ".arch armv8.1-a\n"
+
+static void atomic_on_code(void) {
+    // a second thread ever started: the translator emits its atomic forms from here on
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, atomic_idle, NULL), "thread");
+    pthread_join(t, NULL);
+    for (volatile int kind = 0; kind < 4; kind++) {
+        char *p = map(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+        CHECK(p, "map");
+        emit_ret_n(p, 1);
+        hot(p, 1, "before the atomic");
+        uint32_t *w = (uint32_t *)p;
+        uint64_t *x = (uint64_t *)p;
+        // `mov w0, #1; ret` as one 8-byte word
+        uint64_t both = (uint64_t)RET << 32 | mov_w0(1);
+        CHECK(!sigsetjmp(env, 1), "the atomic faulted");
+        if (kind == 0) {
+            uint32_t cmp = mov_w0(1);
+            __asm__ volatile(LSE "casal %w0, %w1, [%2]" : "+r"(cmp) : "r"(mov_w0(3)), "r"(w) : "memory");
+        } else if (kind == 1) {
+            uint64_t cmp = both;
+            __asm__ volatile(LSE "casal %0, %1, [%2]" : "+r"(cmp) : "r"((uint64_t)RET << 32 | mov_w0(3)), "r"(x) : "memory");
+        } else if (kind == 2) {
+            uint32_t old;
+            __asm__ volatile(LSE "ldsetal %w1, %w0, [%2]" : "=&r"(old) : "r"(mov_w0(3)), "r"(w) : "memory");
+        } else {
+            uint64_t old;
+            __asm__ volatile(LSE "ldsetal %1, %0, [%2]" : "=&r"(old) : "r"((uint64_t)mov_w0(3)), "r"(x) : "memory");
+        }
+        __builtin___clear_cache(p, p + 8);
+        hot(p, 3, "after the atomic rewrote it");
+        munmap(p, pg);
+    }
+}
+
 // ---- returns: QEMU may predict one from the call that made it (accel/tcg/tb-jmp-cache.h, return stack; riscv64 hosts), so every way in which the block behind a call changes, or a `ret` goes elsewhere, before the return ----
 
 #define PUSH_LR 0xa9bf7bfdu  // stp x29, x30, [sp, #-16]!
@@ -1088,6 +1129,7 @@ static const struct {
     {"xpage-new-code", xpage_new_codes},
     {"xpage-other-thread", xpage_other_thread},
     {"xpage-signal", xpage_signal},
+    {"atomic-on-code", atomic_on_code},
     {"lookup-pc", lookup_pc},
     {"lookup-ways", lookup_ways},
     {"lookup-stale-way", lookup_stale_way},

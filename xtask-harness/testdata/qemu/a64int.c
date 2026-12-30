@@ -2,6 +2,7 @@
 // Computed values of AArch64 instructions (`xtask test qemu`, qemu_gate.rs `a64int`).
 // One source, two programs: built for aarch64 it runs each case's instruction words; built for the build machine it interprets the same words with the model (a64int_model.h, from the Arm ARM's pseudocode). Both make the same cases, so equal digests = equal results.
 // usage: a64int            one line per row: name, cases, digest of every result register, NZCV, condition and memory
+//        a64int mt [...]    guest side: the same with an idle thread started first, so that the atomic forms run
 //        a64int dump ROW   every case of ROW in full, for the first difference
 //        a64int words      model side: every instruction word a row runs, for the coverage check against a64.decode
 //        a64int selftest   model side: the model against published vectors and compiler builtins
@@ -11,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __aarch64__
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -589,7 +594,23 @@ static void row_blocks(int dump) {
     run_row(&blocks, "blocks", 6, dump);
 }
 
+#ifdef __aarch64__
+static void *idle(void *p) {
+    (void)p;
+    for (;;) pause();
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef __aarch64__
+    // "mt" ahead of the mode: with a second thread the translator emits its atomic forms
+    if (argc > 1 && !strcmp(argv[1], "mt")) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, idle, NULL)) return 2;
+        argc--;
+        argv++;
+    }
+#endif
     const char *mode = argc > 1 ? argv[1] : "", *only = argc > 2 ? argv[2] : NULL;
     int dump = !strcmp(mode, "dump");
     want_words = !strcmp(mode, "words");
