@@ -257,9 +257,7 @@ fn running_host(
     process: &str,
     uid: u32,
 ) -> Option<(i32, Strong<dyn IApplicationThread>)> {
-    st.processes
-        .iter()
-        .find(|r| r.process_name == process && r.uid == uid)
+    st.usable(process, uid)
         .filter(|r| r.attach_finished)
         .and_then(|r| r.attach.bound().map(|a| (r.pid, a.thread.clone())))
 }
@@ -325,7 +323,7 @@ impl Inner {
         };
         let Some(decl) = p
             .service(&component.class)
-            .filter(|s| packages.enabled(&s.component, 0))
+            .filter(|s| packages.service_enabled(caller_uid, p, &s.component, 0))
         else {
             return Lookup::NotFound(Some("no enabled <service>"));
         };
@@ -377,11 +375,7 @@ impl Inner {
             atl_diag::refused(AM, "background start refused: bad process");
             return Err(format!("{process} is a bad process"));
         }
-        if st
-            .processes
-            .iter()
-            .any(|r| r.process_name == process && r.uid == uid)
-        {
+        if st.usable(process, uid).is_some() {
             return Ok(false);
         }
         let packages = self.packages.snapshot();
@@ -536,10 +530,7 @@ impl Inner {
                 );
             }
         }
-        let running = st
-            .processes
-            .iter()
-            .any(|r| r.process_name == looked.process && r.uid == looked.uid);
+        let running = st.usable(&looked.process, looked.uid).is_some();
         if !caller_fg && !require_foreground && !running {
             atl_diag::answered(
                 AM,

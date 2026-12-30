@@ -63,12 +63,13 @@ enum Command {
 const NOT_RUNNING_STATUS: u8 = 3;
 
 /// The options that are atld's own, fixed at its start: a running one cannot take them.
-const START_SETTINGS: [&str; 5] = [
+const START_SETTINGS: [&str; 6] = [
     "desktop_home",
     "landlock",
     "tilt_keys",
     "debug_overlay",
     "block_ads",
+    "in_app_purchases",
 ];
 
 /// The [`START_SETTINGS`] named on the command line (a default does not count), as typed.

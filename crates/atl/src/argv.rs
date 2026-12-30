@@ -31,11 +31,28 @@ impl std::fmt::Display for BlockAds {
     }
 }
 
+/// `--in-app-purchases`: `off` leaves no app a store billing service to bind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum InAppPurchases {
+    Off,
+    #[default]
+    On,
+}
+
+impl std::fmt::Display for InAppPurchases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            InAppPurchases::Off => "off",
+            InAppPurchases::On => "on",
+        })
+    }
+}
+
 /// What one launch chooses beyond the tree: the product flags of atld, in the order [`atld_argv`] emits them.
 #[derive(Clone, Debug)]
 pub struct Session {
     /// The desktop adaptations (CLAUDE.md behaviour decision 2): the left mouse button as one finger, Esc as Back, ATL ends with its last app (`--idle-exit`, the one that `atl start` turns off), the host network as Wi-Fi, dark mode following the desktop, held keys tilting the device (`auto`: only a host without an accelerometer).
-    /// `block_ads` (off by default) blocks ad hosts.
+    /// `block_ads` (off by default) blocks ad hosts; `in_app_purchases` (on by default) off hides the store's billing service.
     pub mouse_touch: bool,
     pub esc_back: bool,
     pub idle_exit: IdleExitArg,
@@ -45,6 +62,7 @@ pub struct Session {
     /// The debug overlay's start state (`--debug-overlay`); the chord toggles it at run time either way.
     pub debug_overlay: OverlayMode,
     pub block_ads: BlockAds,
+    pub in_app_purchases: InAppPurchases,
     /// The runtime root atld builds (`--root`).
     pub root: PathBuf,
     pub data_root: PathBuf,
@@ -88,6 +106,7 @@ impl Session {
             tilt_keys: TiltKeys::Auto,
             debug_overlay: OverlayMode::Off,
             block_ads: BlockAds::Off,
+            in_app_purchases: InAppPurchases::On,
             root,
             data_root,
             desktop_home: None,
@@ -137,6 +156,8 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         os(&session.debug_overlay.to_string()),
         os("--block-ads"),
         os(&session.block_ads.to_string()),
+        os("--in-app-purchases"),
+        os(&session.in_app_purchases.to_string()),
     ]);
     for (host, at) in &tree.placed {
         a.push("--file".into());

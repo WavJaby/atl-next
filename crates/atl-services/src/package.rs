@@ -296,6 +296,7 @@ impl Component {
     /// get{Activity,Service}Info of `class` in `p` for `flags`, ApplicationInfo filled; None when undeclared or filtered out.
     fn info(
         self,
+        caller: u32,
         p: &PackageRecord,
         packages: &Packages,
         class: &str,
@@ -312,7 +313,7 @@ impl Component {
                 Some(Resolved::Activity(activity_info(p, packages, decl, flags)))
             }
             Component::Service => {
-                let mut s = packages.service_info(p, class, flags)?;
+                let mut s = packages.service_info(caller, p, class, flags)?;
                 s.component.application_info = application_info(p, packages, flags);
                 Some(Resolved::Service(s))
             }
@@ -341,7 +342,7 @@ pub(crate) fn query_intent(
     if let Some(c) = &intent.component {
         return packages
             .visible(caller, &c.package)
-            .and_then(|p| kind.info(p, packages, &c.class, flags))
+            .and_then(|p| kind.info(caller, p, packages, &c.class, flags))
             .map(|info| {
                 (
                     false,
@@ -379,7 +380,7 @@ pub(crate) fn query_intent(
                 let Some(m) = broadcast::match_value(&filter_of(f), &key) else {
                     continue;
                 };
-                let Some(info) = kind.info(p, packages, class, flags) else {
+                let Some(info) = kind.info(caller, p, packages, class, flags) else {
                     continue;
                 };
                 let app_flags = match &info {
@@ -720,7 +721,13 @@ impl PackageManager {
     }
 
     /// getPackageInfo after the visibility check (PackageInfoCommonUtils.generate over the stored info, cut to `flags`).
-    pub fn package_info(&self, packages: &Packages, p: &PackageRecord, flags: i64) -> PackageInfo {
+    pub fn package_info(
+        &self,
+        caller: u32,
+        packages: &Packages,
+        p: &PackageRecord,
+        flags: i64,
+    ) -> PackageInfo {
         let c = |c: &mut ComponentInfo| cut(p, packages, c, flags).is_some();
         let info = &p.info;
         PackageInfo {
@@ -732,7 +739,7 @@ impl PackageManager {
                 c(&mut a.component)
             }),
             services: listed(flags & GET_SERVICES != 0, &info.services, |s| {
-                c(&mut s.component)
+                packages.service_enabled(caller, p, &s.component, flags) && c(&mut s.component)
             }),
             providers: listed(flags & GET_PROVIDERS != 0, &info.providers, |d| {
                 c(&mut d.component)
@@ -894,17 +901,14 @@ impl IPackageManager for PackageManager {
             return Ok(None);
         };
         let packages = self.packages.snapshot();
-        Ok(visible(
-            &packages,
-            ThreadState::get_calling_uid(),
-            Some(&c.package),
-            user,
+        let caller = ThreadState::get_calling_uid();
+        Ok(
+            visible(&packages, caller, Some(&c.package), user).and_then(|p| {
+                let mut s = packages.service_info(caller, p, &c.class, flags)?;
+                s.component.application_info = application_info(p, &packages, flags);
+                Some(s)
+            }),
         )
-        .and_then(|p| {
-            let mut s = packages.service_info(p, &c.class, flags)?;
-            s.component.application_info = application_info(p, &packages, flags);
-            Some(s)
-        }))
     }
 
     /// ComputerEngine.getProviderInfo:4119: null for an unknown user, package or class, and for a disabled provider without MATCH_DISABLED_COMPONENTS.
@@ -966,10 +970,9 @@ impl IPackageManager for PackageManager {
         user: i32,
     ) -> binder::Result<Option<PackageInfo>> {
         let packages = self.packages.snapshot();
-        Ok(
-            visible(&packages, ThreadState::get_calling_uid(), name, user)
-                .map(|p| self.package_info(&packages, p, flags)),
-        )
+        let caller = ThreadState::get_calling_uid();
+        Ok(visible(&packages, caller, name, user)
+            .map(|p| self.package_info(caller, &packages, p, flags)))
     }
 
     /// PackageManagerService.hasSystemFeature:2954: true when mAvailableFeatures holds `name` at >= `version`; a null name is in no map.
@@ -1135,7 +1138,7 @@ impl IPackageManager for PackageManager {
                 .all()
                 .iter()
                 .filter(|p| packages.visible(caller, p.name()).is_some())
-                .map(|p| self.package_info(&packages, p, flags))
+                .map(|p| self.package_info(caller, &packages, p, flags))
                 .collect()
         };
         Ok(Some(ParceledListSlice::new(list)))
@@ -2219,6 +2222,7 @@ mod tests {
     use crate::install_source::InstallSource;
     use crate::installed::UsesLibrary;
     use crate::package_state::COMPONENT_ENABLED_STATE_ENABLED;
+    use crate::package_state::PackageUserStates;
     use crate::packages::MATCH_DISABLED_COMPONENTS;
     use crate::packages::fixture::*;
     use atl_parcelables::android::os::Bundle;
@@ -2631,6 +2635,76 @@ mod tests {
         );
     }
 
+    /// `--in-app-purchases off`: the billing service is a disabled component to other apps. query / resolve / implicit bind go through queryIntentServices, getServiceInfo through
+    /// Packages::service_info, an explicit bind through Packages::service_enabled (lookup_service).
+    #[test]
+    fn in_app_purchases_off_hides_the_billing_service_from_other_apps() {
+        const BIND: &str = "com.android.vending.billing.InAppBillingService.BIND";
+        const STORE: &str = "com.android.vending";
+        let store = || {
+            let mut r = record(STORE);
+            r.uid = 10_002;
+            let service = |class: &str| {
+                Some(ServiceInfo {
+                    component: component(STORE, class),
+                    ..ServiceInfo::default()
+                })
+            };
+            r.info.services = Some(vec![service("v.Billing"), service("v.Other")]);
+            let intents = |class: &str, action: &str| crate::installed::ComponentIntents {
+                kind: Kind::ServiceIntents,
+                name: class.to_owned(),
+                intents: vec![filter(&[action], &[])],
+            };
+            r.intents = vec![intents("v.Billing", BIND), intents("v.Other", "v.SYNC")];
+            r
+        };
+        // a buying app sees the store through its `<queries>`, as the Play Billing library's manifest declares
+        let buyer = || {
+            let mut r = record("v.app");
+            r.queries.packages = vec![STORE.to_owned()];
+            r
+        };
+        let (app, owner) = (10_001, 10_002);
+        for on in [true, false] {
+            let packages = Packages::new(vec![buyer(), store()], BTreeMap::new())
+                .with_user_state(PackageUserStates::default().with_in_app_purchases(on));
+            let p = packages.by_name(STORE).expect("listed");
+            let found = |caller, action: &str| {
+                let intent = Intent {
+                    action: Some(action.to_owned()),
+                    package: Some(STORE.to_owned()),
+                    ..Intent::default()
+                };
+                query_intent_services(
+                    &packages,
+                    caller,
+                    &intent,
+                    None,
+                    STOCK_PM_FLAGS,
+                    USER_SYSTEM,
+                )
+                .len()
+            };
+            let explicit = |caller, class: &str| {
+                let decl = p.service(class).expect("declared");
+                let enabled = packages.service_enabled(caller, p, &decl.component, 0);
+                assert_eq!(
+                    packages.service_info(caller, p, class, 0).is_some(),
+                    enabled
+                );
+                enabled
+            };
+            assert_eq!(found(app, BIND), usize::from(on));
+            assert_eq!(explicit(app, "v.Billing"), on);
+            assert_eq!((found(app, "v.SYNC"), explicit(app, "v.Other")), (1, true));
+            assert_eq!(
+                (found(owner, BIND), explicit(owner, "v.Billing")),
+                (1, true)
+            );
+        }
+    }
+
     /// resolveIntent (ResolveIntentHelper.chooseBestActivity): the Facebook SDK's LoginManager.resolveIntent shape -- explicit own component + an action no filter declares, flags 0 -- resolves to
     /// that activity (an unimplemented resolveIntent answered null and the SDK threw "FacebookActivity could not be started"); an undeclared class -> null; implicit: a higher priority wins, an
     /// equal pair is the chooser -> null.
@@ -2698,9 +2772,9 @@ mod tests {
             0,
         );
         let p = packages.by_name("a").expect("a");
-        assert!(pm.package_info(&packages, p, 0).activities.is_none());
+        assert!(pm.package_info(1000, &packages, p, 0).activities.is_none());
         let names = |flags| -> Vec<String> {
-            pm.package_info(&packages, p, flags)
+            pm.package_info(1000, &packages, p, flags)
                 .activities
                 .into_iter()
                 .flatten()
@@ -2749,7 +2823,7 @@ mod tests {
         );
         let p = packages.by_name("g").expect("g");
         assert_eq!(
-            pm.package_info(&packages, p, GET_PERMISSIONS)
+            pm.package_info(1000, &packages, p, GET_PERMISSIONS)
                 .requested_permissions_flags,
             Some(vec![3, 3])
         );
@@ -2779,11 +2853,12 @@ mod tests {
         );
         let p = packages.by_name("g").expect("g");
         assert_eq!(
-            pm.package_info(&packages, p, 0).requested_permissions_flags,
+            pm.package_info(1000, &packages, p, 0)
+                .requested_permissions_flags,
             None
         );
         assert_eq!(
-            pm.package_info(&packages, p, GET_PERMISSIONS)
+            pm.package_info(1000, &packages, p, GET_PERMISSIONS)
                 .requested_permissions_flags,
             Some(vec![3, 1])
         );
@@ -2791,7 +2866,7 @@ mod tests {
             .grant_runtime(p, POST_NOTIFICATIONS)
             .expect("grant");
         assert_eq!(
-            pm.package_info(&packages, p, GET_PERMISSIONS)
+            pm.package_info(1000, &packages, p, GET_PERMISSIONS)
                 .requested_permissions_flags,
             Some(vec![3, 3])
         );

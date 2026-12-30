@@ -331,6 +331,7 @@ fn atl_run_plans_the_product_launch() {
         ("--tilt-keys", "auto"),
         ("--debug-overlay", "off"),
         ("--block-ads", "off"),
+        ("--in-app-purchases", "on"),
         ("--ui", "gtk"),
         ("--landlock", "required"),
         ("--launch", "org.example.app"),
@@ -393,6 +394,18 @@ fn atl_run_plans_the_product_launch() {
     )
     .unwrap();
     assert_eq!(values(&strings(argv), "--block-ads"), ["on"]);
+    // `atl run --in-app-purchases off` reaches atld
+    let (_, argv) = run::plan(
+        &root,
+        &data,
+        &run::StartSettings {
+            in_app_purchases: crate::InAppPurchases::Off,
+            ..run::StartSettings::default()
+        },
+        run::Launch::Run(&target),
+    )
+    .unwrap();
+    assert_eq!(values(&strings(argv), "--in-app-purchases"), ["off"]);
     assert_eq!(
         std::fs::read_to_string(data.join(".format")).unwrap(),
         "1\n"

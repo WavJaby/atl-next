@@ -324,6 +324,9 @@ struct Args {
     /// `off` (default): the host's names as they are. The value is required (`--block-ads on`).
     #[arg(long, value_name = "off|on", default_value_t = atl::BlockAds::Off)]
     block_ads: atl::BlockAds,
+    /// `off`: no app finds a store's billing service, so no payment sheet opens; `on` (default): as the store provides them.
+    #[arg(long, value_name = "on|off", default_value_t = atl::InAppPurchases::On)]
+    in_app_purchases: atl::InAppPurchases,
     /// Desktop adaptation: the left mouse button is one finger, its press / drag / release reach the app as touchscreen events (hover and the other buttons stay the mouse's). AOSP has no such conversion and touch-only games ignore the mouse.
     /// On by default, so touch-only apps are usable with a mouse; `--mouse-touch false` is exact AOSP input.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -5005,6 +5008,10 @@ fn run(a: &Args) -> Result<ExitCode> {
         "--skip-setup-wizard".into(),
         a.skip_setup_wizard.to_string().into(),
     ]);
+    if a.in_app_purchases == atl::InAppPurchases::Off {
+        log(format_args!("in-app-purchases: off"));
+        services_args.extend(["--in-app-purchases".into(), "false".into()]);
+    }
     for package in &a.autostart {
         services_args.extend(["--autostart".into(), package.clone().into()]);
     }

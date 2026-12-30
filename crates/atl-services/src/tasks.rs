@@ -440,6 +440,18 @@ impl<C: Clone + PartialEq> Tasks<C> {
         }
     }
 
+    /// The process named `old` while its start waited has started as `new`: it shows the same Tasks.
+    pub fn rehost(&self, old: i32, new: i32) {
+        for t in self.lock().tasks.values_mut() {
+            if t.host == Some(old) {
+                t.host = Some(new);
+            }
+            for v in t.viewers.iter_mut().filter(|v| v.pid == old) {
+                v.pid = new;
+            }
+        }
+    }
+
     /// The Tasks the process `pid` shows, oldest first: the first is its launch Task while that lives.
     pub fn hosted_by(&self, pid: i32) -> Vec<TaskId> {
         self.lock()

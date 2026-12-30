@@ -681,6 +681,7 @@ pub struct Runtime {
     /// atld `--tilt-keys` plus these extra atld args (`--tilt-max-deg` ...). Off unless a run asks, as `mouse_touch`: a gate asserts AOSP's sensors by default (atld's own default, auto, would inject without a host sensor).
     tilt_keys: TiltKeys,
     block_ads: atl::BlockAds,
+    in_app_purchases: atl::InAppPurchases,
     tilt_args: Vec<String>,
     /// A gate's own further atld arguments ([`Runtime::with_atld_args`]).
     atld_args: Vec<String>,
@@ -1402,6 +1403,7 @@ impl Runtime {
             omitted_services: Vec::new(),
             tilt_keys: TiltKeys::Off,
             block_ads: atl::BlockAds::Off,
+            in_app_purchases: atl::InAppPurchases::On,
             tilt_args: Vec::new(),
             atld_args: Vec::new(),
             landlock: atl_broker::Landlock::Required,
@@ -2116,6 +2118,12 @@ impl Runtime {
         self
     }
 
+    /// atld `--in-app-purchases` (on by default, as the product).
+    pub fn with_in_app_purchases(mut self, mode: atl::InAppPurchases) -> Self {
+        self.in_app_purchases = mode;
+        self
+    }
+
     /// atld `--block-ads` (off by default, as the product).
     pub fn with_block_ads(mut self, mode: atl::BlockAds) -> Self {
         self.block_ads = mode;
@@ -2715,6 +2723,7 @@ impl Runtime {
         session.network_as_wifi = self.network_as_wifi;
         session.tilt_keys = self.tilt_keys;
         session.block_ads = self.block_ads;
+        session.in_app_purchases = self.in_app_purchases;
         session.flatpak_spawn = self.webspawn;
         // a remote target has no libc++ of its own: the bundle's `lib/` (relocated from `llvm_lib`) joins the runtime's library path there
         if matches!(self.site, remote::Site::Remote(_)) {

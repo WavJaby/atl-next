@@ -10,7 +10,7 @@ pub mod run;
 pub mod table;
 pub mod tree;
 
-pub use argv::{AD_LIST_FILE, BlockAds, Session, atld_argv, keyboard_rows};
+pub use argv::{AD_LIST_FILE, BlockAds, InAppPurchases, Session, atld_argv, keyboard_rows};
 pub use manifest::{Entry, Manifest};
 pub use table::{
     ABSOLUTE_LINKS, BOOT_DIR, Component, FILES_DIR, Input, KEYBOARD_FILES, Kind, MANIFEST,

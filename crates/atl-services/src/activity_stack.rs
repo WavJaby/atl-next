@@ -637,6 +637,11 @@ impl<K: Clone + PartialEq, O: SameProcess, L, I, R: Cancelled<K>> Machine<K, O, 
             .map(|(task, _)| task)
     }
 
+    /// Every owner of a record in a Task, to rewrite what it says of its process.
+    pub fn owners_mut(&mut self) -> impl Iterator<Item = &mut O> {
+        self.tasks.values_mut().flatten().map(|r| &mut r.owner)
+    }
+
     /// Every owner of a record in a Task, bottom -> top per Task (an owner may repeat).
     pub fn owners(&self) -> impl Iterator<Item = &O> {
         self.tasks.values().flatten().map(|r| &r.owner)

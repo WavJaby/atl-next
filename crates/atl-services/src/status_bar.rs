@@ -186,7 +186,7 @@ impl StatusBarService {
             return false;
         };
         packages
-            .service_info(record, &component.class, 0)
+            .service_info(permission::SYSTEM_UID, record, &component.class, 0)
             .is_some_and(|s| {
                 s.permission.as_deref() == Some(BIND_QUICK_SETTINGS_TILE) && s.component.exported
             })

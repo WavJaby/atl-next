@@ -167,6 +167,7 @@ pub const ROWS: &[Row] = &[
     Row::new(&["system-scan"], true, true),
     Row::new(&["broadcast"], true, true),
     Row::new(&["billing"], true, true),
+    Row::new(&["billing", "--purchases-off"], true, true),
     Row::new(&["signing-lineage"], true, true),
     Row::new(&["shader-cache"], true, true),
     // results only: checksums of the CPU workloads, arm64 translated against the build machine's own; no time in it

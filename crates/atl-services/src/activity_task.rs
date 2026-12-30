@@ -1746,6 +1746,19 @@ impl ActivityTasks {
         self.machine().records(task).any(|(_, o)| o.uid == uid)
     }
 
+    /// The process `pid` is being killed: no later start runs in it. Its records leave at its death ([`Self::process_died`]).
+    pub(crate) fn detached(&self, pid: i32) {
+        self.procs().retain(|p| p.pid != pid);
+    }
+
+    /// The process named `old` while its start waited has started as `new`: the records waiting for it follow.
+    pub(crate) fn rebind(&self, old: i32, new: i32) {
+        let mut m = self.machine();
+        for o in m.owners_mut().filter(|o| o.pid == old) {
+            o.pid = new;
+        }
+    }
+
     /// A record of the app `uid` is in some Task (an app with a window: registry REPORT_MONITOR).
     pub(crate) fn has_record_any(&self, uid: u32) -> bool {
         self.machine().holds_any(|o| o.uid == uid)

@@ -147,6 +147,9 @@ struct Args {
     /// Desktop default (atld `--skip-setup-wizard`): a vendor setup wizard is not the boot HOME, so AOSP's Provision marks the device set up. Off: AOSP, the HOME activity of the highest priority.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     skip_setup_wizard: bool,
+    /// atld `--in-app-purchases`; off: a store billing service reads as disabled to other apps (Packages::service_enabled).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    in_app_purchases: bool,
     /// A package that gets LOCKED_BOOT_COMPLETED and BOOT_COMPLETED at start (atld `--autostart`, repeat; decision D2, per-app "start at login", default off). The setting is per run: packages not listed are opted out.
     #[arg(long = "autostart", value_name = "PACKAGE")]
     autostart: Vec<String>,
@@ -451,10 +454,13 @@ fn main() -> Result<()> {
         }
     }
     // user 0's package state as the last run left it: the recorded install versions (install::change_of) and the boot opt-ins; entries of packages no longer installed go after the install
-    let state = Arc::new(match &a.system_dir {
-        Some(dir) => PackageUserStates::load(dir),
-        None => PackageUserStates::default(),
-    });
+    let state = Arc::new(
+        match &a.system_dir {
+            Some(dir) => PackageUserStates::load(dir),
+            None => PackageUserStates::default(),
+        }
+        .with_in_app_purchases(a.in_app_purchases),
+    );
     // the system copies the scan hid for their /data update (install::scan) are the table's disabled packages
     let packages = Packages::new(scanned, libraries)
         .with_disabled(std::mem::take(&mut identity.disabled))
