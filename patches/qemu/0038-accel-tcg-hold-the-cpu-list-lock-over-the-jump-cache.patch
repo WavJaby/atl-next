@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 31 Dec 2026 04:08:55 +0800
+Subject: [PATCH] accel/tcg: hold the cpu list lock over the jump cache walks
+
+tb_flush__exclusive_or_serial and tb_jmp_cache_inval_tb walk CPU_FOREACH
+and write each cpu jump cache. Neither an exclusive section nor mmap_lock
+stops a thread that exits from host code: cpu_list_remove takes only the
+list lock, and the CPUState is freed at once. Hold that lock over both
+walks. Removal precedes the call_rcu of the cache in
+cpu_common_unrealize, so a cpu seen under the lock keeps its cache.
+
+The lock now nests inside mmap_lock (user) and the page locks (system).
+elf_core_dump took it first and then mmap_lock, and unprotects pages,
+which invalidates TBs, while holding it: take it after mmap_lock and the
+unprotect.
+
+Upstream-Status: Pending
+Patch-Reason: use after free when a thread exits during a flush or a TB invalidation
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ accel/tcg/tb-maint.c | 13 +++++++++++--
+ linux-user/elfload.c | 12 ++++++++----
+ 2 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index d4a8d6748533d6a7ac0fe2bfd06ef4886a29e62d..9adc98f67fe417e0915272d68150d08cf5f95876 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -778,8 +778,14 @@ void tb_flush__exclusive_or_serial(void)
+     assert(!runstate_is_running() ||
+            (current_cpu && cpu_in_serial_context(current_cpu)));
+ 
+-    CPU_FOREACH(cpu) {
+-        tcg_flush_jmp_cache(cpu);
++    /*
++     * An exclusive section does not hold off a cpu that exits from host
++     * code: the lock keeps it and its cache on the list while written.
++     */
++    WITH_QEMU_LOCK_GUARD(&qemu_cpu_list_lock) {
++        CPU_FOREACH(cpu) {
++            tcg_flush_jmp_cache(cpu);
++        }
+     }
+ 
+     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+@@ -1001,6 +1007,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+     /* CF_INVALID before the look at any cache: see tb_jmp_cache_insert. */
+     smp_mb();
+ 
++    /* Against cpu exit.  Order: mmap_lock or page locks, then this. */
++    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
++
+     if (tb_cflags(tb) & CF_PCREL) {
+         /* A TB may be at any virtual address */
+         CPU_FOREACH(cpu) {
+diff --git a/linux-user/elfload.c b/linux-user/elfload.c
+index c188fa03c31fe86ff2787f783e727b140b18ff41..81491b55451fba4f0b62eadf142d3be319a27325 100644
+--- a/linux-user/elfload.c
++++ b/linux-user/elfload.c
+@@ -2150,18 +2150,22 @@ static int elf_core_dump(int signr, const CPUArchState *env)
+         return 0;
+     }
+ 
+-    cpu_list_lock();
+     mmap_lock();
+ 
++    /* By unprotecting, we merge vmas that might be split. */
++    walk_memory_regions(NULL, wmr_page_unprotect_regions);
++
++    /*
++     * After mmap_lock and the unprotect: invalidating a TB takes this lock.
++     */
++    cpu_list_lock();
++
+ #ifdef TARGET_SPARC
+     CPU_FOREACH(cpu_iter) {
+         flush_windows(cpu_env(cpu_iter));
+     }
+ #endif
+ 
+-    /* By unprotecting, we merge vmas that might be split. */
+-    walk_memory_regions(NULL, wmr_page_unprotect_regions);
+-
+     /*
+      * Walk through target process memory mappings and
+      * set up structure containing this information.
