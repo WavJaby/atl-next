@@ -96,7 +96,10 @@ impl AppGroup {
     }
 
     /// SIGKILL to every process in the leaf (`cgroup.kill`, kernel 5.14+), the ones that joined after a kill began included.
+    /// The leaf goes to the Default group first (lmkd reaper.cpp set_process_group_and_prio, CPUSET_SP_FOREGROUND + SCHED_SP_FOREGROUND): each thread needs CPU time to exit, and on busy background
+    /// cores a killed game waited up to 37 s for it, its death unreported. A leaf that cannot be moved is killed all the same.
     pub fn kill(&self) -> io::Result<()> {
+        let _ = self.set_group(ProcessGroup::Default);
         fs::write(self.dir.join("cgroup.kill"), "1")
     }
 
@@ -210,6 +213,24 @@ mod tests {
         g.set_group(ProcessGroup::Default).expect("default");
         assert_eq!(file(&g, "cpuset.cpus"), "\n");
         assert_eq!(file(&g, "cpu.weight.nice"), "0");
+    }
+
+    /// A killed leaf leaves the background cores and weight; a failed move does not stop the kill.
+    #[test]
+    fn a_kill_lifts_the_leaf_out_of_the_background() {
+        let p = parent("kill");
+        let g = leaf(&p, both("12-15"));
+        g.set_group(ProcessGroup::Background).expect("background");
+        g.kill().expect("kill");
+        assert_eq!(file(&g, "cpuset.cpus"), "\n");
+        assert_eq!(file(&g, "cpu.weight.nice"), "0");
+        assert_eq!(file(&g, "cgroup.kill"), "1");
+
+        let g = leaf(&p, both("12-15"));
+        // a directory where the weight file goes: the write fails
+        fs::create_dir(g.dir().join("cpu.weight.nice")).expect("blocker");
+        g.kill().expect("kill");
+        assert_eq!(file(&g, "cgroup.kill"), "1");
     }
 
     /// No `cpuset`: weights only, no cpuset file written.
