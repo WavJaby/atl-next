@@ -20,15 +20,14 @@ Patch-Reason: the svc exception path is fixed in trans_SVC and cpu_loop; an embe
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
- accel/tcg/tb-maint.c             |  6 +++
- include/exec/tb-flush.h          |  8 +++
- include/user/cpu_loop.h          | 48 +++++++++++++++++
- linux-user/aarch64/cpu_loop.c    | 31 +++++++----
- linux-user/main.c                | 21 ++++++++
- target/arm/tcg/helper-a64-defs.h |  3 ++
- target/arm/tcg/helper-a64.c      | 91 ++++++++++++++++++++++++++++++++
- target/arm/tcg/translate-a64.c   | 22 ++++++++
- 8 files changed, 219 insertions(+), 11 deletions(-)
+ accel/tcg/tb-maint.c             |   6 ++
+ include/exec/tb-flush.h          |   8 +++
+ include/user/cpu_loop.h          |  48 +++++++++++++
+ linux-user/aarch64/cpu_loop.c    |  31 ++++++---
+ target/arm/tcg/helper-a64-defs.h |   3 +
+ target/arm/tcg/helper-a64.c      | 111 +++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-a64.c   |  22 ++++++
+ 7 files changed, 218 insertions(+), 11 deletions(-)
 
 diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
 index ce6c6a26975ed5aa8b4ed074a04ac652103189d8..1fbc09ff39ce519affaa203fad67a7e2a7823f32 100644
@@ -192,14 +191,43 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..a15e86503316ba35d84649416ad3ceda
  }
  
  void init_main_thread(CPUState *cs, struct image_info *info)
-diff --git a/linux-user/main.c b/linux-user/main.c
-index dc64747d19115d4c758c91455719c7fb26bff5b9..99121f7e42875dfec349edc3dbfc7f6b1f77fbad 100644
---- a/linux-user/main.c
-+++ b/linux-user/main.c
-@@ -184,6 +184,27 @@ void fork_end(pid_t pid)
+diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
+index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..1367d7bf09ac94035550d58ef70c8e194266e2e4 100644
+--- a/target/arm/tcg/helper-a64-defs.h
++++ b/target/arm/tcg/helper-a64-defs.h
+@@ -158,6 +158,9 @@ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
  
- __thread CPUState *thread_cpu;
+ #ifdef CONFIG_USER_ONLY
+ DEF_HELPER_FLAGS_1(a64_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
++/* user mode only */
++DEF_HELPER_2(atl_svc, void, env, i32)
++DEF_HELPER_3(atl_call, void, env, ptr, i64)
+ #else
+ DEF_HELPER_2(exception_return, void, env, i64)
+ #endif
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index 436c85d742b522947741f16063802d6e57514e82..6af61223e7a934a6b4890879c24256736c3bcb16 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -50,6 +50,11 @@
  
+ #define HELPER_H "tcg/helper-a64-defs.h"
+ #include "exec/helper-info.c.inc"
++#ifdef CONFIG_USER_ONLY
++#include "qemu/rcu.h"
++#include "exec/tb-flush.h"
++#include "user/cpu_loop.h"
++#endif
+ 
+ /* C2.4.7 Multiply and divide */
+ /* special cases for 0 and LLONG_MIN are mandated by the standard */
+@@ -1810,3 +1815,109 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+     return helper_lookup_tb_ptr(env);
+ }
+ #endif
++
++#ifdef CONFIG_USER_ONLY
++__thread bool atl_in_svc;
 +__thread uint32_t atl_trap_word __attribute__((tls_model("initial-exec")));
 +
 +uint32_t atl_trap_enter(void)
@@ -220,47 +248,6 @@ index dc64747d19115d4c758c91455719c7fb26bff5b9..99121f7e42875dfec349edc3dbfc7f6b
 +    atl_trap_word |= ATL_TRAP_END;
 +    return true;
 +}
-+
- bool qemu_cpu_is_self(CPUState *cpu)
- {
-     return thread_cpu == cpu;
-diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
-index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..1367d7bf09ac94035550d58ef70c8e194266e2e4 100644
---- a/target/arm/tcg/helper-a64-defs.h
-+++ b/target/arm/tcg/helper-a64-defs.h
-@@ -158,6 +158,9 @@ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
- 
- #ifdef CONFIG_USER_ONLY
- DEF_HELPER_FLAGS_1(a64_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
-+/* user mode only */
-+DEF_HELPER_2(atl_svc, void, env, i32)
-+DEF_HELPER_3(atl_call, void, env, ptr, i64)
- #else
- DEF_HELPER_2(exception_return, void, env, i64)
- #endif
-diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
-index 436c85d742b522947741f16063802d6e57514e82..0a94337198f764304aa489197f8f329db0c504d6 100644
---- a/target/arm/tcg/helper-a64.c
-+++ b/target/arm/tcg/helper-a64.c
-@@ -50,6 +50,11 @@
- 
- #define HELPER_H "tcg/helper-a64-defs.h"
- #include "exec/helper-info.c.inc"
-+#ifdef CONFIG_USER_ONLY
-+#include "qemu/rcu.h"
-+#include "exec/tb-flush.h"
-+#include "user/cpu_loop.h"
-+#endif
- 
- /* C2.4.7 Multiply and divide */
- /* special cases for 0 and LLONG_MIN are mandated by the standard */
-@@ -1810,3 +1815,89 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
-     return helper_lookup_tb_ptr(env);
- }
- #endif
-+
-+#ifdef CONFIG_USER_ONLY
-+__thread bool atl_in_svc;
 +
 +/*
 + * ATL P1 default: no embedder, every svc is a syscall. Here, not in cpu_loop.c: the helper calls it. A strong definition
