@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 23:29:04 +0800
+Subject: [PATCH] accel/tcg: a jump-cache hit reads no TB header
+
+The lookup helper waited for the set's line and then for the header of the
+TB it found.  An entry now holds what the compare and the jump need: tc,
+pc, cs_base and flags | cflags, 32 bytes, so a set is one 64-byte line,
+and the cache is allocated aligned to it.  The TranslationBlock pointers
+move to a second array, read by the C callers and by invalidation; an
+empty entry is tc == NULL.
+
+The header's CF_INVALID used to refuse a TB put into the cache after its
+invalidation.  The entry's copy of cflags has no such bit, so the insert
+looks at the header again behind a full barrier, and invalidation puts a
+full barrier between setting CF_INVALID and looking at the caches.
+
+Upstream-Status: Pending
+Patch-Reason: the cache and its lookup are inside the translator; nothing outside QEMU can change them
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ accel/tcg/cpu-exec.c        | 23 +++++++++++-----
+ accel/tcg/cputlb.c          |  2 +-
+ accel/tcg/tb-hash.h         | 54 ++++++++++++++++++++++++-------------
+ accel/tcg/tb-jmp-cache.h    | 31 ++++++++++++++++-----
+ accel/tcg/tb-maint.c        |  7 +++--
+ accel/tcg/translate-all.c   |  2 +-
+ target/arm/tcg/helper-a64.c | 11 ++++----
+ 7 files changed, 89 insertions(+), 41 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index fe5dd3ff569506285c07c80e89fed8cfd47b50a3..1a22349d10fb3e1238b5f1ff763e117352ca01af 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -35,6 +35,7 @@
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
++#include "qemu/memalign.h"
+ #include "exec/log.h"
+ #include "qemu/main-loop.h"
+ #include "exec/icount.h"
+@@ -251,13 +252,13 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+  */
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+ {
+-    TranslationBlock *tb;
++    TranslationBlock *tb, **cached;
+ 
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s.cflags & CF_INVALID));
+ 
+-    tb = tb_jmp_cache_lookup(cpu->tb_jmp_cache, s);
+-    if (likely(tb)) {
++    if (likely(tb_jmp_cache_lookup(cpu->tb_jmp_cache, s, &cached))) {
++        tb = qatomic_read(cached);
+         goto hit;
+     }
+ 
+@@ -1159,12 +1160,15 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     /* Pick up one-insn-per-tb and -d nochain from the command line. */
+     tcg_update_cflags(cpu);
+ 
++    size_t jc_size = sizeof(CPUJumpCache);
++#ifdef TCG_TARGET_RET_STACK
++    jc_size += RET_STACK_ALLOC;
++#endif
++    cpu->tb_jmp_cache = qemu_memalign(TB_JMP_CACHE_ALIGN, jc_size);
++    memset(cpu->tb_jmp_cache, 0, jc_size);
+ #ifdef TCG_TARGET_RET_STACK
+-    cpu->tb_jmp_cache = g_malloc0(sizeof(CPUJumpCache) + RET_STACK_ALLOC);
+     cpu->neg.ret_stack_top = ret_stack_ring(cpu->tb_jmp_cache);
+     tcg_flush_ret_stack(cpu);
+-#else
+-    cpu->tb_jmp_cache = g_new0(CPUJumpCache, 1);
+ #endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+@@ -1175,6 +1179,11 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     return true;
+ }
+ 
++static void tb_jmp_cache_free(CPUJumpCache *jc)
++{
++    qemu_vfree(jc);
++}
++
+ /* undo the initializations in reverse order */
+ void tcg_exec_unrealizefn(CPUState *cpu)
+ {
+@@ -1183,5 +1192,5 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+ #endif /* !CONFIG_USER_ONLY */
+ 
+     tlb_destroy(cpu);
+-    g_free_rcu(cpu->tb_jmp_cache, rcu);
++    call_rcu(cpu->tb_jmp_cache, tb_jmp_cache_free, rcu);
+ }
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 6d593e8407c0203415640acf6c54099311b16ba0..9e275d3218638589cc6791ee5fda9827e1d7430c 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -137,7 +137,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     i0 = tb_jmp_cache_hash_page(page_addr);
+     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+         for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
+-            qatomic_set(&jc->set[i0 + i][w].tb, NULL);
++            qatomic_set(&jc->set[i0 + i][w].tc, NULL);
+         }
+     }
+ }
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+index 1f4668ac76cc0f0698b2ef5b3ca0224d241e680d..c35839f322d74e00c3dea476ed62e5a6f42c66e2 100644
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -62,35 +62,38 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+ 
+ #endif /* CONFIG_SOFTMMU */
+ 
+-/* @e's TB if it is the one for @s, else NULL. */
+-static inline TranslationBlock *
++/* @e's host code if it is the one for @s, else NULL. */
++static inline const void *
+ tb_jmp_cache_match(const CPUJumpCacheEntry *e, TCGTBCPUState s)
+ {
+-    TranslationBlock *tb = qatomic_read(&e->tb);
++    const void *tc = qatomic_read(&e->tc);
+ 
+-    /* An invalidated TB has CF_INVALID, which @s.cflags never has. */
+-    if (likely(tb &&
++    if (likely(tc &&
+                e->pc == s.pc &&
+-               tb->cs_base == s.cs_base &&
+-               tb->flags == s.flags &&
+-               tb_cflags(tb) == s.cflags)) {
+-        return tb;
++               e->cs_base == s.cs_base &&
++               e->flags == tb_jmp_cache_flags(s.flags, s.cflags))) {
++        return tc;
+     }
+     return NULL;
+ }
+ 
+-/* The TB for @s in the jump cache, or NULL.  Only for the CPU's own thread. */
+-static inline TranslationBlock *
+-tb_jmp_cache_lookup(const CPUJumpCache *jc, TCGTBCPUState s)
++/*
++ * The host code for @s in the jump cache, or NULL.  On a hit *@tb is where
++ * the cache keeps its TB.  Only for the CPU's own thread.
++ */
++static inline const void *
++tb_jmp_cache_lookup(CPUJumpCache *jc, TCGTBCPUState s, TranslationBlock ***tb)
+ {
+-    const CPUJumpCacheEntry *set = jc->set[tb_jmp_cache_hash_func(s.pc)];
+-    TranslationBlock *tb = tb_jmp_cache_match(&set[0], s);
++    uint32_t h = tb_jmp_cache_hash_func(s.pc);
++    const void *tc = tb_jmp_cache_match(&jc->set[h][0], s);
+ 
+     QEMU_BUILD_BUG_ON(TB_JMP_CACHE_WAYS != 2);
+-    if (likely(tb)) {
+-        return tb;
++    if (likely(tc)) {
++        *tb = &jc->tb[h][0];
++        return tc;
+     }
+-    return tb_jmp_cache_match(&set[1], s);
++    *tb = &jc->tb[h][1];
++    return tb_jmp_cache_match(&jc->set[h][1], s);
+ }
+ 
+ /* Replaces the older entry of the set.  Only for the CPU's own thread. */
+@@ -101,9 +104,24 @@ static inline void tb_jmp_cache_insert(CPUJumpCache *jc, vaddr pc,
+     uint8_t way = jc->next[h];
+     CPUJumpCacheEntry *e = &jc->set[h][way];
+ 
++    qatomic_set(&jc->tb[h][way], tb);
+     e->pc = pc;
+-    qatomic_set(&e->tb, tb);
++    e->cs_base = tb->cs_base;
++    /* A hit reads no header, so CF_INVALID must not hide in the copy. */
++    e->flags = tb_jmp_cache_flags(tb->flags, tb_cflags(tb) & ~CF_INVALID);
++    qatomic_set(&e->tc, tb->tc.ptr);
+     jc->next[h] = way ^ 1;
++
++    /*
++     * A TB invalidated before the entry was written must not stay in it.
++     * Pairs with the barrier in tb_jmp_cache_inval_tb: here entry then
++     * CF_INVALID, there CF_INVALID then entry, so one of the two sees the
++     * other and empties the entry.
++     */
++    smp_mb();
++    if (unlikely(tb_cflags(tb) & CF_INVALID)) {
++        qatomic_set(&e->tc, NULL);
++    }
+ }
+ 
+ static inline
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index d33902727cd3688a4d4f45ddb2aa3a27003a4501..009b93c959e1bfa0b15e1a62d350753dcb76a4af 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -19,17 +19,32 @@
+ #define TB_JMP_SET_BITS (TB_JMP_CACHE_BITS - 1)
+ #define TB_JMP_CACHE_SETS (1 << TB_JMP_SET_BITS)
+ 
++/*
++ * What a hit needs, so that it reads no TB header: the words to compare and
++ * where to jump.  A set of two ways is one 64-byte line.
++ */
+ typedef struct CPUJumpCacheEntry {
+-    TranslationBlock *tb;
++    const void *tc;     /* tb->tc.ptr; NULL is empty */
+     vaddr pc;
++    uint64_t cs_base;
++    uint64_t flags;     /* tb_jmp_cache_flags(flags, cflags) */
+ } CPUJumpCacheEntry;
++QEMU_BUILD_BUG_ON(sizeof(CPUJumpCacheEntry) != 32);
++
++#define TB_JMP_CACHE_ALIGN 64
++
++static inline uint64_t tb_jmp_cache_flags(uint32_t flags, uint32_t cflags)
++{
++    return flags | (uint64_t)cflags << 32;
++}
+ 
+ /*
+- * Invalidated in parallel; all accesses to 'tb' must be atomic.
+- * A valid entry is read/written by a single CPU, therefore there is
+- * no need for qatomic_rcu_read() and pc is always consistent with a
+- * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
+- * CF_PCREL, but it's used always for simplicity.
++ * Invalidated in parallel; all accesses to 'tc' and 'tb' must be atomic.
++ * Only the CPU's own thread reads an entry or fills it, so its words are
++ * consistent with a non-NULL 'tc'.  Another thread only sets 'tc' to NULL,
++ * for the entry whose 'tb' it has invalidated.  'tb' is what 'tc' belongs to,
++ * apart from the entry: C callers and invalidation read it, a hit of the
++ * lookup helper does not.
+  *
+  * A TB never moves from one way to another: a move could pass a parallel
+  * invalidation that has already checked the destination, and the entry
+@@ -38,7 +53,9 @@ typedef struct CPUJumpCacheEntry {
+  */
+ typedef struct CPUJumpCache {
+     struct rcu_head rcu;
+-    CPUJumpCacheEntry set[TB_JMP_CACHE_SETS][TB_JMP_CACHE_WAYS];
++    CPUJumpCacheEntry set[TB_JMP_CACHE_SETS][TB_JMP_CACHE_WAYS]
++        QEMU_ALIGNED(TB_JMP_CACHE_ALIGN);
++    TranslationBlock *tb[TB_JMP_CACHE_SETS][TB_JMP_CACHE_WAYS];
+     uint8_t next[TB_JMP_CACHE_SETS]; /* way of the next insertion */
+     uint8_t ret_stack[]; /* TCG_TARGET_RET_STACK: RET_STACK_ALLOC bytes */
+ } CPUJumpCache;
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index bcb27389bb106055ac0b509002cd8c7ff65c6c05..d4a8d6748533d6a7ac0fe2bfd06ef4886a29e62d 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -998,6 +998,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+ {
+     CPUState *cpu;
+ 
++    /* CF_INVALID before the look at any cache: see tb_jmp_cache_insert. */
++    smp_mb();
++
+     if (tb_cflags(tb) & CF_PCREL) {
+         /* A TB may be at any virtual address */
+         CPU_FOREACH(cpu) {
+@@ -1010,8 +1013,8 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+             CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
+             for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
+-                if (qatomic_read(&jc->set[h][w].tb) == tb) {
+-                    qatomic_set(&jc->set[h][w].tb, NULL);
++                if (qatomic_read(&jc->tb[h][w]) == tb) {
++                    qatomic_set(&jc->set[h][w].tc, NULL);
+                 }
+             }
+         }
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index f374401318581b293d01734246d74f03151d52f9..584c68153eb297abf89fd03eeac79cacdfef1fe3 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -640,7 +640,7 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+ 
+     for (int i = 0; i < TB_JMP_CACHE_SETS; i++) {
+         for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
+-            qatomic_set(&jc->set[i][w].tb, NULL);
++            qatomic_set(&jc->set[i][w].tc, NULL);
+         }
+     }
+     tcg_flush_ret_stack(cpu);
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index 6af61223e7a934a6b4890879c24256736c3bcb16..c63378e91ef4476d4443c235d8179a73d8e3a0b2 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -1797,9 +1797,10 @@ void HELPER(guarded_page_br)(CPUARMState *env, vaddr pc)
+ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+ {
+     CPUState *cs = env_cpu(env);
+-    TranslationBlock *tb;
++    TranslationBlock **unused;
++    const void *tc;
+ 
+-    tb = tb_jmp_cache_lookup(cs->tb_jmp_cache,
++    tc = tb_jmp_cache_lookup(cs->tb_jmp_cache,
+                              (TCGTBCPUState){
+                                  .pc = env->pc,
+                                  .flags = env->hflags.flags,
+@@ -1808,9 +1809,9 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+                                  .cs_base = env->hflags.flags2 |
+                                      ((uint64_t)env->btype <<
+                                       R_TBFLAG_A64_BTYPE_SHIFT),
+-                             });
+-    if (likely(tb && QTAILQ_EMPTY(&cs->breakpoints))) {
+-        return tb->tc.ptr;
++                             }, &unused);
++    if (likely(tc && QTAILQ_EMPTY(&cs->breakpoints))) {
++        return tc;
+     }
+     return helper_lookup_tb_ptr(env);
+ }
