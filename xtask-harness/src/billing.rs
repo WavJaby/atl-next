@@ -99,13 +99,19 @@ fn failures(checks: &[(&str, bool)], ended: Option<&str>, head: Option<&str>) ->
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let _ = Layout::of(root)?;
+    // the gate step runs both rows at once: each its own dir
+    let work_key = if args.purchases_off {
+        "billing-purchases-off"
+    } else {
+        "billing"
+    };
     let rt = Runtime::new(
         root,
         "billing",
         &args.host,
         args.out.as_deref(),
         args.java_out.as_deref(),
-        "billing",
+        work_key,
         args.verbose,
     )?;
     let rt = if args.off {
@@ -119,7 +125,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         rt
     };
     let hidden = args.off || args.purchases_off;
-    let work = rt.out.join("billing");
+    let work = rt.out.join(work_key);
     let apk = rt
         .apk
         .build(&root.join(FIXTURE), &work.join("app"), &[], None, None)?;
