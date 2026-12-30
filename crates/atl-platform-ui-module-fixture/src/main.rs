@@ -5,7 +5,11 @@
 //! 3. `dlopen(<app>, RTLD_NOW)` as nativeloader would, and the app's `app_probe` (the stand-in's `vkCreateInstance`). Then `dlsym(RTLD_DEFAULT)` of host-library symbols: any found means the module's closure leaked into global scope.
 //! 4. Drops the window and the session, then returns from `main`: the normal exit runs every thread-local destructor, which must not reach a dropped object (state note ui-module-m1, trap 1).
 //!
+//! `--preload`: instead of the above, the zygote's load alone ([`preload`]).
+//!
 //! Lines: module records under target `atl_platform_ui_linux`; results as `RESULT <key>=<value>`.
+
+mod preload;
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_int, c_void};
@@ -29,8 +33,11 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 struct Args {
     /// The app library: exports `int app_probe(void)`, which returns its `vkCreateInstance(0, 0, 0)`.
+    #[arg(long, required_unless_present = "preload")]
+    app: Option<PathBuf>,
+    /// Only map the module as the zygote does (`preload_module`) and report what the load changed (xtask test zygote).
     #[arg(long)]
-    app: PathBuf,
+    preload: bool,
     /// dlopen the module RTLD_GLOBAL before the facade loads it (deliberate break: its closure joins global scope).
     #[arg(long)]
     global: bool,
@@ -237,6 +244,10 @@ fn main() -> Result<()> {
         .without_time()
         .with_env_filter(EnvFilter::new(filter))
         .init();
+    if args.preload {
+        return preload::probe();
+    }
+    let app_path = args.app.as_deref().context("--app")?;
     // the launcher's crash handler queries and sets actions through sigchain (libsigchain leads DT_NEEDED); the same call here is the reference that keeps libsigchain linked, and where it resolves is reported
     let mut old = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
     // SAFETY: a query (null new action) into a zeroed out-parameter of the right type.
@@ -279,7 +290,7 @@ fn main() -> Result<()> {
             }
         }
     }
-    let app = dlopen(&args.app, libc::RTLD_NOW)?;
+    let app = dlopen(app_path, libc::RTLD_NOW)?;
     let probe = dlsym(app, "app_probe").context("app_probe")?;
     // SAFETY: the app's contract: `int app_probe(void)`.
     let probe: extern "C" fn() -> c_int =
