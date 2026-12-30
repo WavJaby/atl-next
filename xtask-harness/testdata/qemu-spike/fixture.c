@@ -462,6 +462,15 @@ __attribute__((noinline)) u64 fx_hc(u64 what) {
     return call_host(what);
 }
 
+// (H) short CALLs one after another, each followed by a count in guest code, until the host sets *stop.
+__attribute__((noinline)) u64 fx_hc_count(volatile u64 *count, volatile uint32_t *stop) {
+    while (!*stop) {
+        call_host(4);
+        *count = *count + 1;
+    }
+    return 0;
+}
+
 // (H) the block goes on behind the svc with a store to address 0: after a nested guest call in the host, the fault must still be the guest's (segv_handler reports D_MARK and skips it).
 __attribute__((noinline)) u64 fx_hc_nest(u64 what) {
     // an earlier gate leaves a handler of its own installed
@@ -545,8 +554,8 @@ static const u64 table[] = {
     (u64)fx_overflow, V_LONGJMP, V_ALT_SIZE, SS_ONSTACK, (u64)-EPERM, (u64)-ENOMEM,
     // 54..56: (w) fx_abort_catch, its answer when the guest handler ran, fx_abort
     (u64)fx_abort_catch, W_CAUGHT, (u64)fx_abort,
-    // 57..59: (H) fx_hc, fx_hc_nest, fx_hc_sig
-    (u64)fx_hc, (u64)fx_hc_nest, (u64)fx_hc_sig,
+    // 57..60: (H) fx_hc, fx_hc_nest, fx_hc_sig, fx_hc_count
+    (u64)fx_hc, (u64)fx_hc_nest, (u64)fx_hc_sig, (u64)fx_hc_count,
 };
 
 int main(void) {

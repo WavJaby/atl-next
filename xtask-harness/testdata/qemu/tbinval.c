@@ -592,6 +592,38 @@ static void lookup_flush(void) {
     munmap(fill, MANY * sizeof *fill);
 }
 
+// run under a code buffer too small for `fill` (the gate: -tb-size 4), so that blocks are dropped and their memory reused while the jump cache holds entries: none may lead there. lookup-flush cannot show it, as its entries are older than the parallel cflags
+static void lookup_full(void) {
+    enum { HOT = 256, CHUNK = 1024, ROUNDS = 4 * MANY / CHUNK };
+    uint32_t(*hot)[2] = map(NULL, HOT * sizeof *hot, PROT_READ | PROT_WRITE);
+    uint32_t(*fill)[9] = map(NULL, MANY * sizeof *fill, PROT_READ | PROT_WRITE);
+    CHECK(hot && fill, "map");
+    for (uint32_t i = 0; i < HOT; i++) {
+        hot[i][0] = mov_w0(i);
+        hot[i][1] = RET;
+    }
+    for (uint32_t i = 0; i < MANY; i++) {
+        uint32_t n = i % 8;
+        for (uint32_t k = 0; k < n; k++) fill[i][k] = NOP;
+        fill[i][n] = mov_w0(65535);
+        fill[i][n + 1] = RET;
+    }
+    // a block left in the cache can as well fault: die then, do not jump to an old sigsetjmp
+    struct sigaction dfl = {.sa_handler = SIG_DFL}, old;
+    CHECK(!sigaction(SIGSEGV, &dfl, &old), "sigaction");
+    CHECK(!mprotect(hot, HOT * sizeof *hot, PROT_READ | PROT_EXEC), "rx");
+    CHECK(!mprotect(fill, MANY * sizeof *fill, PROT_READ | PROT_EXEC), "rx");
+    for (int r = 0; r < ROUNDS && !failed; r++) {
+        for (int j = 0; j < CHUNK; j++) {
+            CHECK(((fn_t)fill[(r * CHUNK + j) % MANY])() == 65535, "a filling block");
+            CHECK(((fn_t)hot[j % HOT])() == j % HOT, "a call after the code buffer was reused");
+        }
+    }
+    CHECK(!sigaction(SIGSEGV, &old, NULL), "sigaction");
+    munmap(hot, HOT * sizeof *hot);
+    munmap(fill, MANY * sizeof *fill);
+}
+
 struct rewrite {
     fn_t f, g, h;
     volatile uint32_t seq, stop, stale;
@@ -1131,6 +1163,7 @@ static const struct {
     {"xpage-signal", xpage_signal},
     {"atomic-on-code", atomic_on_code},
     {"lookup-pc", lookup_pc},
+    {"lookup-full", lookup_full},
     {"lookup-ways", lookup_ways},
     {"lookup-stale-way", lookup_stale_way},
     {"lookup-fpcr", lookup_fpcr},

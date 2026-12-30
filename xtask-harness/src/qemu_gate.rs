@@ -239,7 +239,21 @@ fn hello(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
 
 /// Guest page-permission and code-change checks (`TBINVAL_SRC`): cached translations must follow mprotect, munmap, remap and rewrites; the guest prints `TBINVAL_OK` itself.
 fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
-    guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
+    guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)?;
+    // once more with a code buffer of 4 MiB: full flushes with the jump cache in use. An engine that keeps an entry over one can hang
+    let mut small = small_pids();
+    small
+        .args(["timeout", "--signal=KILL", "120"])
+        .arg(exe)
+        .args(["-tb-size", "4"])
+        .arg(gate.join("tbinval"))
+        .arg("lookup-full");
+    let got = stdout_of(&mut small)?;
+    ensure!(
+        got == TBINVAL_OK,
+        "-tb-size 4: stdout {got:?}, expected {TBINVAL_OK:?}"
+    );
+    Ok(())
 }
 
 /// [`VLEN_MODELS`] print their line, and a model left with only longer streaming lengths (`sme128=off`) is refused.
