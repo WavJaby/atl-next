@@ -49,8 +49,8 @@ use atl_broker::control::{
 };
 use atl_broker::installer_end::{self, InstallerEnd};
 use atl_broker::{
-    AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, Link, Mount, Process, Right, Spawn,
-    Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
+    AppProcess, AppSpawn, BinderPids, Broker, INSTALLER_UID, LeafLimits, Link, Mount, Process,
+    Right, Spawn, Zygote, ZygoteSpawn, gpu, to_log, tree_mounts,
 };
 use atl_data_root::holder::{
     CONTROL_SOCKET, ENDING, INSTALL_READY, IdleExit, IdleExitArg, READY, STOP_GRACE_MS,
@@ -2355,6 +2355,14 @@ fn is_system_server(uid: u32, name: &str) -> bool {
     atl_services_types::permission::app_id(uid) == AID_SYSTEM && name == SYSTEM_PROCESS
 }
 
+/// What each app process's leaf takes from atld's subtree: weights where `cpu` is on, the Background cores where `cpuset` is on ([`LeafLimits`]).
+fn leaf_limits(cgroups: &atl_platform_host::cgroup_scope::AppCgroups) -> LeafLimits {
+    LeafLimits {
+        weights: cgroups.cpu.is_ok(),
+        background_cores: cgroups.background_cores.as_ref().ok().cloned(),
+    }
+}
+
 /// Each live app process's cgroup leaf and owner, for the usage reader: the system process's leaf is ATL's.
 fn usage_apps(processes: &Arc<Processes<AppRecord>>) -> usage::Apps {
     let processes = Arc::clone(processes);
@@ -3065,6 +3073,7 @@ impl Host {
             nice_name: name.clone(),
             background: req.background,
             cgroup_parent: self.cgroups.dir.clone(),
+            cgroup_limits: leaf_limits(&self.cgroups),
             context: self.app_context(req.uid, name, req.target_sdk, req.privileged)?,
             code_view: Some(code_view::shown(&self.root.data_root)),
             mounts,
@@ -3132,9 +3141,9 @@ impl Host {
             .with_context(|| format!("pid {pid} is not a live process the services started"))
     }
 
-    /// The services' group change: the weight of the process's cgroup leaf, where `cpu` is on ([`atl_platform_host::cgroup_scope::enable_cpu`]).
+    /// The services' group change: the weight and cores of the process's cgroup leaf, each where its controller is on ([`atl_platform_host::cgroup_scope::enable_cpu`]).
     fn set_process_group(&self, pid: i32, group: ProcessGroup) -> Result<()> {
-        if self.cgroups.cpu.is_err() {
+        if leaf_limits(&self.cgroups).is_off() {
             return Ok(());
         }
         self.processes
@@ -3798,6 +3807,10 @@ fn run(a: &Args) -> Result<ExitCode> {
             "cgroup: cpu weights on: an app process in the background weighs a ninth of one in front"
         )),
         Err(why) => log(format_args!("cgroup: cpu weights off: {why}")),
+    }
+    match &cgroups.background_cores {
+        Ok(cores) => log(format_args!("cgroup: background cores on: {cores}")),
+        Err(why) => log(format_args!("cgroup: background cores off: {why}")),
     }
     let root = std::path::absolute(&a.root)?;
     let data_root = atl_data_root::resolve(a.data_root.as_deref())?;

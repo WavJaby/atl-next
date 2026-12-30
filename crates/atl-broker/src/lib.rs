@@ -13,7 +13,7 @@ pub mod app_env;
 pub mod ca_trust;
 mod cgroup;
 pub use atl_specialize::{ChildExit, Landlock};
-pub use cgroup::AppGroup;
+pub use cgroup::{AppGroup, LeafLimits};
 pub mod control;
 mod door;
 pub use door::DOOR;

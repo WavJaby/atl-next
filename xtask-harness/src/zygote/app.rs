@@ -144,6 +144,7 @@ impl Stage<'_> {
                 nice_name: req.process_name.clone(),
                 background: req.background,
                 cgroup_parent: atl_platform_host::cgroup_scope::own_dir()?,
+                cgroup_limits: atl_broker::LeafLimits::default(),
                 context: atl_sepolicy::domains::UNTRUSTED_APP.to_owned(),
                 mounts,
                 links: vec![],
