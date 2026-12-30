@@ -2659,9 +2659,15 @@ mod tests {
             r.intents = vec![intents("v.Billing", BIND), intents("v.Other", "v.SYNC")];
             r
         };
+        // a buying app sees the store through its `<queries>`, as the Play Billing library's manifest declares
+        let buyer = || {
+            let mut r = record("v.app");
+            r.queries.packages = vec![STORE.to_owned()];
+            r
+        };
         let (app, owner) = (10_001, 10_002);
         for on in [true, false] {
-            let packages = Packages::new(vec![store()], BTreeMap::new())
+            let packages = Packages::new(vec![buyer(), store()], BTreeMap::new())
                 .with_user_state(PackageUserStates::default().with_in_app_purchases(on));
             let p = packages.by_name(STORE).expect("listed");
             let found = |caller, action: &str| {
