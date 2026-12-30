@@ -54,6 +54,7 @@ pub const KEEP: &[&str] = &[
     "sentry.io",
     "sentry.justwatch.com",
     // purchase
+    "ecommerce.iap.unity3d.com",
     "payment.yodo1api.com",
 ];
 
