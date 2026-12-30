@@ -339,6 +339,111 @@ fn covered(spawn: &Spawn, name: &str) -> bool {
         || spawn.links.iter().any(|l| l.at == at)
 }
 
+/// The nice of an app's web processes: the normal 0 while a page covers the app's window, where hard limit `h` lets a process come back from the background (kernel `can_nice`); else the background.
+fn web_nice(covers: bool, h: u64) -> i32 {
+    // nice 0 needs RLIMIT_NICE 20 - 0
+    if covers && h >= 20 {
+        0
+    } else {
+        THREAD_PRIORITY_BACKGROUND
+    }
+}
+
+/// The pid of `pidfd`'s process in this /proc's namespace (proc_pid_fdinfo(5) `Pid:`); -1 once it was reaped.
+fn pidfd_pid(pidfd: &OwnedFd) -> io::Result<i32> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:")?.trim().parse().ok())
+        .ok_or_else(|| other("fdinfo of a pidfd without its pid"))
+}
+
+/// Whether the pidfd's process ends within `d`.
+fn ends_within(pidfd: &OwnedFd, d: std::time::Duration) -> io::Result<bool> {
+    let t = rustix::time::Timespec {
+        tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(d.subsec_nanos()),
+    };
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    Ok(poll(&mut fds, Some(&t))? > 0)
+}
+
+/// Waits for the sandbox init `init` to fork its program and returns the program's pid here. An error once the init ends first.
+fn await_program(init: &OwnedFd) -> io::Result<i32> {
+    let host = pidfd_pid(init)?;
+    loop {
+        // no event for another process's fork: look again shortly, the init's end waking at once
+        match program_host_pid(host) {
+            Ok(program) => return Ok(program),
+            Err(e) if ends_within(init, std::time::Duration::from_millis(1))? => return Err(e),
+            Err(_) => {}
+        }
+    }
+}
+
+/// A running web process: the process groups of its launcher and of its program (which starts its own session), alive while its init is.
+struct WebProcess {
+    launcher: i32,
+    program: i32,
+    init: OwnedFd,
+}
+
+impl WebProcess {
+    /// Every thread of both groups to `nice`. The launcher's group first: a program not yet in its own session is still in it.
+    fn renice(&self, nice: i32) {
+        for group in [self.launcher, self.program] {
+            // a group that ended, or a host that refuses, leaves the process as it was
+            let _ = rustix::process::setpriority_pgrp(Pid::from_raw(group), nice);
+        }
+    }
+}
+
+/// One app's web-process channel, on its thread.
+struct WebChannel {
+    spawner: WebSpawner,
+    app: webspawn::AppView,
+    ns: AppNamespaces,
+    /// The app's last report: a web process started while it holds starts at its value.
+    covers: bool,
+    live: Vec<WebProcess>,
+}
+
+impl WebChannel {
+    fn prune(&mut self) {
+        self.live
+            .retain(|w| !ends_within(&w.init, std::time::Duration::ZERO).unwrap_or(true));
+    }
+}
+
+impl webspawn::Handler for WebChannel {
+    fn start(&mut self, plan: &webspawn::Plan, fds: [OwnedFd; 3]) -> webspawn::Reply {
+        self.prune();
+        let started = (self.ns)()
+            .and_then(|(pidns, mntns)| self.spawner.start(&self.app, plan, &pidns, &mntns, fds));
+        match started {
+            Ok((pid, web)) => {
+                // None: the sandbox ended before its program was seen; its waiter names the failure
+                if let Some(web) = web {
+                    web.renice(web_nice(self.covers, granted_nice()));
+                    self.live.push(web);
+                }
+                webspawn::Reply::Started { pid }
+            }
+            Err(e) => webspawn::Reply::Failed {
+                message: e.to_string(),
+            },
+        }
+    }
+
+    fn covers(&mut self, covers: bool) {
+        self.covers = covers;
+        self.prune();
+        let nice = web_nice(covers, granted_nice());
+        for web in &self.live {
+            web.renice(nice);
+        }
+    }
+}
+
 /// binderd's plan ([`Profile::BinderDaemon`]): `files` (its executable's ELF closure, [`elf_closure`]) read-only at their own paths on an empty root (tmpfs at `stage`), Landlock over exactly those.
 /// Its own user namespace as nobody (65534), every namespace but net (its admin socket is stdin), a new session, no capability, no /proc or /dev: its only fds are the admin socket, stderr, and the sockets it creates or receives.
 fn binderd_plan(
@@ -462,8 +567,8 @@ fn plan_of(
         keep_caps: 0,
         proc: true,
         nice,
-        // a web process is never the foreground app's own process
-        birth_nice: web.then_some(THREAD_PRIORITY_BACKGROUND),
+        // none, web processes included: theirs changes while they run, set from outside ([`WebProcess::renice`])
+        birth_nice: None,
         landlock,
         seccomp: Some(seccomp),
         cwd: spawn.cwd.clone(),
@@ -952,6 +1057,8 @@ struct SandboxLaunch<'a> {
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
+    /// A process group of the launcher's own, to renice it as one (web processes); else the broker's, whose terminal's Ctrl-C reaches it.
+    own_group: bool,
 }
 
 /// Runs `l` under atl-sandbox `sandbox` as the broker's child (atl_specialize::exec's shape: the reported init is a host pid, its pidfd sent along by the launcher).
@@ -1030,7 +1137,11 @@ fn start_sandbox(
     }
     own.extend(["--".into(), l.program.as_os_str().to_owned()]);
     own.extend_from_slice(l.args);
-    let child = runtime_command(sandbox, own, l.env)
+    let mut command = runtime_command(sandbox, own, l.env);
+    if l.own_group {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    }
+    let child = command
         .stdin(l.stdin)
         .stdout(l.stdout)
         .stderr(l.stderr)
@@ -1101,6 +1212,7 @@ impl Broker {
                 stdin: theirs.into(),
                 stdout: Stdio::null(),
                 stderr: log.into(),
+                own_group: false,
             },
             vec![],
             None,
@@ -1225,6 +1337,7 @@ impl Broker {
                 stdin: spawn.stdin.map_or_else(Stdio::null, Stdio::from),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
+                own_group: false,
             },
             inherit,
             None,
@@ -1301,27 +1414,25 @@ impl Broker {
         ns: AppNamespaces,
         cgroup: Option<OwnedFd>,
     ) -> io::Result<()> {
-        let spawner = WebSpawner {
-            sandbox: self.sandbox.clone(),
-            app_seccomp: self.app_seccomp,
-            landlock: self.landlock,
-            loose: self.loose_web,
-            spawning: Arc::clone(&self.spawning),
-            cgroup,
+        let view = app.clone();
+        let mut web = WebChannel {
+            spawner: WebSpawner {
+                sandbox: self.sandbox.clone(),
+                app_seccomp: self.app_seccomp,
+                landlock: self.landlock,
+                loose: self.loose_web,
+                spawning: Arc::clone(&self.spawning),
+                cgroup,
+            },
+            app,
+            ns,
+            covers: false,
+            live: vec![],
         };
         std::thread::Builder::new()
             .name(format!("webspawn-{label}"))
             .spawn(move || {
-                let _ = webspawn::serve(&channel, &app, |plan, fds| {
-                    match ns()
-                        .and_then(|(pidns, mntns)| spawner.start(&app, plan, &pidns, &mntns, fds))
-                    {
-                        Ok(pid) => webspawn::Reply::Started { pid },
-                        Err(e) => webspawn::Reply::Failed {
-                            message: e.to_string(),
-                        },
-                    }
-                });
+                let _ = webspawn::serve(&channel, &view, &mut web);
             })?;
         Ok(())
     }
@@ -1330,7 +1441,7 @@ impl Broker {
 impl WebSpawner {
     /// Starts `plan` for `app` in [`Profile::WebProcess`] ([`plan_of`]) on atl-sandbox joined to the app (`pidns`, `mntns`: the app's; atl_specialize::exec `Join`): the sandbox is built from the
     /// app's view, so every path below is an app path, as a child pid namespace of the app's. `fds`: WebKit's socket (kept at its number, which becomes the web process's argv[2]), stdout, stderr.
-    /// Returns the pid the launcher reports, in the app's pid namespace.
+    /// Returns the pid the launcher reports, in the app's pid namespace, and the running process once its program is forked.
     fn start(
         &self,
         app: &webspawn::AppView,
@@ -1338,7 +1449,7 @@ impl WebSpawner {
         pidns: &OwnedFd,
         mntns: &OwnedFd,
         fds: [OwnedFd; 3],
-    ) -> io::Result<i32> {
+    ) -> io::Result<(i32, Option<WebProcess>)> {
         let [socket, stdout, stderr] = fds;
         // the app's log, for the line naming a web sandbox that failed (below)
         let mut report = File::from(stderr.try_clone()?);
@@ -1376,7 +1487,7 @@ impl WebSpawner {
             stdout: stdout.into(),
             stderr: stderr.into(),
         };
-        let _one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
+        let one_at_a_time = self.spawning.lock().unwrap_or_else(|e| e.into_inner());
         complete_mounts(&mut spawn)?;
         // the namespace has loopback only; the seccomp program refuses INET (`seccomp::profile_inet`)
         let seccomp = app_seccomp(Profile::WebProcess, app.inet, self.app_seccomp)?;
@@ -1392,7 +1503,8 @@ impl WebSpawner {
             &host_root()?,
             &src,
             seccomp,
-            false,
+            // the soft limit at the hard one: the way back from the background
+            true,
             self.landlock,
         );
         if self.loose {
@@ -1411,8 +1523,8 @@ impl WebSpawner {
         if let Some(c) = &self.cgroup {
             join.push(("--join-cgroup", c.try_clone()?));
         }
-        // the web process's lifetime is its launcher's (waited below): its pidfd is not kept
-        let (mut child, app_pid, _) = start_sandbox(
+        // the web process's lifetime is its launcher's (waited below)
+        let (mut child, app_pid, init) = start_sandbox(
             &self.sandbox,
             SandboxLaunch {
                 plan: &sandbox_plan,
@@ -1422,11 +1534,15 @@ impl WebSpawner {
                 stdin: Stdio::null(),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
+                own_group: true,
             },
             vec![socket],
             join,
             None,
         )?;
+        // other starts need not wait for this program's fork
+        drop(one_at_a_time);
+        let launcher = i32::try_from(child.id()).map_err(io::Error::other)?;
         // the launcher waits for the web process (it ends with its socket closed, or with the app's pid namespace: killed, which the launcher reports as code 128 + signal).
         // A code 1..=127 is a failure: the launcher's own (2, after its line naming why, e.g. a bind it could not make; 127: no exec) or the web process's; WebKit then reports only that it
         // got no credentials, so this line ties the two together in the app's log.
@@ -1443,7 +1559,12 @@ impl WebSpawner {
                     );
                 }
             })?;
-        Ok(app_pid)
+        let web = await_program(&init).ok().map(|program| WebProcess {
+            launcher,
+            program,
+            init,
+        });
+        Ok((app_pid, web))
     }
 }
 
@@ -1485,6 +1606,7 @@ impl Broker {
                 stdin: spawn.stdin.map_or_else(Stdio::null, Stdio::from),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
+                own_group: false,
             },
             vec![],
             None,
@@ -1538,6 +1660,7 @@ impl Broker {
                 stdin: spawn.stdin.map_or_else(Stdio::null, Stdio::from),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
+                own_group: false,
             },
             vec![],
             Some(maps),
@@ -2198,11 +2321,28 @@ mod tests {
         );
         assert_eq!(p.uid, 10_123);
         assert!(p.proc && !p.net && p.isolate && p.new_session && !p.nested_userns);
+        // soft limit at the hard one, no birth value: the broker sets it while the process runs
+        assert_eq!((p.nice, p.birth_nice), (true, None));
         assert!(
             p.landlock == atl_specialize::Landlock::Required
                 && p.keep_caps == 0
                 && p.seccomp.is_some()
         );
+    }
+
+    /// Covering -> normal only where H >= 20 allows the way back (kernel `can_nice`: nice 0 needs limit 20); else, and uncovered, the background 10.
+    #[test]
+    fn web_nice_table() {
+        for (covers, h, want) in [
+            (true, 0, 10),
+            (true, 20, 0),
+            (true, 30, 0),
+            (false, 0, 10),
+            (false, 20, 10),
+            (false, 30, 10),
+        ] {
+            assert_eq!(web_nice(covers, h), want, "covers={covers} H={h}");
+        }
     }
 
     /// The installer profile refuses what it does not give: another uid, a device, a manifest right, a link, the context-manager role. The spawn it accepts has none of them.
