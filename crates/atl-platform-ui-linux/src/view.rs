@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use atl_libgui_parcel::state::FloatRect;
+use atl_platform_ui_api::Fit;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, glib, graphene, gsk};
@@ -59,6 +60,10 @@ mod imp {
         pub overlay: RefCell<Vec<atl_platform_ui_api::OverlayRow>>,
         /// The sideband widgets of the presented scene (children of this view) and where each lands, physical pixels.
         pub placed: RefCell<Vec<(gtk4::Widget, FloatRect)>>,
+        /// The app size kept whatever the content's ([`super::SceneView::set_app_size`]); None: they are the same.
+        pub app_size: Cell<Option<atl_platform_ui_api::PhysSize>>,
+        /// The last fit logged.
+        pub logged_fit: Cell<atl_platform_ui_api::Fit>,
         /// The natural size in logical pixels (what the window asked for, converted once), 0 x 0 until set. The minimum is always 0, so the user can shrink the window.
         pub wanted: Cell<(i32, i32)>,
         /// The scale the opening size is expressed in, until the opening is granted ([`super::SceneView::grant_opening`]).
@@ -114,11 +119,7 @@ mod imp {
                 return;
             }
             self.allocated.set((width, height));
-            let scale = self.obj().scale();
-            let physical = atl_platform_ui_api::PhysSize {
-                width: scale.to_physical(f64::from(width)).round() as u32,
-                height: scale.to_physical(f64::from(height)).round() as u32,
-            };
+            let physical = self.obj().physical_size(width, height);
             if let Some(on_allocate) = self.on_allocate.borrow_mut().as_mut() {
                 on_allocate(physical);
             }
@@ -126,7 +127,29 @@ mod imp {
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let start = crate::window::monotonic_ns();
-            self.snapshot_scene(snapshot, &self.pieces.borrow());
+            let fit = self.obj().fit();
+            if let Some(app) = fit.app() {
+                // the bars, then the picture clipped to its own area
+                let widget = self.obj();
+                let (width, height) = (widget.width() as f32, widget.height() as f32);
+                snapshot.append_color(
+                    &gdk::RGBA::BLACK,
+                    &graphene::Rect::new(0.0, 0.0, width, height),
+                );
+                let to_logical = (1.0 / widget.scale().get()) as f32;
+                let offset = fit.offset();
+                let scale = fit.scale() as f32;
+                snapshot.push_clip(&graphene::Rect::new(
+                    offset.x as f32 * to_logical,
+                    offset.y as f32 * to_logical,
+                    app.width as f32 * scale * to_logical,
+                    app.height as f32 * scale * to_logical,
+                ));
+                self.snapshot_scene(snapshot, &self.pieces.borrow(), fit);
+                snapshot.pop();
+            } else {
+                self.snapshot_scene(snapshot, &self.pieces.borrow(), fit);
+            }
             self.snapshot_overlay(snapshot);
             self.snapshot_ns
                 .set(Some(crate::window::monotonic_ns() - start));
@@ -134,15 +157,38 @@ mod imp {
     }
 
     impl SceneView {
-        pub(super) fn snapshot_scene(&self, snapshot: &gtk4::Snapshot, pieces: &[Piece]) {
+        /// Draws `pieces` (app pixels) through `onto`: the view's fit on screen, identity for a capture.
+        pub(super) fn snapshot_scene(
+            &self,
+            snapshot: &gtk4::Snapshot,
+            pieces: &[Piece],
+            onto: Fit,
+        ) {
             // Capture reuses this scene-only path; the desktop overlay belongs in snapshot.
             let widget = self.obj();
+            let to_logical = (1.0 / widget.scale().get()) as f32;
+            // the children's allocation carries the view's fit (picking follows it): taken off again before drawing through `onto`
+            let allocated = widget.fit();
+            let offset = |fit: Fit| {
+                let at = fit.offset();
+                graphene::Point::new(at.x as f32 * to_logical, at.y as f32 * to_logical)
+            };
+            snapshot.save();
+            snapshot.translate(&offset(onto));
+            snapshot.scale(onto.scale() as f32, onto.scale() as f32);
             // an Android display shows black where no layer covers it
+            let (width, height) =
+                onto.app()
+                    .map_or((widget.width() as f32, widget.height() as f32), |app| {
+                        (
+                            app.width as f32 * to_logical,
+                            app.height as f32 * to_logical,
+                        )
+                    });
             snapshot.append_color(
                 &gdk::RGBA::BLACK,
-                &graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32),
+                &graphene::Rect::new(0.0, 0.0, width, height),
             );
-            let to_logical = (1.0 / widget.scale().get()) as f32;
             let placed = self.placed.borrow();
             for piece in pieces {
                 match piece {
@@ -168,7 +214,13 @@ mod imp {
                         if *alpha < 1.0 {
                             snapshot.push_opacity(f64::from(*alpha));
                         }
+                        snapshot.save();
+                        let back = 1.0 / allocated.scale() as f32;
+                        snapshot.scale(back, back);
+                        let at = offset(allocated);
+                        snapshot.translate(&graphene::Point::new(-at.x(), -at.y()));
                         widget.snapshot_child(&child, snapshot);
+                        snapshot.restore();
                         if *alpha < 1.0 {
                             snapshot.pop();
                         }
@@ -176,6 +228,7 @@ mod imp {
                     }
                 }
             }
+            snapshot.restore();
         }
 
         fn snapshot_overlay(&self, snapshot: &gtk4::Snapshot) {
@@ -332,12 +385,70 @@ impl SceneView {
         self.imp().snapshot_ns.take()
     }
 
-    /// Allocates each placed child at its quad, in logical pixels (GTK picking follows the transform).
+    /// A logical extent of the view in physical pixels.
+    pub fn physical_size(&self, width: i32, height: i32) -> atl_platform_ui_api::PhysSize {
+        let scale = self.scale();
+        atl_platform_ui_api::PhysSize {
+            width: scale.to_physical(f64::from(width)).round() as u32,
+            height: scale.to_physical(f64::from(height)).round() as u32,
+        }
+    }
+
+    /// Keeps the app's picture at `size` (`Window::set_app_size`).
+    pub fn set_app_size(&self, size: Option<atl_platform_ui_api::PhysSize>) {
+        if self.imp().app_size.replace(size) == size {
+            return;
+        }
+        self.queue_allocate();
+        self.queue_draw();
+    }
+
+    /// The app size kept, if any.
+    pub fn app_size(&self) -> Option<atl_platform_ui_api::PhysSize> {
+        self.imp().app_size.get()
+    }
+
+    /// How the app's picture lies in the view now, physical pixels.
+    pub fn fit(&self) -> Fit {
+        Fit::new(
+            self.app_size(),
+            self.physical_size(self.width(), self.height()),
+        )
+    }
+
+    /// Allocates each placed child at its quad, in logical app pixels under the fit's transform: scaled, not resized (GTK picking follows the transform).
     fn allocate_children(&self) {
+        let fit = self.fit();
         let to_logical = (1.0 / self.scale().get()) as f32;
+        if self.imp().logged_fit.replace(fit) != fit {
+            let (at, content) = (
+                fit.offset(),
+                self.physical_size(self.width(), self.height()),
+            );
+            match fit.app() {
+                Some(app) => tracing::info!(
+                    "atl-platform-ui: fit app {}x{} in content {}x{}: scale={} x={} y={}",
+                    app.width,
+                    app.height,
+                    content.width,
+                    content.height,
+                    fit.scale(),
+                    at.x,
+                    at.y
+                ),
+                None => tracing::info!("atl-platform-ui: fit identity"),
+            }
+        }
+        let offset = fit.offset();
+        let offset =
+            graphene::Point::new(offset.x as f32 * to_logical, offset.y as f32 * to_logical);
+        let scale = fit.scale() as f32;
         for (child, dst) in self.imp().placed.borrow().iter() {
             let r = logical_rect(dst, to_logical);
-            let transform = gsk::Transform::new().translate(&graphene::Point::new(r.x(), r.y()));
+            let transform = gsk::Transform::new()
+                .translate(&offset)
+                .scale(scale, scale)
+                .translate(&graphene::Point::new(r.x(), r.y()));
             child.allocate(
                 r.width().round() as i32,
                 r.height().round() as i32,
@@ -358,7 +469,7 @@ impl SceneView {
         let scale = self.scale().get() as f32;
         let snapshot = gtk4::Snapshot::new();
         snapshot.scale(scale, scale);
-        self.imp().snapshot_scene(&snapshot, pieces);
+        self.imp().snapshot_scene(&snapshot, pieces, Fit::default());
         snapshot.to_node()
     }
 

@@ -264,6 +264,11 @@ pub trait Window: FrameClock + InputSource + Sized {
     /// Asks for a content size. A request, not a command: the shell decides.
     fn set_size(&self, size: PhysSize);
 
+    /// Keeps the app's picture at `size` whatever the content's (size compat): shown through [`Fit`], scaled and centred between black bars; None: the app follows the window.
+    /// Every other coordinate of this trait and of the window's input and text input stays the app's: scenes, events (what starts in a bar is not delivered), the cursor rect, [`capture`](Window::capture).
+    /// [`size`](Window::size) and [`on_resize`](Window::on_resize) keep reporting the content's.
+    fn set_app_size(&self, size: Option<PhysSize>);
+
     /// Sets the title shown in the window chrome.
     fn set_title(&self, title: &str);
 
@@ -556,6 +561,101 @@ pub struct PhysRect {
     pub height: f64,
 }
 
+/// How the app's picture lies in the window content when their sizes differ ([`Window::set_app_size`]): scaled by min(W/w, H/h), centred, black bars on the rest.
+/// The one place content pixels and app pixels meet. The scale is kept as a ratio of integers, so a point on an edge has one answer in both directions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fit(Option<Picture>);
+
+/// content = `offset` + app * `num` / `den`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Picture {
+    app: PhysSize,
+    num: u32,
+    den: u32,
+    x: u32,
+    y: u32,
+}
+
+impl Fit {
+    /// The fit of an `app`-sized picture in `content`. Identity without an app size, or while either has no area.
+    pub fn new(app: Option<PhysSize>, content: PhysSize) -> Self {
+        let area = |s: PhysSize| s.width > 0 && s.height > 0;
+        let Some(app) = app.filter(|a| area(*a) && area(content)) else {
+            return Self(None);
+        };
+        let (w, h) = (u64::from(app.width), u64::from(app.height));
+        let (cw, ch) = (u64::from(content.width), u64::from(content.height));
+        // whole-pixel offsets (floor): a picture at scale 1 stays sharp
+        let half = |spare: u64, den: u64| u32::try_from(spare / (2 * den)).unwrap_or(u32::MAX);
+        Self(Some(if cw * h <= ch * w {
+            Picture {
+                app,
+                num: content.width,
+                den: app.width,
+                x: 0,
+                y: half(ch * w - h * cw, w),
+            }
+        } else {
+            Picture {
+                app,
+                num: content.height,
+                den: app.height,
+                x: half(cw * h - w * ch, h),
+                y: 0,
+            }
+        }))
+    }
+
+    /// The app size fitted; None: identity.
+    pub fn app(&self) -> Option<PhysSize> {
+        self.0.map(|p| p.app)
+    }
+
+    /// Content pixels per app pixel.
+    pub fn scale(&self) -> f64 {
+        self.0.map_or(1.0, |p| f64::from(p.num) / f64::from(p.den))
+    }
+
+    /// Where the app's (0, 0) lies in the content.
+    pub fn offset(&self) -> PhysPoint {
+        self.0.map_or(PhysPoint { x: 0.0, y: 0.0 }, |p| PhysPoint {
+            x: f64::from(p.x),
+            y: f64::from(p.y),
+        })
+    }
+
+    /// `content` as an app point, outside the picture too (a gesture that left it goes on).
+    pub fn to_app(&self, content: PhysPoint) -> PhysPoint {
+        self.0.map_or(content, |p| {
+            let back = |v: f64, at: u32| (v - f64::from(at)) * f64::from(p.den) / f64::from(p.num);
+            PhysPoint {
+                x: back(content.x, p.x),
+                y: back(content.y, p.y),
+            }
+        })
+    }
+
+    /// `content` is on the picture, not on a bar: left and top edges in, right and bottom out. Always true for identity.
+    pub fn contains(&self, content: PhysPoint) -> bool {
+        self.0.is_none_or(|p| {
+            let at = self.to_app(content);
+            (0.0..f64::from(p.app.width)).contains(&at.x)
+                && (0.0..f64::from(p.app.height)).contains(&at.y)
+        })
+    }
+
+    /// An app rectangle in content pixels.
+    pub fn rect_to_content(&self, app: PhysRect) -> PhysRect {
+        let (scale, offset) = (self.scale(), self.offset());
+        PhysRect {
+            x: offset.x + app.x * scale,
+            y: offset.y + app.y * scale,
+            width: app.width * scale,
+            height: app.height * scale,
+        }
+    }
+}
+
 /// What a text field holds, for the input method's choice of layout and behaviour (GTK `GtkInputPurpose`, text-input v3 `content_purpose`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -686,7 +786,58 @@ pub trait TextInput {
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayInvoker;
+    use super::{DisplayInvoker, Fit, PhysPoint, PhysRect, PhysSize};
+
+    fn size(width: u32, height: u32) -> PhysSize {
+        PhysSize { width, height }
+    }
+
+    fn at(x: f64, y: f64) -> PhysPoint {
+        PhysPoint { x, y }
+    }
+
+    /// By hand: 750x900 in 1440x900 -> min(1.92, 1) = 1, (1440 - 750) / 2 = 345; in 1920x1080 -> min(2.56, 1.2), (1920 - 900) / 2 = 510; 960x540 in 1920x1200 -> min(2, 2.22), (1200 - 1080) / 2 = 60.
+    #[test]
+    fn the_picture_is_scaled_to_the_tighter_axis_and_centred() {
+        let tall = Fit::new(Some(size(750, 900)), size(1440, 900));
+        assert_eq!((tall.scale(), tall.offset()), (1.0, at(345.0, 0.0)));
+        let grown = Fit::new(Some(size(750, 900)), size(1920, 1080));
+        assert_eq!((grown.scale(), grown.offset()), (1.2, at(510.0, 0.0)));
+        let wide = Fit::new(Some(size(960, 540)), size(1920, 1200));
+        assert_eq!((wide.scale(), wide.offset()), (2.0, at(0.0, 60.0)));
+        for identity in [
+            Fit::new(None, size(1920, 1080)),
+            Fit::new(Some(size(750, 900)), size(0, 0)),
+        ] {
+            assert_eq!((identity.scale(), identity.offset()), (1.0, at(0.0, 0.0)));
+            assert_eq!(identity.to_app(at(-3.0, 7.0)), at(-3.0, 7.0));
+            assert!(identity.contains(at(-3.0, 7.0)));
+        }
+    }
+
+    /// Scale 1.2 (6/5), picture columns [510, 1410): 509 and 1410 are bars, 1409 is app 899 * 5 / 6 = 749.17 < 750.
+    #[test]
+    fn forward_and_inverse_agree_at_the_picture_edges() {
+        let fit = Fit::new(Some(size(750, 900)), size(1920, 1080));
+        assert!(!fit.contains(at(509.0, 10.0)));
+        assert!(fit.contains(at(510.0, 0.0)));
+        assert_eq!(fit.to_app(at(510.0, 0.0)), at(0.0, 0.0));
+        assert!(fit.contains(at(1409.0, 1079.0)));
+        assert!(!fit.contains(at(1410.0, 10.0)));
+        assert!(!fit.contains(at(600.0, 1080.0)));
+        // the app's right and bottom edge lands on the first bar column
+        let whole = fit.rect_to_content(PhysRect {
+            x: 0.0,
+            y: 0.0,
+            width: 750.0,
+            height: 900.0,
+        });
+        assert_eq!(
+            (whole.x, whole.x + whole.width, whole.height),
+            (510.0, 1410.0, 1080.0)
+        );
+        assert_eq!(fit.to_app(at(1410.0, 1080.0)), at(750.0, 900.0));
+    }
 
     /// A display thread that runs each call on a thread of its own and waits for it (`run`), or drops it unrun (an ended loop).
     struct Threaded {

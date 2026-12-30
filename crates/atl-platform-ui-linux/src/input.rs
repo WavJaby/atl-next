@@ -2,8 +2,8 @@
 //! GTK pointer and scroll events as `InputEvent`s: the toolkit speaks logical pixels, button numbers and scroll units, the platform traits physical pixels, named buttons and scroll kinds.
 
 use atl_platform_ui_api::{
-    CursorShape, InputEvent, KeyEvent, Locks, PhysPoint, PointerButton, PointerEvent, PointerPhase,
-    Scale, ScrollEvent, ScrollKind, TouchEvent, TouchPhase,
+    CursorShape, Fit, InputEvent, KeyEvent, Locks, PhysPoint, PointerButton, PointerEvent,
+    PointerPhase, Scale, ScrollEvent, ScrollKind, TouchEvent, TouchPhase,
 };
 
 /// GDK button numbers (`GDK_BUTTON_PRIMARY`, `_MIDDLE`, `_SECONDARY` = 1, 2, 3).
@@ -244,16 +244,199 @@ pub fn cursor_name(shape: CursorShape) -> &'static str {
     }
 }
 
-fn physical((x, y): (f64, f64), scale: Scale) -> PhysPoint {
+pub fn physical((x, y): (f64, f64), scale: Scale) -> PhysPoint {
     PhysPoint {
         x: scale.to_physical(x),
         y: scale.to_physical(y),
     }
 }
 
+/// The bars around a fitted picture, for input: [`Bars::admit`] takes events in content pixels and gives them in app pixels. The picture is the window as Android sees it.
+/// A press or swipe that starts in a bar is not delivered, one that leaves the picture goes on; a hover that crosses into a bar leaves the window, back enters it.
+/// A touch that starts in a bar gets no contact id (the caller, [`TouchIds`]), so it has no events here.
+#[derive(Debug, Default)]
+pub struct Bars {
+    /// Buttons whose press was delivered, and those whose press was not.
+    held: Vec<PointerButton>,
+    refused: Vec<PointerButton>,
+    /// The hovering pointer is on a bar: Android has no pointer.
+    out: bool,
+    /// The open swipe was delivered or not.
+    swipe: Option<bool>,
+}
+
+impl Bars {
+    /// What Android gets for `event`, in order.
+    pub fn admit(&mut self, fit: Fit, event: InputEvent) -> [Option<InputEvent>; 2] {
+        match event {
+            InputEvent::Pointer(e) => self.pointer(fit, e),
+            InputEvent::Scroll(mut e) => {
+                let on = !self.held.is_empty() || fit.contains(e.position);
+                let pass = match &mut e.kind {
+                    ScrollKind::Wheel { .. } => on,
+                    ScrollKind::Swipe { dx, dy } => {
+                        (*dx, *dy) = (*dx / fit.scale(), *dy / fit.scale());
+                        *self.swipe.get_or_insert(on)
+                    }
+                    ScrollKind::SwipeEnd => self.swipe.take() != Some(false),
+                };
+                e.position = fit.to_app(e.position);
+                [pass.then_some(InputEvent::Scroll(e)), None]
+            }
+            InputEvent::Touch(mut e) => {
+                e.position = fit.to_app(e.position);
+                [Some(InputEvent::Touch(e)), None]
+            }
+            other => [Some(other), None],
+        }
+    }
+
+    fn pointer(&mut self, fit: Fit, mut e: PointerEvent) -> [Option<InputEvent>; 2] {
+        let inside = fit.contains(e.position);
+        e.position = fit.to_app(e.position);
+        let as_phase = |phase| Some(InputEvent::Pointer(PointerEvent { phase, ..e }));
+        let this = as_phase(e.phase);
+        // a press that Android has no pointer for enters first
+        let pass = match e.phase {
+            PointerPhase::Down(button) => {
+                if self.held.is_empty() && !(self.refused.is_empty() && inside) {
+                    self.refused.push(button);
+                    false
+                } else {
+                    self.held.push(button);
+                    if std::mem::take(&mut self.out) {
+                        return [as_phase(PointerPhase::Enter), this];
+                    }
+                    true
+                }
+            }
+            PointerPhase::Up(button) => {
+                if let Some(at) = self.refused.iter().position(|b| *b == button) {
+                    self.refused.remove(at);
+                    false
+                } else {
+                    self.held.retain(|b| *b != button);
+                    true
+                }
+            }
+            PointerPhase::Cancel => {
+                let pass = self.refused.is_empty() || !self.held.is_empty();
+                self.held.clear();
+                self.refused.clear();
+                pass
+            }
+            PointerPhase::Move if !self.held.is_empty() => true,
+            PointerPhase::Move if !self.refused.is_empty() => false,
+            PointerPhase::Move => match (std::mem::replace(&mut self.out, !inside), inside) {
+                (false, true) => true,
+                (true, true) => return [as_phase(PointerPhase::Enter), this],
+                (false, false) => return [as_phase(PointerPhase::Leave), None],
+                (true, false) => false,
+            },
+            PointerPhase::Enter => {
+                self.out = !inside;
+                inside
+            }
+            PointerPhase::Leave => !std::mem::take(&mut self.out),
+        };
+        [this.filter(|_| pass), None]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `bars` delivers of a pointer event at content pixel (`x`, `y`) of 750x900 in 1920x1080 (scale 1.2, picture columns [510, 1410)), as (phase, app x, app y).
+    fn through(
+        bars: &mut Bars,
+        phase: PointerPhase,
+        x: f64,
+        y: f64,
+    ) -> Vec<(PointerPhase, f64, f64)> {
+        let size = |width, height| atl_platform_ui_api::PhysSize { width, height };
+        let fit = Fit::new(Some(size(750, 900)), size(1920, 1080));
+        bars.admit(fit, pointer(phase, x, y, Scale::ONE, 0))
+            .into_iter()
+            .flatten()
+            .map(|e| match e {
+                InputEvent::Pointer(p) => (p.phase, p.position.x, p.position.y),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// (x - 510) / 1.2: 1110 -> 500, 120 -> 100; 390 -> -100.
+    #[test]
+    fn a_click_lands_in_the_picture_or_nowhere() {
+        use PointerPhase::{Down, Enter, Leave, Move, Up};
+        let button = PointerButton::Primary;
+        let mut bars = Bars::default();
+        assert_eq!(
+            through(&mut bars, Down(button), 1110.0, 120.0),
+            [(Down(button), 500.0, 100.0)]
+        );
+        // the drag leaves the picture and goes on
+        assert_eq!(
+            through(&mut bars, Move, 390.0, 120.0),
+            [(Move, -100.0, 100.0)]
+        );
+        assert_eq!(
+            through(&mut bars, Up(button), 390.0, 120.0),
+            [(Up(button), -100.0, 100.0)]
+        );
+        // hovering on there leaves the window once, coming back enters it
+        assert_eq!(
+            through(&mut bars, Move, 390.0, 120.0),
+            [(Leave, -100.0, 100.0)]
+        );
+        assert_eq!(through(&mut bars, Move, 390.0, 120.0), []);
+        // a press on the bar, dragged into the picture: nothing
+        assert_eq!(through(&mut bars, Down(button), 390.0, 120.0), []);
+        assert_eq!(through(&mut bars, Move, 1110.0, 120.0), []);
+        assert_eq!(through(&mut bars, Up(button), 1110.0, 120.0), []);
+        assert_eq!(
+            through(&mut bars, Move, 1110.0, 120.0),
+            [(Enter, 500.0, 100.0), (Move, 500.0, 100.0)]
+        );
+    }
+
+    /// A swipe is decided where it starts and its end is paired with it; deltas scale with the picture (12 / 1.2 = 10).
+    #[test]
+    fn a_swipe_belongs_to_where_it_started() {
+        let size = |width, height| atl_platform_ui_api::PhysSize { width, height };
+        let fit = Fit::new(Some(size(750, 900)), size(1920, 1080));
+        let mut bars = Bars::default();
+        let mut swipe = |x: f64| {
+            let event = scroll(
+                ScrollUnit::Surface,
+                true,
+                12.0,
+                0.0,
+                (x, 0.0),
+                Scale::ONE,
+                0,
+            );
+            bars.admit(fit, event)[0].take()
+        };
+        assert!(swipe(0.0).is_none());
+        assert!(swipe(600.0).is_none());
+        assert!(bars.admit(fit, swipe_end((600.0, 0.0), Scale::ONE, 0))[0].is_none());
+        let event = scroll(
+            ScrollUnit::Surface,
+            true,
+            12.0,
+            0.0,
+            (600.0, 0.0),
+            Scale::ONE,
+            0,
+        );
+        let Some(InputEvent::Scroll(got)) = bars.admit(fit, event)[0].take() else {
+            panic!("a swipe in the picture");
+        };
+        assert!(matches!(got.kind, ScrollKind::Swipe { dx, .. } if dx == 10.0));
+        assert!(bars.admit(fit, swipe_end((0.0, 0.0), Scale::ONE, 0))[0].is_some());
+    }
 
     /// xkb keycode 38 is KEY_A 30 (xkbcommon evdev rules: `<AC01> = 38`, input-event-codes.h KEY_A 30); codes below 8 have no linux key.
     #[test]
