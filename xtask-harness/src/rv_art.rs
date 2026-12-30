@@ -7,10 +7,12 @@
 //!    boot image: `RvArt image` finds boot.oat mapped, so ART accepted the image the host's dex2oat wrote under qemu (host_art.rs `boot_image`); without it ART only logs and runs imageless. Red: `--break no-image`.
 //! 2. nterp: `RvArt loop` with `-Xusejit:false` prints the sum this file recomputes ([`expected_sum`]), and QEMU translated guest code inside libart's `ExecuteNterpImpl..EndExecuteNterpImpl` (`-d in_asm -dfilter`; libart's load address from a `-strace` run, every run under `setarch -R`: with host ASLR qemu-user's guest mmaps move between runs; each filtered run straces too and must see the same address).
 //!    Control: `-Xint` (interpret-only: ART's switch interpreter, nterp.cc `CanRuntimeUseNterp`) translates no block there, so the probe responds to nterp use.
+//! 4. app odex: the host's dex2oat compiles the fixture's dex ahead as artd does, with `dalvik.vm.isa.<isa>.features` / `.variant` read from the property area the host build's own atl-property-service writes (cross built, run under qemu: the values atld's area holds).
+//!    The odex's header may claim only the row's isa (xtask isa_gate.rs), and `RvArt odex` under the model finds it mapped and prints the gate's sum from its code. Without the property dex2oat takes rv64gcv_zba_zbb_zbs: red (`--break no-isa-features` drops it).
 //! 3. jit: `RvArt loop` with `-Xusejit:true -verbose:jit` prints the same sum, and ART logged an Optimized compile of `RvArt.hot` (`Compiling method ... kind=Optimized`, `Compilation of ... took`, `JIT added (kind=Optimized)`) and no `Failed to compile`. The baseline code's hotness counter requests that compile: hot() makes a call CHA cannot resolve (RvArt.java `OPS`). A JIT that emits an extension the model lacks ends in SIGILL.
 //!
 //! Negative control, by hand: a build whose isa has an extension the model lacks must fail check 1 by SIGILL (proves the model lacks it).
-//! Limit: the property area comes from the build machine's atl-property-service (its abilist is the build machine's); no check here reads the abilist.
+//! Limit: the runtime's property area (checks 1-3) comes from the build machine's atl-property-service (its abilist is the build machine's); no check here reads the abilist.
 //! Needs: `cargo xtask native --host <host> --for rv-art`; this checkout's build-machine build (Java tools, boot jars); the `qemu-user` and `setarch` deps rows; the host row's sysroot.
 
 use std::collections::BTreeSet;
@@ -26,6 +28,8 @@ use xtask::user_qemu::UserQemu;
 use crate::{arches, verdict};
 
 const CMD: &str = "rv-art";
+/// The package of the area check 4 reads dex2oat's flags from.
+const PROPERTY_SERVICE: &str = "atl-property-service";
 const FIXTURE: &str = "xtask-harness/testdata/rv-art/java";
 const CLASS: &str = "RvArt";
 /// The fixture's hot method as ART's PrettyMethod names it (the `-verbose:jit` lines).
@@ -59,8 +63,8 @@ pub struct Args {
     /// The build-machine build holding the Java tools and boot jars (default: this checkout's build dir).
     #[arg(long)]
     java_out: Option<PathBuf>,
-    /// Deliberate break that must turn the gate red: `no-image` runs without the generated boot image.
-    #[arg(long, value_parser = ["no-image"])]
+    /// Deliberate break that must turn the gate red: `no-image` runs without the generated boot image, `no-isa-features` compiles the app without the property's ISA features.
+    #[arg(long, value_parser = ["no-image", "no-isa-features"])]
     r#break: Option<String>,
     /// QEMU `-cpu` strings run besides the derived baseline.
     #[arg(long = "model")]
@@ -170,7 +174,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     )?;
     // every check runs as the zygote does: from the host's own boot image
     art.use_boot_image(root, &out, &args.host)?;
-    if args.r#break.is_some() {
+    if args.r#break.as_deref() == Some("no-image") {
         std::fs::remove_dir_all(out.join(STAGE).join("framework"))?;
     }
     let work = out.join(CMD);
@@ -179,9 +183,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let nterp = nterp_range(&out.join("device/libart/libart.so"))?;
     let expected = format!("rv-art sum {}", expected_sum());
 
+    let (odex, claim_fails) = app_odex(root, &out, &art, &emulator, &row, &fixture, args)?;
     let mut models = vec![(format!("baseline {isa}"), emulator.cpu.clone())];
     models.extend(args.models.iter().map(|m| (m.clone(), m.clone())));
-    let mut fails = Vec::new();
+    let mut fails = claim_fails;
     for (label, cpu) in &models {
         println!("model {label}: -cpu {cpu}");
         let run = Runner {
@@ -228,6 +233,12 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 );
             }
         }
+        let odex_run = run.run(&[], &["-Xusejit:false"], &["odex", &REPS.to_string()])?;
+        check(
+            "app odex",
+            printed(&odex_run, &format!("rv-art odex {odex} mapped true"))
+                .and_then(|_| printed(&odex_run, &expected)),
+        );
         let jit = run.run(&[], &["-Xusejit:true", "-verbose:jit"], &loop_args)?;
         check(
             "jit",
@@ -245,6 +256,107 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Check 4's compile: the fixture's odex beside its dex, its claim judged against the row's isa; (the odex's file name, the claim's failures).
+fn app_odex(
+    root: &Path,
+    out: &Path,
+    art: &HostArt,
+    emulator: &UserQemu,
+    row: &arches::HostRow<'_>,
+    fixture: &JavaFixture,
+    args: &Args,
+) -> Result<(String, Vec<String>)> {
+    let (mut build, release) = xtask::cdylib::release_build(root, out, &[PROPERTY_SERVICE])?;
+    let status = build.status().context("running cargo build")?;
+    ensure!(
+        status.success(),
+        "building {PROPERTY_SERVICE} for {}",
+        row.name
+    );
+    let area = fixture.work.join("host-properties");
+    let made = emulator
+        .command(&release.join(PROPERTY_SERVICE), &art.lib_path)
+        .arg("--build-prop")
+        .arg(&art.build_prop)
+        .args(["--linear-tier", "dmabuf-heap", "--out"])
+        .arg(&area)
+        .output()
+        .context("running the host's atl-property-service")?;
+    ensure!(
+        made.status.success(),
+        "{PROPERTY_SERVICE} under qemu: {}: {}",
+        made.status,
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let props = atl_property_service::entries(&std::fs::read(&area)?)?;
+    let prop = |name: &str| {
+        let full = format!("dalvik.vm.isa.{}.{name}", row.arch_name);
+        props
+            .iter()
+            .find(|(n, v)| *n == full && !v.is_empty())
+            .map(|(_, v)| v.clone())
+    };
+    let dir = fixture.dex.parent().context("the dex has a dir")?;
+    let stem = fixture.dex.file_stem().context("the dex has a name")?;
+    let name = format!("{}.odex", stem.to_string_lossy());
+    let oat_dir = dir.join("oat").join(row.arch_name);
+    std::fs::create_dir_all(&oat_dir)?;
+    let odex = oat_dir.join(&name);
+    // a file left by an earlier run must not answer for this one
+    if odex.exists() {
+        std::fs::remove_file(&odex)?;
+    }
+    let mut cmd = art.app_dex2oat(out, emulator, &fixture.work.join("data"));
+    cmd.arg(format!("--instruction-set={}", row.arch_name));
+    // AOSP artd (AddCompilerConfigFlags): each flag only when its property is set
+    let features = match args.r#break.as_deref() {
+        Some("no-isa-features") => None,
+        _ => prop("features"),
+    };
+    if let Some(f) = &features {
+        cmd.arg(format!("--instruction-set-features={f}"));
+    }
+    if let Some(v) = prop("variant") {
+        cmd.arg(format!("--instruction-set-variant={v}"));
+    }
+    cmd.arg("--compiler-filter=speed")
+        .arg("--class-loader-context=PCL[]")
+        .arg(format!("--dex-file={}", fixture.dex.display()))
+        .arg(format!("--dex-location={}", fixture.dex.display()))
+        .arg(format!("--oat-file={}", odex.display()));
+    let done = cmd.output().context("running the host's dex2oat")?;
+    ensure!(
+        done.status.success() && odex.is_file(),
+        "dex2oat: {}: {}",
+        done.status,
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let judged = xtask::isa_gate::check_tree_file(
+        &name,
+        &name,
+        &std::fs::read(&odex)?,
+        &row.host,
+        &xtask::isa_tiers::load(root)?,
+    )?
+    .context("the odex is no riscv64 ELF")?;
+    let claim = judged.claim.context("the odex claims no ISA")?;
+    let shown = features.as_deref().unwrap_or("unset");
+    if judged.violations.is_empty() {
+        println!("app odex claim: PASS {claim} (features {shown})");
+    } else {
+        println!(
+            "app odex claim: FAIL {} (features {shown})",
+            judged.violations.join("; ")
+        );
+    }
+    let fails = judged
+        .violations
+        .into_iter()
+        .map(|v| format!("app odex: {v}"))
+        .collect();
+    Ok((name, fails))
 }
 
 /// Ok when `run` exited 0 and printed `line`; else why not (a signal named: SIGILL is the missing-extension answer).

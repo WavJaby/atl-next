@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// rv-art fixture (rv_art.rs): `hello` prints one line; `loop <reps>` runs hot() reps times and prints the sum the gate recomputes in Rust.
+// rv-art fixture (rv_art.rs): `hello` prints one line; `odex <reps>` also names the compiled file mapped, then runs as `loop <reps>`; `loop <reps>` runs hot() reps times and prints the sum the gate recomputes in Rust.
 // hot() uses what the riscv64 code paths specialise on Zba/Zbb: long[] indexing (sh3add), rotates, bitCount, min/max, so a JIT that emits an extension the CPU lacks dies by SIGILL.
 // OPS[i & 1].apply() alternates two receivers that CHA cannot resolve. Baseline code of hot() then counts hotness and keeps inline caches, so the JIT enqueues an Optimized recompile.
 // Without it the baseline compile is committed as Optimized and no Optimized compile is ever requested (optimizing_compiler.cc: !IsUsefulOptimizing).
@@ -40,10 +40,14 @@ public class RvArt {
 
     /** Whether ART runs from a boot image: its boot.oat is mapped (the .art is decompressed into anonymous memory). */
     private static boolean bootImageMapped() throws java.io.IOException {
+        return mapped("boot.oat");
+    }
+
+    private static boolean mapped(String name) throws java.io.IOException {
         try (java.io.BufferedReader maps =
                 new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"))) {
             for (String line; (line = maps.readLine()) != null; ) {
-                if (line.endsWith("/boot.oat")) return true;
+                if (line.endsWith("/" + name)) return true;
             }
         }
         return false;
@@ -57,6 +61,10 @@ public class RvArt {
         if (args[0].equals("hello")) {
             System.out.println("rv-art hello");
             return;
+        }
+        if (args[0].equals("odex")) {
+            System.out.println(
+                    "rv-art odex classes.odex mapped " + mapped("classes.odex"));
         }
         int reps = Integer.parseInt(args[1]);
         long r = 0;
