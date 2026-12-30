@@ -294,7 +294,47 @@ fn on_trap(trap: qemu::Trap) -> qemu::Answer {
             TABLE.store(table, Ordering::Relaxed);
             qemu::Answer::default()
         }
+        qemu::Trap::Bind { id, frame } => {
+            BIND_TRAPS.fetch_add(1, Ordering::Relaxed);
+            qemu::on_trap(qemu::Trap::Bind { id, frame })
+        }
         other => qemu::on_trap(other),
+    }
+}
+
+/// Binding and JNI traps the callback saw: a thunk with a typed entry makes none.
+static BIND_TRAPS: AtomicU64 = AtomicU64::new(0);
+
+/// `qg_table` entry of [`narrow_check`].
+const NARROW_ENTRY: usize = 16;
+
+extern "C" fn record_narrow(a: i32, b: i32, c: i32, d: i32, e: i32) {
+    record(vec![int(a), int(b), int(c), int(d), int(e)]);
+}
+
+/// Check w: a typed entry extends each narrow argument by its prototype, here five `int16_t`, read by a recorder as 32-bit (the fixture's registers carry other upper bits), and the call makes no trap.
+/// Expected: the low 16 bits of fixture.c `qg_narrow`'s words as two's complement.
+fn narrow_check(table: u64) -> Result<(), String> {
+    const I16: Class = Class::Int {
+        bits: 16,
+        signed: true,
+    };
+    let sig = Sig {
+        ret: Class::Void,
+        params: Some(&[I16; 5]),
+    };
+    let row = qemu::bind_result(record_narrow as *const () as usize, sig).ok_or("pool used up")?;
+    record(Vec::new());
+    let traps = BIND_TRAPS.load(Ordering::Relaxed);
+    qemu::call(entry(table, NARROW_ENTRY), &[row as u64]);
+    let seen = std::mem::take(&mut *SEEN.lock().expect("seen"));
+    let want = vec![int(-32768), int(-1), int(32767), int(1), int(-128)];
+    if seen != want {
+        return Err(format!("the host got {seen:x?}, want {want:x?}"));
+    }
+    match BIND_TRAPS.load(Ordering::Relaxed) - traps {
+        0 => Ok(()),
+        n => Err(format!("{n} binding traps: the typed route was not taken")),
     }
 }
 
@@ -536,6 +576,7 @@ fn main() -> ExitCode {
         };
     }
     let mut ok = checks(table);
+    ok &= check('w', narrow_check(table));
     match egl_gpa() {
         Ok(gpa) => {
             ok &= egl_checks(table, gpa);
