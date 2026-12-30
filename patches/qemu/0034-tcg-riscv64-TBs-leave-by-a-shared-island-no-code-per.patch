@@ -1,0 +1,1077 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Wed, 30 Dec 2026 10:52:05 +0800
+Subject: [PATCH] tcg/riscv64: TBs leave by a shared island, no code per exit
+
+Translated code is fetch bound on an in-order core, and two fifths of a
+TB ran only while its jumps were not linked.  An exit is now one insn,
+"jal tmp0, island": the return address names the TB and the exit, and
+the header has the guest pc of each jump.  The island, one per MiB of
+code so that a jal reaches it, returns to the main loop.  The allocator
+steps over it by the highwater mark.
+
+A goto_tb site keeps its two write-once insns.  A second far target with
+another low part has no stub to go through any more: such jumps wait in
+a list and are linked in one stop of all threads.
+
+A target without TCGCPUOps.synchronize_from_jmp gets no direct jumps on
+such a host.  Other hosts emit what they did.
+
+Upstream-Status: Pending
+Patch-Reason: code emission is inside the translator; no launcher or loader can change it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/cpu-exec-common.c      |   7 ++
+ accel/tcg/cpu-exec.c             |  62 ++++++++++++-
+ accel/tcg/internal-common.h      |   2 +
+ accel/tcg/tb-maint.c             |  90 +++++++++++++++++++
+ accel/tcg/translate-all.c        |   5 +-
+ include/accel/tcg/cpu-ops.h      |   9 ++
+ include/exec/tb-flush.h          |   8 ++
+ include/exec/translation-block.h |   2 +
+ include/tcg/tcg-op-common.h      |  12 +++
+ include/tcg/tcg.h                |  25 +++++-
+ linux-user/main.c                |   2 +
+ target/arm/cpu.c                 |  28 +++---
+ target/arm/internals.h           |   2 +
+ target/arm/tcg/cpu-v7m.c         |   1 +
+ target/arm/tcg/translate-a64.c   |  16 ++--
+ target/arm/tcg/translate.c       |  11 +--
+ tcg/region.c                     |  11 +++
+ tcg/riscv64/tcg-target.c.inc     | 145 +++++++++++++++++--------------
+ tcg/riscv64/tcg-target.h         |   5 +-
+ tcg/tcg-op.c                     |  16 ++++
+ tcg/tcg.c                        | 125 +++++++++++++-------------
+ 21 files changed, 426 insertions(+), 158 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec-common.c b/accel/tcg/cpu-exec-common.c
+index 4e5e69649aadb6bd6ce61eb9d20415bc5f92e9c1..2e1c5e39d1c7af14eff79e359792a90bdc1daab6 100644
+--- a/accel/tcg/cpu-exec-common.c
++++ b/accel/tcg/cpu-exec-common.c
+@@ -24,6 +24,8 @@
+ #include "qemu/plugin.h"
+ #include "qemu/main-loop.h"
+ #include "accel/tcg/cpu-loop.h"
++#include "accel/tcg/cpu-ops.h"
++#include "tcg/tcg.h"
+ #include "internal-common.h"
+ 
+ bool tcg_allowed;
+@@ -64,6 +66,11 @@ void tcg_update_cflags(CPUState *cpu)
+     } else if (qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN)) {
+         cflags |= CF_NO_GOTO_TB;
+     }
++#ifdef TCG_TARGET_EXIT_ISLAND
++    if (!cpu->cc->tcg_ops->synchronize_from_jmp) {
++        cflags |= CF_NO_GOTO_TB;
++    }
++#endif
+ 
+     cpu->tcg_cflags = cflags;
+ }
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index ced3dac8e761e1b1b8a7fbd6f9ccd663bdac80a2..fe5dd3ff569506285c07c80e89fed8cfd47b50a3 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -429,6 +429,41 @@ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
+     }
+ }
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++/*
++ * The TB left with @ret from tcg_qemu_tb_exec, and by which exit.  A TB stays
++ * in the tree until a flush, so an invalidated one is found as well.
++ */
++static TranslationBlock *tb_from_exit(CPUState *cpu, uintptr_t ret,
++                                      int *tb_exit)
++{
++    TranslationBlock *tb;
++
++    if (ret == 0) {
++        *tb_exit = 0;
++        return NULL;
++    }
++    tb = tcg_tb_lookup(ret - GETPC_ADJ);
++    g_assert(tb);
++
++    for (int n = 0; n <= TB_EXIT_IDXMAX; n++) {
++        uintptr_t jmp = (uintptr_t)tb->tc.ptr + tb->jmp_insn_offset[n];
++
++        if (tb->jmp_insn_offset[n] != TB_JMP_OFFSET_INVALID &&
++            TCG_EXIT_IS_JMP(ret - jmp)) {
++            if (!(tb_cflags(tb) & CF_PCREL)) {
++                cpu->cc->tcg_ops->synchronize_from_jmp(cpu, tb,
++                                                       tb->pc + tb->jmp_pc[n]);
++            }
++            *tb_exit = n;
++            return tb;
++        }
++    }
++    *tb_exit = TB_EXIT_REQUESTED;
++    return tb;
++}
++#endif
++
+ /* Execute a TB, and fix up the CPU state afterwards if necessary */
+ /*
+  * Disable CFI checks.
+@@ -454,6 +489,9 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
+     cpu->neg.can_do_io = true;
+     qemu_plugin_disable_mem_helpers(cpu);
++#ifdef TCG_TARGET_EXIT_ISLAND
++    last_tb = tb_from_exit(cpu, ret, tb_exit);
++#else
+     /*
+      * TODO: Delay swapping back to the read-write region of the TB
+      * until we actually need to modify the TB.  The read-only copy,
+@@ -464,6 +502,7 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+      */
+     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
+     *tb_exit = ret & TB_EXIT_MASK;
++#endif
+ 
+     trace_exec_tb_exit(last_tb, *tb_exit);
+ 
+@@ -630,7 +669,17 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+     tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
+ }
+ 
+-static inline void tb_add_jump(TranslationBlock *tb, int n,
++#ifdef TCG_TARGET_EXIT_ISLAND
++static bool tb_jmp_fits(TranslationBlock *tb, int n, TranslationBlock *tb_next)
++{
++    uintptr_t jmp_rx = (uintptr_t)tb->tc.ptr + tb->jmp_insn_offset[n];
++
++    return tb_target_jmp_fits(jmp_rx, jmp_rx - tcg_splitwx_diff,
++                              (uintptr_t)tb_next->tc.ptr);
++}
++#endif
++
++static inline void tb_add_jump(CPUState *cpu, TranslationBlock *tb, int n,
+                                TranslationBlock *tb_next)
+ {
+     uintptr_t old;
+@@ -662,7 +711,14 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     }
+ 
+     /* patch the native jump address */
+-    tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
++#ifdef TCG_TARGET_EXIT_ISLAND
++    if (!tb_jmp_fits(tb, n, tb_next)) {
++        queue_tb_relink(cpu, tb, n);
++    } else
++#endif
++    {
++        tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
++    }
+ 
+     /* add in TB jmp list */
+     tb->jmp_list_next[n] = tb_next->jmp_list_head;
+@@ -1020,7 +1076,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+ #endif
+             /* See if we can patch the calling TB. */
+             if (last_tb) {
+-                tb_add_jump(last_tb, tb_exit, tb);
++                tb_add_jump(cpu, last_tb, tb_exit, tb);
+             }
+ 
+             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
+diff --git a/accel/tcg/internal-common.h b/accel/tcg/internal-common.h
+index 853d1b51eebd00af282a6379a6c5d55fb7db40ea..dcd76b267bff020efcef1546e9c860cf1f1a13ad 100644
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -51,6 +51,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s);
+ void page_init(void);
+ void tb_htable_init(void);
+ void tb_reset_jump(TranslationBlock *tb, int n);
++/* Link jump @n of @tb, claimed for its jmp_dest, once no thread runs. */
++void queue_tb_relink(CPUState *cpu, TranslationBlock *tb, int n);
+ TranslationBlock *tb_link_page(TranslationBlock *tb);
+ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
+                                uintptr_t host_pc);
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 1fbc09ff39ce519affaa203fad67a7e2a7823f32..bcb27389bb106055ac0b509002cd8c7ff65c6c05 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -814,6 +814,92 @@ void queue_tb_flush(CPUState *cs)
+     }
+ }
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++/*
++ * Jumps whose new target does not fit what threads may still run of the old
++ * one (tb_target_jmp_fits).  Each is in the list of its jmp_dest like a linked
++ * one, but leaves by the island until no thread is in generated code.
++ */
++typedef struct TBRelink {
++    QSLIST_ENTRY(TBRelink) next;
++    TranslationBlock *tb;
++    int n;
++    unsigned tb_flush_count;
++} TBRelink;
++
++static QSLIST_HEAD(, TBRelink) tb_relinks = QSLIST_HEAD_INITIALIZER(tb_relinks);
++
++static uintptr_t tb_jmp_rw(const TranslationBlock *tb, int n)
++{
++    return (uintptr_t)tb->tc.ptr + tb->jmp_insn_offset[n] - tcg_splitwx_diff;
++}
++
++static void tb_relink(TranslationBlock *tb, int n)
++{
++    TranslationBlock *dest;
++    uintptr_t ptr;
++
++    tb_target_reset_jmp(tb_jmp_rw(tb, n), true);
++
++    /* A thread in a syscall may invalidate either TB meanwhile. */
++    ptr = qatomic_read(&tb->jmp_dest[n]);
++    dest = (TranslationBlock *)(ptr & ~1);
++    if (dest) {
++        qemu_spin_lock(&dest->jmp_lock);
++        if (ptr == qatomic_read(&tb->jmp_dest[n]) && !(ptr & 1)) {
++            tb_set_jmp_target(tb, n, (uintptr_t)dest->tc.ptr);
++        }
++        qemu_spin_unlock(&dest->jmp_lock);
++    }
++}
++
++#endif /* TCG_TARGET_EXIT_ISLAND */
++
++void tb_relink_queued(void)
++{
++#ifdef TCG_TARGET_EXIT_ISLAND
++    QSLIST_HEAD(, TBRelink) list;
++    TBRelink *r;
++
++    QSLIST_MOVE_ATOMIC(&list, &tb_relinks);
++    if (QSLIST_EMPTY(&list)) {
++        return;
++    }
++    qemu_thread_jit_write();
++    while ((r = QSLIST_FIRST(&list))) {
++        QSLIST_REMOVE_HEAD(&list, next);
++        /* A flush in between has freed the TB. */
++        if (r->tb_flush_count == tb_ctx.tb_flush_count) {
++            tb_relink(r->tb, r->n);
++        }
++        g_free(r);
++    }
++    tb_target_flush_jmps(false);
++    qemu_thread_jit_execute();
++#endif
++}
++
++#ifdef TCG_TARGET_EXIT_ISLAND
++static void do_tb_relink(CPUState *cpu, run_on_cpu_data data)
++{
++    tb_relink_queued();
++}
++
++void queue_tb_relink(CPUState *cpu, TranslationBlock *tb, int n)
++{
++    TBRelink *r = g_new(TBRelink, 1);
++
++    r->tb = tb;
++    r->n = n;
++    r->tb_flush_count = qatomic_read(&tb_ctx.tb_flush_count);
++    QSLIST_INSERT_HEAD_ATOMIC(&tb_relinks, r, next);
++    /* The first one asks for the stop; @r lives, as this thread runs. */
++    if (QSLIST_NEXT(r, next) == NULL) {
++        async_safe_run_on_cpu(cpu, do_tb_relink, RUN_ON_CPU_NULL);
++    }
++}
++#endif
++
+ /* remove @orig from its @n_orig-th jump list; true if a jump was patched */
+ static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+ {
+@@ -879,8 +965,12 @@ static inline bool tb_remove_from_jmp_list(TranslationBlock *orig, int n_orig)
+  */
+ void tb_reset_jump(TranslationBlock *tb, int n)
+ {
++#ifdef TCG_TARGET_EXIT_ISLAND
++    tb_target_reset_jmp(tb_jmp_rw(tb, n), false);
++#else
+     uintptr_t addr = (uintptr_t)(tb->tc.ptr + tb->jmp_reset_offset[n]);
+     tb_set_jmp_target(tb, n, addr);
++#endif
+ }
+ 
+ /* remove any jumps to the TB; true if there were any */
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index cee884a9bdedbab7ee5d33fc25ff152c050b579e..f374401318581b293d01734246d74f03151d52f9 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -267,6 +267,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     int gen_code_size, search_size, max_insns;
+     int64_t ti;
+     void *host_pc;
++    bool overflow = false;
+ 
+     assert_memory_lock();
+     qemu_thread_jit_write();
+@@ -286,7 +287,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+ 
+  buffer_overflow:
+     assert_no_pages_locked();
+-    tb = tcg_tb_alloc(tcg_ctx);
++    tb = tcg_tb_alloc(tcg_ctx, overflow);
+     if (unlikely(!tb)) {
+         /*
+          * Flush must be done.  Always exit the cpu loop so that the
+@@ -339,6 +340,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+                           "code_gen_buffer overflow\n");
+             tb_unlock_pages(tb);
+             tcg_ctx->gen_tb = NULL;
++            overflow = true;
+             goto buffer_overflow;
+ 
+         case -2:
+@@ -392,6 +394,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     if (unlikely(search_size < 0)) {
+         trace_tb_gen_code_buffer_overflow("encode_search");
+         tb_unlock_pages(tb);
++        overflow = true;
+         goto buffer_overflow;
+     }
+     tb->tc.size = gen_code_size;
+diff --git a/include/accel/tcg/cpu-ops.h b/include/accel/tcg/cpu-ops.h
+index 4195a29e1e47e8d8ceccfbccf031c925f944b069..f8511b0e73b5452035bca705ec47755a23f3963f 100644
+--- a/include/accel/tcg/cpu-ops.h
++++ b/include/accel/tcg/cpu-ops.h
+@@ -83,6 +83,15 @@ struct TCGCPUOps {
+      * function to restore all the state, and register it here.
+      */
+     void (*synchronize_from_tb)(CPUState *cpu, const TranslationBlock *tb);
++    /**
++     * @synchronize_from_jmp: Store the pc that a direct jump of @tb leads to
++     *
++     * This is called when a TB was left by a jump that is not linked, on hosts
++     * with TCG_TARGET_EXIT_ISLAND and never for CF_PCREL.  Without it the
++     * target's TBs have no direct jumps there.
++     */
++    void (*synchronize_from_jmp)(CPUState *cpu, const TranslationBlock *tb,
++                                 vaddr pc);
+     /**
+      * @restore_state_to_opc: Synchronize state from INDEX_op_start_insn
+      *
+diff --git a/include/exec/tb-flush.h b/include/exec/tb-flush.h
+index af342879ef709dc31ba3dafbbf2cf76f65f89a88..d54d26f14ff03fb2163fd7bb8f21c963c38bafd9 100644
+--- a/include/exec/tb-flush.h
++++ b/include/exec/tb-flush.h
+@@ -35,6 +35,14 @@ void queue_tb_flush(CPUState *cs);
+ 
+ void tcg_flush_jmp_cache(CPUState *cs);
+ 
++/**
++ * tb_relink_queued() - link the jumps that wait until no thread runs
++ *
++ * Call from an exclusive context.  Before a fork as well: the child lacks the
++ * thread whose work queue has this.
++ */
++void tb_relink_queued(void);
++
+ /**
+  * tcg_flush_ret_stack() - forget the calls whose returns are predicted
+  * @cs: CPUState, the caller's own or one that does not run
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index f73da2cc9fc3e0329f6bf80ebe08d393b162f315..e1bf8f083630fba6b3164f4b266ebc801b341b70 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -134,6 +134,8 @@ struct TranslationBlock {
+     bool ret_landing;
+     /* Bytes of search data, which ends where this header begins. */
+     uint32_t search_size;
++    /* TCG_TARGET_EXIT_ISLAND: guest pc of the jumps, less @pc; not CF_PCREL */
++    int32_t jmp_pc[2];
+     uintptr_t jmp_target_addr[2]; /* target address */
+ 
+     /*
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index 63788ccb5bd74b2025552418601909a2345a3400..029d674ac52025668026423ef4d1a86b00755dd5 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -105,6 +105,18 @@ void tcg_gen_exit_tb(const TranslationBlock *tb, unsigned idx);
+  */
+ void tcg_gen_goto_tb(unsigned idx);
+ 
++/**
++ * tcg_gen_goto_tb_pc() - goto_tb, whose exit may need no code of its own
++ * @idx: Direct jump slot index (0 or 1)
++ * @pc: Guest address of the jump's target
++ *
++ * Return true if this ends the path: while the jump is not linked, the main
++ * loop finds @idx and @pc by the host address of the exit, and has the target
++ * store @pc (TCGCPUOps.synchronize_from_jmp).  Otherwise the caller emits the
++ * store of the pc, unless CF_PCREL, and tcg_gen_exit_tb(tb, @idx).
++ */
++bool tcg_gen_goto_tb_pc(unsigned idx, vaddr pc);
++
+ /**
+  * tcg_gen_lookup_and_goto_ptr() - look up the current TB, jump to it if valid
+  * @addr: Guest address of the target TB
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 4496bed04195c044849a9e223c27894d53dac297..e0e7c0aa08049ecb3a4b8d7b002751e860eb12ed 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -673,7 +673,8 @@ static inline bool tcg_op_buf_full(void)
+ /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
+ QEMU_RET_ARG_NONNULL void *tcg_malloc_internal(TCGContext *s, int size);
+ QEMU_ARG_NONNULL void tcg_pool_reset(TCGContext *s);
+-QEMU_ARG_NONNULL TranslationBlock *tcg_tb_alloc(TCGContext *s);
++/* @overflow: the TB of the last call did not fit where it was. */
++QEMU_ARG_NONNULL TranslationBlock *tcg_tb_alloc(TCGContext *s, bool overflow);
+ 
+ void tcg_region_reset_all(void);
+ 
+@@ -765,6 +766,25 @@ void tb_target_set_jmp_target(const TranslationBlock *, int,
+ void tb_target_flush_jmps(bool this_thread_only);
+ #endif
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++/*
++ * Generated code returns 0 or the host address behind the insn it left by.
++ * Every segment of this size, counted from the start of a region, begins with
++ * TCG_TARGET_EXIT_ISLAND bytes of code through which its TBs leave.
++ */
++#define TCG_CODE_SEGMENT  (1 * MiB)
++/* What a goto_tb exit returns, less the address of its insn (jmp_insn_offset). */
++#define TCG_EXIT_IS_JMP(OFS)  ((OFS) == 4 || (OFS) == 8)
++
++/* The start of the segment that holds @rw. */
++const void *tcg_code_segment(const void *rw);
++
++/* Whether tb_target_set_jmp_target can link to @addr while threads run. */
++bool tb_target_jmp_fits(uintptr_t jmp_rx, uintptr_t jmp_rw, uintptr_t addr);
++/* Make the jump leave by the island; with no thread running, fit any target. */
++void tb_target_reset_jmp(uintptr_t jmp_rw, bool no_thread_runs);
++#endif
++
+ void tcg_set_frame(TCGContext *s, TCGReg reg, intptr_t start, intptr_t size);
+ 
+ #define TCG_CT_CONST      1  /* any constant of register size */
+@@ -1036,6 +1056,9 @@ static inline size_t tcg_current_code_size(TCGContext *s)
+  * back to calling the CPU's set_pc method with tb->pb if no
+  * synchronize_from_tb() method exists).
+  *
++ * With TCG_TARGET_EXIT_ISLAND the value is zero or a host code address, from
++ * which cpu_tb_exec finds the TB, the index and the guest PC.
++ *
+  * Note that TCG targets may use a different definition of tcg_qemu_tb_exec
+  * to this default (which just calls the prologue.code emitted by
+  * tcg_target_qemu_prologue()).
+diff --git a/linux-user/main.c b/linux-user/main.c
+index dc64747d19115d4c758c91455719c7fb26bff5b9..7dbda60741446da7f25fae85504a84db3bd14451 100644
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -42,6 +42,7 @@
+ #include "user/mmap-min-addr.h"
+ #include "user/page-protection.h"
+ #include "exec/gdbstub.h"
++#include "exec/tb-flush.h"
+ #include "gdbstub/user.h"
+ #include "accel/accel-ops.h"
+ #include "tcg/startup.h"
+@@ -143,6 +144,7 @@ unsigned long guest_stack_size = TARGET_DEFAULT_STACK_SIZE;
+ void fork_start(void)
+ {
+     start_exclusive();
++    tb_relink_queued();
+     clone_fork_start();
+     mmap_fork_start();
+     cpu_list_lock();
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 035541082b9841d43916213de26f686a5aae8b6f..08a5f4ea80517d2d173391ef0886e1f6341d038e 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -88,16 +88,23 @@ void arm_cpu_synchronize_from_tb(CPUState *cs,
+ {
+     /* The program counter is always up to date with CF_PCREL. */
+     if (!(tb_cflags(tb) & CF_PCREL)) {
+-        CPUARMState *env = cpu_env(cs);
+-        /*
+-         * It's OK to look at env for the current mode here, because it's
+-         * never possible for an AArch64 TB to chain to an AArch32 TB.
+-         */
+-        if (is_a64(env)) {
+-            env->pc = tb->pc;
+-        } else {
+-            env->regs[15] = tb->pc;
+-        }
++        arm_cpu_synchronize_from_jmp(cs, tb, tb->pc);
++    }
++}
++
++void arm_cpu_synchronize_from_jmp(CPUState *cs, const TranslationBlock *tb,
++                                  vaddr pc)
++{
++    CPUARMState *env = cpu_env(cs);
++
++    /*
++     * It's OK to look at env for the current mode here, because it's
++     * never possible for an AArch64 TB to chain to an AArch32 TB.
++     */
++    if (is_a64(env)) {
++        env->pc = pc;
++    } else {
++        env->regs[15] = pc;
+     }
+ }
+ 
+@@ -2635,6 +2642,7 @@ static const TCGCPUOps arm_tcg_ops = {
+     .translate_code = arm_translate_code,
+     .get_tb_cpu_state = arm_get_tb_cpu_state,
+     .synchronize_from_tb = arm_cpu_synchronize_from_tb,
++    .synchronize_from_jmp = arm_cpu_synchronize_from_jmp,
+     .debug_excp_handler = arm_debug_excp_handler,
+     .restore_state_to_opc = arm_restore_state_to_opc,
+     .mmu_index = arm_cpu_mmu_index,
+diff --git a/target/arm/internals.h b/target/arm/internals.h
+index 033d6d66da3a16b0f3d057104b4d4b5b11d84a02..70c47c02982bf7a0f7ccb0fdbec2d9aeae790eb2 100644
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -431,6 +431,8 @@ void arm_restore_state_to_opc(CPUState *cs,
+ #ifdef CONFIG_TCG
+ TCGTBCPUState arm_get_tb_cpu_state(CPUState *cs);
+ void arm_cpu_synchronize_from_tb(CPUState *cs, const TranslationBlock *tb);
++void arm_cpu_synchronize_from_jmp(CPUState *cs, const TranslationBlock *tb,
++                                  vaddr pc);
+ int arm_cpu_mmu_index(CPUState *cs, bool ifetch);
+ #endif /* CONFIG_TCG */
+ 
+diff --git a/target/arm/tcg/cpu-v7m.c b/target/arm/tcg/cpu-v7m.c
+index 3da2a2a5f7ea4e9970488813100a1a1ae563373c..a06f426cbfeb9703139213f6bb60dc17713e0a8c 100644
+--- a/target/arm/tcg/cpu-v7m.c
++++ b/target/arm/tcg/cpu-v7m.c
+@@ -291,6 +291,7 @@ static const TCGCPUOps arm_v7m_tcg_ops = {
+     .translate_code = arm_translate_code,
+     .get_tb_cpu_state = arm_get_tb_cpu_state,
+     .synchronize_from_tb = arm_cpu_synchronize_from_tb,
++    .synchronize_from_jmp = arm_cpu_synchronize_from_jmp,
+     .debug_excp_handler = arm_debug_excp_handler,
+     .restore_state_to_opc = arm_restore_state_to_opc,
+     .mmu_index = arm_cpu_mmu_index,
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 8c4a7aa890342088280c7c93152589be736bbe1c..816b4bcfca58e03761681c4180cf17d8a96e6d7f 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -567,12 +567,13 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+          */
+         if (tb_cflags(s->base.tb) & CF_PCREL) {
+             gen_a64_update_pc(s, diff);
+-            tcg_gen_goto_tb(tb_slot_idx);
+-        } else {
+-            tcg_gen_goto_tb(tb_slot_idx);
+-            gen_a64_update_pc(s, diff);
+         }
+-        tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
++        if (!tcg_gen_goto_tb_pc(tb_slot_idx, s->pc_curr + diff)) {
++            if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
++                gen_a64_update_pc(s, diff);
++            }
++            tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
++        }
+         s->base.is_jmp = DISAS_NORETURN;
+     } else {
+         gen_a64_update_pc(s, diff);
+@@ -612,8 +613,9 @@ static void gen_ret_landing(DisasContext *s)
+     if (s->ret_landing) {
+         gen_set_label(s->ret_landing);
+         s->ret_landing = NULL;
+-        tcg_gen_goto_tb(1);
+-        tcg_gen_exit_tb(s->base.tb, 1);
++        if (!tcg_gen_goto_tb_pc(1, s->base.pc_next)) {
++            tcg_gen_exit_tb(s->base.tb, 1);
++        }
+     }
+ }
+ 
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 62746a6a822b501a2fe5888715a2f197ce106b34..27b94bc7b0d8a9b90099612ebf07ae9550f3e59f 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -1347,12 +1347,13 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx, int64_t diff)
+          */
+         if (tb_cflags(s->base.tb) & CF_PCREL) {
+             gen_update_pc(s, diff);
+-            tcg_gen_goto_tb(tb_slot_idx);
+-        } else {
+-            tcg_gen_goto_tb(tb_slot_idx);
+-            gen_update_pc(s, diff);
+         }
+-        tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
++        if (!tcg_gen_goto_tb_pc(tb_slot_idx, s->pc_curr + diff)) {
++            if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
++                gen_update_pc(s, diff);
++            }
++            tcg_gen_exit_tb(s->base.tb, tb_slot_idx);
++        }
+     } else {
+         gen_update_pc(s, diff);
+         gen_goto_ptr();
+diff --git a/tcg/region.c b/tcg/region.c
+index e6a833e89d037f238c839ca0d1a0ef818be3262e..46eff7432d0d54d75f15186e9f69162f1678a89d 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -326,6 +326,17 @@ static void tcg_region_tree_reset_all(void)
+     tcg_region_tree_unlock_all();
+ }
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++const void *tcg_code_segment(const void *rw)
++{
++    size_t offset = rw - region.start_aligned;
++    size_t start = MIN(offset / region.stride, region.n - 1) * region.stride;
++
++    return region.start_aligned + start +
++           QEMU_ALIGN_DOWN(offset - start, TCG_CODE_SEGMENT);
++}
++#endif
++
+ static void tcg_region_bounds(size_t curr_region, void **pstart, void **pend)
+ {
+     void *start, *end;
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 66bb78f832332640f9c7f699b20580a01c83d19a..6fc614264ce15b0cb5fd62bf0672cb933e52b411 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -2665,14 +2665,35 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
+ 
+ static const tcg_insn_unit *tb_ret_addr;
+ 
++/*
++ * The exit island, one at the start of each code segment and so within reach
++ * of a jal from everywhere in it.  A TB leaves for the main loop by
++ * "jal tmp0, island": the return address names the exit (cpu_tb_exec).
++ * tmp0 is x9, which is no return address hint.
++ */
++static void tcg_out_exit_island(TCGContext *s)
++{
++    tcg_out_mov(s, TCG_TYPE_PTR, TCG_REG_A0, TCG_REG_TMP0);
++    tcg_out_call_int(s, tb_ret_addr, true);
++}
++
++/* The jal at @insn_rw that leaves by the island. */
++static uint32_t encode_exit(const void *insn_rw)
++{
++    return encode_j(OPC_JAL, TCG_REG_TMP0,
++                    tcg_code_segment(insn_rw) - insn_rw);
++}
++
+ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+ {
+     /* Reuse the zeroing that exists for goto_ptr.  */
+     if (a0 == 0) {
+         tcg_out_call_int(s, tcg_code_gen_epilogue, true);
+     } else {
+-        tcg_out_movi(s, TCG_TYPE_PTR, TCG_REG_A0, a0);
+-        tcg_out_call_int(s, tb_ret_addr, true);
++        /* The exits of goto_tb are its own insns. */
++        tcg_debug_assert((a0 & TB_EXIT_MASK) == TB_EXIT_REQUESTED);
++        init_setting_vtype(s);
++        tcg_out32(s, encode_exit(s->code_ptr));
+     }
+ }
+ 
+@@ -2680,65 +2701,38 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
+  * A goto_tb site is two insns, patched while other threads run them:
+  *
+  *     site[0]                 site[1]
+- *     jal   x0, target        (not reached)    target within +-1MB
++ *     jal   tmp0, island      jal  tmp0, island    not linked
++ *     jal   x0, target        (not reached)        target within +-1MB
+  *     auipc tmp0, hi          jalr x0, lo(tmp0)    target farther away
+- *     jal   x0, far           (not reached)    likewise, site[1] taken
+- *     jal   x0, reset         (not reached)    not linked
+- *
+- * and, with the unlinked path at the end of the TB:
+- *
+- *     far:   auipc+ld+jalr through tb->jmp_target_addr[]
+- *     reset: the ops between goto_tb and exit_tb
+  *
+  * Each insn is aligned, so fetching it is atomic (Ziccif), but a thread may
+  * run any old site[0] followed by any newer or older site[1]: it can be
+  * preempted between the two, and nothing orders the two fetches.  Therefore
+- * site[1] changes only once in the life of the TB.  It begins as
+- * "jal x0, reset" and becomes the jalr of the first far target.  An auipc
+- * is stored only together with the jalr of the same low part, so that
+- * whatever auipc has run, site[1] either leaves by the unlinked path, which
+- * is always correct, or completes the address that this auipc began.
+- * A later target with another low part goes through "far".
++ * site[1] changes only once while threads run: from the exit to the jalr of
++ * the first far target.  An auipc is stored only together with the jalr of
++ * the same low part, so that whatever auipc has run, site[1] either leaves
++ * by the island, which is always correct, or completes the address that this
++ * auipc began.  Both insns name the same exit, by site + 4 or site + 8.
++ * A later target with another low part does not fit (tb_target_jmp_fits):
++ * the site waits until no thread runs, for tb_target_reset_jmp of both.
+  */
+-#define TCG_TARGET_COLD_GOTO_TB  2
+-#define GOTO_TB_FAR_SIZE         12
+-
+ static void tcg_out_goto_tb(TCGContext *s, int which)
+ {
+-    tcg_insn_unit *site, *far;
+-    bool ok;
+-
+     /* The code before is not what runs before the code after. */
+     init_setting_vtype(s);
+ 
+-    if (!(which & TCG_TARGET_COLD_GOTO_TB)) {
+-        /* The patched slots are 4-byte aligned: one atomic store each. */
+-        if ((uintptr_t)s->code_ptr & 2) {
+-            tcg_out16(s, OPC_C_NOP);
+-        }
+-        set_jmp_insn_offset(s, which);
+-        tcg_out32(s, OPC_JAL);
+-        tcg_out32(s, OPC_JAL);
+-        return;
++    /* The patched slots are 4-byte aligned: one atomic store each. */
++    if ((uintptr_t)s->code_ptr & 2) {
++        tcg_out16(s, OPC_C_NOP);
+     }
+-    which &= ~TCG_TARGET_COLD_GOTO_TB;
+-
+-    far = s->code_ptr;
+-    tcg_out_ld(s, TCG_TYPE_PTR, TCG_REG_TMP0, TCG_REG_ZERO,
+-               get_jmp_target_addr(s, which));
+-    tcg_out32(s, encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, 0));
+-    tcg_debug_assert(tcg_ptr_byte_diff(s->code_ptr, far) == GOTO_TB_FAR_SIZE);
++    set_jmp_insn_offset(s, which);
+     set_jmp_reset_offset(s, which);
+-
+     /*
+-     * Both must be final before tcg_gen_code flushes the TB: the first
++     * Both are final before tcg_gen_code flushes the TB: the first
+      * tb_reset_jump stores the same insn again and does not flush.
+      */
+-    site = s->code_buf + s->gen_tb->jmp_insn_offset[which] / sizeof(*site);
+-    ok = reloc_jimm20(site, tcg_splitwx_to_rx(s->code_ptr));
+-    tcg_debug_assert(ok);
+-    ok = reloc_jimm20(site + INSN32_UNITS, tcg_splitwx_to_rx(s->code_ptr));
+-    tcg_debug_assert(ok);
++    tcg_out32(s, encode_exit(s->code_ptr));
++    tcg_out32(s, encode_exit(s->code_ptr));
+ }
+ 
+ static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
+@@ -2751,6 +2745,40 @@ static void tcg_out_goto_ptr(TCGContext *s, TCGReg a0)
+     tcg_out_opc_imm(s, OPC_JALR, TCG_REG_ZERO, a0, 0);
+ }
+ 
++/* The far form of the site at @jmp_rx for @addr: auipc, and the jalr's insn. */
++static uint32_t encode_far_jmp(uintptr_t jmp_rx, uintptr_t addr, uint32_t *jalr)
++{
++    intptr_t offset = addr - jmp_rx;
++    int32_t lo = sextract32(offset, 0, 12);
++
++    /* In reach by MAX_CODE_GEN_BUFFER_SIZE. */
++    *jalr = encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, lo);
++    return encode_u(OPC_AUIPC, TCG_REG_TMP0, offset - lo);
++}
++
++/* See tcg_out_goto_tb.  Calls for one site are serialized, here and below. */
++bool tb_target_jmp_fits(uintptr_t jmp_rx, uintptr_t jmp_rw, uintptr_t addr)
++{
++    uint32_t old = qatomic_read((uint32_t *)jmp_rw + 1);
++    uint32_t insn = OPC_JAL, jalr;
++
++    if (encode_jimm20(&insn, addr - jmp_rx) || (old & 0x7f) == OPC_JAL) {
++        return true;
++    }
++    encode_far_jmp(jmp_rx, addr, &jalr);
++    return old == jalr;
++}
++
++void tb_target_reset_jmp(uintptr_t jmp_rw, bool no_thread_runs)
++{
++    uint32_t *site = (uint32_t *)jmp_rw;
++
++    qatomic_set(&site[0], encode_exit(&site[0]));
++    if (no_thread_runs) {
++        qatomic_set(&site[1], encode_exit(&site[1]));
++    }
++}
++
+ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+                               uintptr_t jmp_rx, uintptr_t jmp_rw)
+ {
+@@ -2758,27 +2786,12 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+     uint32_t *site = (uint32_t *)jmp_rw;
+     uint32_t insn = OPC_JAL; /* rd = TCG_REG_ZERO */
+ 
+-    /* See tcg_out_goto_tb.  Calls for one site are serialized. */
+     if (!encode_jimm20(&insn, addr - jmp_rx)) {
+-        uint32_t old = qatomic_read(&site[1]);
+-        uint32_t jalr = 0;
+-        int32_t hi = 0, lo;
+-
+-        if (split_auipc_offset((tcg_insn_unit *)site, addr, &hi, &lo)) {
+-            jalr = encode_i(OPC_JALR, TCG_REG_ZERO, TCG_REG_TMP0, lo);
+-            if ((old & 0x7f) == OPC_JAL) {
+-                qatomic_set(&site[1], jalr);
+-                old = jalr;
+-            }
+-        }
+-        if (old == jalr) {
+-            insn = encode_u(OPC_AUIPC, TCG_REG_TMP0, hi);
+-        } else {
+-            uintptr_t far = (uintptr_t)tb->tc.ptr + tb->jmp_reset_offset[n]
+-                            - GOTO_TB_FAR_SIZE;
+-            bool ok = encode_jimm20(&insn, far - jmp_rx);
+-            tcg_debug_assert(ok);
+-        }
++        uint32_t jalr;
++
++        tcg_debug_assert(tb_target_jmp_fits(jmp_rx, jmp_rw, addr));
++        insn = encode_far_jmp(jmp_rx, addr, &jalr);
++        qatomic_set(&site[1], jalr);
+     }
+     qatomic_set(&site[0], insn);
+ }
+@@ -2789,7 +2802,7 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
+  * on every hart where the process runs, and before the process next runs on
+  * any other hart, so a thread that migrates is covered as well.
+  *
+- * Linking needs none.  Before, the site was "reset", and that remains
++ * Linking needs none.  Before, the site left by the island, and that remains
+  * correct code.  A hart that does fetch the new jump fetched it after the
+  * store, and the store came after the target TB was flushed on all harts:
+  * the hart has run FENCE.I since the target's code was written, so it
+diff --git a/tcg/riscv64/tcg-target.h b/tcg/riscv64/tcg-target.h
+index 01146c78bc2a2ecfe5d31eb6c682490d56c28769..82fa82176021f7e6cc913cb14f33980e3fc9fd0f 100644
+--- a/tcg/riscv64/tcg-target.h
++++ b/tcg/riscv64/tcg-target.h
+@@ -29,7 +29,10 @@
+ #define TCG_TARGET_NB_REGS 64
+ #define TCG_TARGET_DEFERRED_JMP_FLUSH 1
+ #define TCG_TARGET_RET_STACK 1
+-#define MAX_CODE_GEN_BUFFER_SIZE  ((size_t)-1)
++/* Bytes kept for the exit island at the start of each TCG_CODE_SEGMENT. */
++#define TCG_TARGET_EXIT_ISLAND 16
++/* auipc + jalr from any TB to any other: 2 KiB short of 2 GiB forward. */
++#define MAX_CODE_GEN_BUFFER_SIZE  (2 * GiB - 4 * KiB)
+ 
+ typedef enum {
+     TCG_REG_ZERO, TCG_REG_RA,  TCG_REG_SP,  TCG_REG_GP,
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index cbd5660124d0c06c1cf7cf6f18b60809de2dc73e..e40b7a407f937f6df29461e0d93ae027f4e6fa77 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -1883,6 +1883,22 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++bool tcg_gen_goto_tb_pc(unsigned idx, vaddr pc)
++{
++    tcg_gen_goto_tb(idx);
++#ifdef TCG_TARGET_EXIT_ISLAND
++    if (!(tcg_ctx->gen_tb->cflags & CF_PCREL)) {
++        int64_t diff = pc - tcg_ctx->gen_tb->pc;
++
++        tcg_debug_assert(diff == (int32_t)diff);
++        tcg_ctx->gen_tb->jmp_pc[idx] = diff;
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     tcg_gen_lookup_and_goto_ptr_via(gen_helper_lookup_tb_ptr);
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index 7430830abb4fffba861094628699b9fd68b43379..a0b1c8e32a4646ee6cd2c5647440f3decec70fe6 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/units.h"
+ 
+ /* Define to jump the ELF file used to communicate with GDB.  */
+ #undef DEBUG_JIT
+@@ -1895,14 +1896,51 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
+     tcg_region_init(tb_size, splitwx, max_threads);
+ }
+ 
++/*
++ * The code address for the next TB, at or behind @code, and in @end that of
++ * the first byte it may not use.
++ */
++static uint8_t *tcg_tb_code_start(TCGContext *s, uint8_t *code, uint8_t **end,
++                                  bool overflow)
++{
++#ifdef TCG_TARGET_EXIT_ISLAND
++    uint8_t *segment = (uint8_t *)tcg_code_segment(code);
++    uint8_t *next = segment + TCG_CODE_SEGMENT;
++
++    /* The highwater mark tells which of the two ends the TB ran into. */
++    if (code + TCG_HIGHWATER > next ||
++        (overflow && s->code_gen_highwater == next - TCG_HIGHWATER)) {
++        code = segment = next;
++        next += TCG_CODE_SEGMENT;
++    }
++    if (code + TCG_HIGHWATER > *end) {
++        return code;
++    }
++    if (code == segment) {
++        /*
++         * Flushed with the first TB behind it (that flush has no range).
++         * After a tb_flush this stores the bytes that are there.
++         */
++        s->code_ptr = (void *)code;
++        tcg_out_exit_island(s);
++        tcg_debug_assert((uint8_t *)s->code_ptr - code <=
++                         TCG_TARGET_EXIT_ISLAND);
++        perf_report_prologue(tcg_splitwx_to_rx(code), TCG_TARGET_EXIT_ISLAND);
++        code += TCG_TARGET_EXIT_ISLAND;
++    }
++    *end = MIN(*end, next);
++#endif
++    return code;
++}
++
+ /*
+  * Allocate TBs right before their corresponding translated code, making
+  * sure that TBs and code are on different cache lines.
+  */
+-TranslationBlock *tcg_tb_alloc(TCGContext *s)
++TranslationBlock *tcg_tb_alloc(TCGContext *s, bool overflow)
+ {
+     while (1) {
+-        uint8_t *code, *tb;
++        uint8_t *code, *tb, *end;
+ 
+         /*
+          * Note that code_gen_ptr can be NULL after vCPU hotplug.
+@@ -1913,8 +1951,10 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+             tb = (void *)ROUND_DOWN((uintptr_t)s->code_gen_tbdata
+                                     - sizeof(TranslationBlock),
+                                     __alignof__(TranslationBlock));
+-            if (code + TCG_HIGHWATER <= tb) {
+-                s->code_gen_highwater = tb - TCG_HIGHWATER;
++            end = tb;
++            code = tcg_tb_code_start(s, code, &end, overflow);
++            if (code + TCG_HIGHWATER <= end) {
++                s->code_gen_highwater = end - TCG_HIGHWATER;
+                 qatomic_set(&s->code_gen_tbdata, tb);
+                 qatomic_set(&s->code_gen_ptr, code);
+                 return (TranslationBlock *)tb;
+@@ -1923,6 +1963,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+         if (!tcg_region_alloc(s)) {
+             return NULL;
+         }
++        overflow = false;
+     }
+ }
+ 
+@@ -1935,6 +1976,11 @@ void tcg_prologue_init(void)
+     s->code_buf = s->code_gen_ptr;
+     s->data_gen_ptr = NULL;
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++    /* The first segment's island; it is written once the epilogue exists. */
++    s->code_ptr += TCG_TARGET_EXIT_ISLAND / sizeof(*s->code_ptr);
++#endif
++
+ #ifndef CONFIG_TCG_INTERPRETER
+     tcg_qemu_tb_exec = (tcg_prologue_fn *)tcg_splitwx_to_rx(s->code_ptr);
+ #endif
+@@ -1951,6 +1997,17 @@ void tcg_prologue_init(void)
+         tcg_debug_assert(result == 0);
+     }
+ 
++#ifdef TCG_TARGET_EXIT_ISLAND
++    {
++        tcg_insn_unit *end = s->code_ptr;
++
++        s->code_ptr = s->code_buf;
++        tcg_out_exit_island(s);
++        tcg_debug_assert(tcg_current_code_size(s) <= TCG_TARGET_EXIT_ISLAND);
++        s->code_ptr = end;
++    }
++#endif
++
+     prologue_size = tcg_current_code_size(s);
+     perf_report_prologue(s->code_gen_ptr, prologue_size);
+ 
+@@ -6729,62 +6786,6 @@ static void tcg_out_st_helper_args(TCGContext *s, const TCGLabelQemuLdst *ldst,
+     tcg_out_helper_load_common_args(s, ldst, parm, info, next_arg);
+ }
+ 
+-#ifdef TCG_TARGET_COLD_GOTO_TB
+-/*
+- * The unlinked path of a goto_tb, up to and including its exit_tb, runs only
+- * until the jump is linked.  Move it behind everything else in the TB, so
+- * that the linked path does not share cache lines with it.
+- *
+- * The path is a basic block of its own: goto_tb ends the previous one with
+- * all globals synced, and nothing else can enter it.  A second goto_tb op,
+- * with TCG_TARGET_COLD_GOTO_TB set in its argument, marks where it begins;
+- * the backend gets it for every goto_tb, whether or not the path has moved.
+- */
+-static void tcg_sink_goto_tb_exits(TCGContext *s)
+-{
+-    TCGOp *last = QTAILQ_LAST(&s->ops);
+-    TCGOp *op = QTAILQ_FIRST(&s->ops);
+-
+-    while (op) {
+-        TCGOp *end, *next, *cold;
+-        bool was_last = op == last;
+-
+-        if (op->opc != INDEX_op_goto_tb) {
+-            op = was_last ? NULL : QTAILQ_NEXT(op, link);
+-            continue;
+-        }
+-
+-        for (end = op; end != last; ) {
+-            end = QTAILQ_NEXT(end, link);
+-            if (end->opc == INDEX_op_exit_tb ||
+-                end->opc == INDEX_op_set_label ||
+-                end->opc == INDEX_op_insn_start) {
+-                break;
+-            }
+-        }
+-
+-        cold = tcg_op_insert_after(s, op, INDEX_op_goto_tb, 0, 1);
+-        cold->args[0] = op->args[0] | TCG_TARGET_COLD_GOTO_TB;
+-
+-        if (was_last || end == last) {
+-            /* Already the end of the TB. */
+-            break;
+-        }
+-        if (end->opc != INDEX_op_exit_tb) {
+-            op = end;
+-            continue;
+-        }
+-
+-        next = QTAILQ_NEXT(end, link);
+-        for (op = cold; op != next; op = cold) {
+-            cold = QTAILQ_NEXT(op, link);
+-            QTAILQ_REMOVE(&s->ops, op, link);
+-            QTAILQ_INSERT_TAIL(&s->ops, op, link);
+-        }
+-    }
+-}
+-#endif
+-
+ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+ {
+     int i, num_insns;
+@@ -6857,10 +6858,6 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
+         }
+     }
+ 
+-#ifdef TCG_TARGET_COLD_GOTO_TB
+-    tcg_sink_goto_tb_exits(s);
+-#endif
+-
+     /* Initialize goto_tb jump offsets. */
+     tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
