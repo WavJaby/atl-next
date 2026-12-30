@@ -169,6 +169,11 @@ fn software_rect(app: &str) -> Option<[i64; 4]> {
     v.try_into().ok()
 }
 
+/// The log before the covering rule's steps, whose page is one more sideband stream: what the survey's own sub-gates read.
+fn before_steps(app: &str) -> &str {
+    app.split(STEP).next().unwrap_or(app)
+}
+
 /// Sub-gate software-layer: the WebView under a software-layer ancestor (Angry Birds 2's account panel) is placed where the View is: some stream's placement `dst` is the fixture's rectangle.
 /// AOSP: its page shows at the View's place; on ATL nothing places the carrier's layer unless the provider does (RenderThread never sees a RenderNode under a software layer).
 fn software_layer_check(app: &str) -> Result<String, String> {
@@ -190,7 +195,7 @@ fn preload_check(app: &str) -> Result<String, String> {
         return Err(format!("no `{PRELOAD_LOADED}` line"));
     }
     let software = software_streams(app);
-    let mut streams: Vec<&str> = placements(app)
+    let mut streams: Vec<&str> = placements(before_steps(app))
         .into_iter()
         .map(|(s, _)| s)
         .filter(|s| !software.contains(s))
@@ -391,7 +396,7 @@ fn resize_check(app: &str) -> Result<String, String> {
             RESIZE.0
         ));
     }
-    let dst = last_placed(app).ok_or("no sideband placement line")?;
+    let dst = last_placed(before_steps(app)).ok_or("no sideband placement line")?;
     if dst != [0, 0, i64::from(w), i64::from(h)] {
         return Err(format!("last placement dst={dst:?}, window {w}x{h}"));
     }
@@ -711,6 +716,11 @@ mod tests {
             "x AtlWindow: wvo preload finished\ny atl-platform-ui: sideband [1, 6] placed dst=0,0,720,520 clip=0,0,720,520 alpha=1\n",
         );
         assert!(preload_check(&shown).is_err());
+        // the steps' page, a later stream, is not the preload's
+        let stepped = format!(
+            "{ok}x {STEP}full\ny atl-platform-ui: sideband [1, 8] placed dst=0,0,720,520 clip=0,0,720,520 alpha=1\n"
+        );
+        assert!(preload_check(&stepped).is_ok());
         let tapped = format!("{ok}x AtlWindow: wvo preload title ptap\n");
         assert!(preload_check(&tapped).is_err());
         let stale = ok.replace("dst=0,0,720,520", "dst=0,0,960,600");
