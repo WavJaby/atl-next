@@ -80,7 +80,9 @@ mod spike {
         pub const HC_NEST: usize = 58;
         pub const HC_SIG: usize = 59;
         pub const HC_COUNT: usize = 60;
-        pub const LEN: usize = 61;
+        pub const HC_BUSY: usize = 61;
+        pub const HC_SPIN: usize = 62;
+        pub const LEN: usize = 63;
     }
 
     /// What the host answers a CALL with during gate (a): any value the guest cannot produce itself.
@@ -386,6 +388,10 @@ mod spike {
     const HC_SIG: u64 = 3;
     /// `fx_hc_count`'s call, as its literal there.
     const HC_SHORT: u64 = 4;
+    /// The call of `fx_hc_busy` and `fx_hc_spin`: stays until the test has done what the round asks.
+    const HC_UNTIL: u64 = 5;
+    static HC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HC_DONE: AtomicU64 = AtomicU64::new(0);
     const HC_ANSWER: u64 = 100;
     /// A step of gate (H) that waits for the other thread or for QEMU; a protection missing shows as this.
     const HC_DEADLINE: Duration = Duration::from_secs(20);
@@ -411,6 +417,13 @@ mod spike {
             HC_SHORT => {
                 // long enough in the host that an exclusive section often starts while the CPU is not running
                 spin(Duration::from_micros(2));
+                HC_ANSWER
+            }
+            HC_UNTIL => {
+                let round = HC_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+                while HC_DONE.load(Ordering::SeqCst) < round {
+                    std::thread::yield_now();
+                }
                 HC_ANSWER
             }
             other => panic!("gate (H): CALL {other}"),
@@ -512,6 +525,86 @@ mod spike {
         })
     }
 
+    /// `f(args)` on a thread and CPU of its own stores each round's number to `at`, then CALLs `HC_UNTIL`; `during(i)` runs on this thread from the store on, and the CALL returns only after it: the CALL's leave is all that can answer what `during` waits for.
+    fn hc_rounds(
+        booted: &Booted,
+        (f, args): (u64, &[u64]),
+        at: &AtomicU64,
+        rounds: u64,
+        step: &'static str,
+        mut during: impl FnMut(u64),
+    ) -> Result<(), String> {
+        HC_CALLS.store(0, Ordering::SeqCst);
+        HC_DONE.store(0, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let t = s.spawn(move || {
+                GATE.with(|c| c.set('H'));
+                let cpu = booted.attach()?;
+                cpu.guest().call(f, args);
+                Ok::<_, String>(())
+            });
+            // once for all rounds: a thread spawned per round lets the guest reach its CALL before `during` starts
+            let done = hc_deadline(step);
+            for i in 1..=rounds {
+                while at.load(Ordering::SeqCst) < i && !t.is_finished() {
+                    std::hint::spin_loop();
+                }
+                during(i);
+                HC_DONE.store(i, Ordering::SeqCst);
+            }
+            drop(done);
+            t.join().unwrap_or_else(|_| Err("panicked".to_owned()))
+        })
+    }
+
+    /// The leave behind a CALL answers an exclusive section that counted the CPU, and a grace period that has waited long enough to ask its readers to report.
+    fn hc_leaves(
+        booted: &Booted,
+        [start_exclusive, end_exclusive, synchronize_rcu]: [unsafe extern "C" fn(); 3],
+    ) -> Result<(), String> {
+        let at = AtomicU64::new(0);
+        let addr = at.as_ptr() as u64;
+        // one cycle through 64 MiB, an 8 MiB step a load: no cache or prefetcher serves it
+        let mut chain = vec![0u64; 1 << 23];
+        let base = chain.as_ptr() as u64;
+        for (i, next) in chain.iter_mut().enumerate() {
+            *next = base + 8 * ((i as u64 + 1_048_583) % (1 << 23));
+        }
+        hc_rounds(
+            booted,
+            (w(t::HC_BUSY), &[addr, base, 200]),
+            &at,
+            200,
+            "an exclusive section that counted a CPU before its CALL",
+            // SAFETY: QEMU's own calls, outside cpu_exec on a thread with a CPU.
+            |_| unsafe {
+                start_exclusive();
+                end_exclusive();
+            },
+        )?;
+        at.store(0, Ordering::SeqCst);
+        let go = AtomicU64::new(0);
+        hc_rounds(
+            booted,
+            (w(t::HC_SPIN), &[addr, go.as_ptr() as u64, 3]),
+            &at,
+            3,
+            "a grace period that began while the guest spun",
+            |i| {
+                std::thread::scope(|s| {
+                    let go = &go;
+                    s.spawn(move || {
+                        // synchronize_rcu polls for 50 ms before it asks a reader to report
+                        std::thread::sleep(Duration::from_millis(150));
+                        go.store(i, Ordering::SeqCst);
+                    });
+                    // SAFETY: as above.
+                    unsafe { synchronize_rcu() };
+                });
+            },
+        )
+    }
+
     /// Gate (H), a CALL made from inside its translated block (QEMU helper `atl_svc`), which the block goes on behind:
     /// while the host blocks in it, another thread can stop all CPUs and wait out an RCU grace period; code it rewrites or flushes meanwhile is not returned into; a guest fault behind the svc is still the guest's after a nested guest call; a signal raised in it is handled before the next guest insn.
     fn gate_hc(booted: &Booted) -> Result<(), String> {
@@ -554,6 +647,7 @@ mod spike {
             return Err(format!("blocked call answered {r}, expected {HC_ANSWER}"));
         }
         hc_exclusive(booted, [start_exclusive, end_exclusive, synchronize_rcu])?;
+        hc_leaves(booted, [start_exclusive, end_exclusive, synchronize_rcu])?;
 
         // `svc #CALL; mov x0, #1; ret` in a page the host writes
         const CODE: [u32; 3] = [0xd40f_4201, 0xd280_0020, 0xd65f_03c0];

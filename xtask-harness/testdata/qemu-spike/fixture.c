@@ -471,6 +471,33 @@ __attribute__((noinline)) u64 fx_hc_count(volatile u64 *count, volatile uint32_t
     return 0;
 }
 
+// (H) each round stores its number and CALLs from the same block, behind 400 dependent loads of `chain` (each a cache miss: tens of us): a CPU the host stops as it sees the number is running, past the block's exit check, so the CALL's leave is what answers the host.
+__attribute__((noinline)) u64 fx_hc_busy(volatile u64 *at, u64 *chain, u64 rounds) {
+    for (u64 i = 1; i <= rounds; i++) {
+        register u64 x0 __asm__("x0") = 5;
+        __asm__ volatile("str %2, [%3]\n"
+                         ".rept 400\n"
+                         "ldr %1, [%1]\n"
+                         ".endr\n"
+                         "svc #0x7a10\n"
+                         : "+r"(x0), "+r"(chain)
+                         : "r"(i), "r"(at)
+                         : "memory");
+    }
+    return (u64)chain;
+}
+
+// (H) each round stores its number, spins in guest code until the host sets *go to it, then CALLs.
+__attribute__((noinline)) u64 fx_hc_spin(volatile u64 *at, volatile u64 *go, u64 rounds) {
+    for (u64 i = 1; i <= rounds; i++) {
+        *at = i;
+        while (*go < i) {
+        }
+        call_host(5);
+    }
+    return 0;
+}
+
 // (H) the block goes on behind the svc with a store to address 0: after a nested guest call in the host, the fault must still be the guest's (segv_handler reports D_MARK and skips it).
 __attribute__((noinline)) u64 fx_hc_nest(u64 what) {
     // an earlier gate leaves a handler of its own installed
@@ -554,8 +581,8 @@ static const u64 table[] = {
     (u64)fx_overflow, V_LONGJMP, V_ALT_SIZE, SS_ONSTACK, (u64)-EPERM, (u64)-ENOMEM,
     // 54..56: (w) fx_abort_catch, its answer when the guest handler ran, fx_abort
     (u64)fx_abort_catch, W_CAUGHT, (u64)fx_abort,
-    // 57..60: (H) fx_hc, fx_hc_nest, fx_hc_sig, fx_hc_count
-    (u64)fx_hc, (u64)fx_hc_nest, (u64)fx_hc_sig, (u64)fx_hc_count,
+    // 57..62: (H) fx_hc, fx_hc_nest, fx_hc_sig, fx_hc_count, fx_hc_busy, fx_hc_spin
+    (u64)fx_hc, (u64)fx_hc_nest, (u64)fx_hc_sig, (u64)fx_hc_count, (u64)fx_hc_busy, (u64)fx_hc_spin,
 };
 
 int main(void) {

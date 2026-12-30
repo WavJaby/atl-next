@@ -187,18 +187,26 @@ static void on_bus(int sig, siginfo_t *si, void *uc) {
     siglongjmp(env, 1);
 }
 
-// misaligned casal at `p`: 1 = done, 0 = SIGBUS
-static int try_cas(uint32_t *p, uint32_t cmp, uint32_t v) {
-    bus_pc = 0;
-    if (sigsetjmp(env, 1)) return 0;
-    register uint32_t c __asm__("w9") = cmp;
-    register uint32_t n __asm__("w10") = v;
-    register uint32_t *a __asm__("x11") = p;
-    __asm__ volatile(LSE "casal w9, w10, [x11]" : "+r"(c) : "r"(n), "r"(a) : "memory");
-    return c == cmp;
-}
+// the misaligned forms: `*at` gets the atomic's own address, for the fault's pc
+#define MIS(name, w, insn, ...)                                                \
+    static uint64_t name(void *p, uint64_t cmp, uint64_t v,                    \
+                         volatile uintptr_t *at) {                             \
+        uintptr_t pc;                                                          \
+        __asm__ volatile(LSE "adr %1, 1f\n"                                    \
+                         "str %1, [%4]\n"                                      \
+                         "1: " insn                                            \
+                         : "+r"(cmp), "=&r"(pc)                                \
+                         : "r"(v), "r"(p), "r"(at) : "memory");                \
+        return cmp;                                                            \
+    }
+MIS(mis_add32, "w", "ldaddal %w2, %w0, [%3]")
+MIS(mis_add64, "x", "ldaddal %x2, %x0, [%3]")
+MIS(mis_swp32, "w", "swpal %w2, %w0, [%3]")
+MIS(mis_swp64, "x", "swpal %x2, %x0, [%3]")
+MIS(mis_cas32, "w", "casal %w0, %w2, [%3]")
+MIS(mis_cas64, "x", "casal %x0, %x2, [%3]")
 
-// misaligned in a 16-byte unit: with FEAT_LSE2 it succeeds, without it is a SIGBUS at the instruction
+// misaligned in a 16-byte unit: with FEAT_LSE2 they succeed, without it each is a SIGBUS at the instruction
 static void misaligned(void) {
     static uint8_t buf[32] __attribute__((aligned(16)));
     struct sigaction sa;
@@ -207,17 +215,41 @@ static void misaligned(void) {
     sa.sa_flags = SA_SIGINFO;
     CHECK(!sigaction(SIGBUS, &sa, NULL), "sigaction");
     int lse2 = !!(getauxval(AT_HWCAP) & (1u << 25)); // HWCAP_USCAT
-    uint32_t *p = (uint32_t *)(buf + 1), got;
-    uint32_t before = 0x44332211u;
-    memcpy(p, &before, 4);
-    int ok = try_cas(p, before, 0x88776655u);
-    memcpy(&got, p, 4);
-    if (lse2) {
-        CHECK(ok && got == 0x88776655u && buf[0] == 0 && buf[5] == 0, "misaligned casal");
-    } else {
-        CHECK(!ok && got == before && bus_addr == (uintptr_t)p, "misaligned casal: SIGBUS");
-        // the handler's pc is the casal: the instruction word there says so
-        CHECK(bus_pc && (*(const uint32_t *)bus_pc & 0xffa07c00u) == 0x88a07c00u, "misaligned casal: pc");
+    // the old values have bit 31 (and 63) set, the new ones differ in every half
+    const uint64_t before = 0x8877665584332211ull, v = 0x1122334455667788ull;
+    static const struct {
+        const char *name;
+        uint64_t (*op)(void *, uint64_t, uint64_t, volatile uintptr_t *);
+        unsigned size;
+        int add;
+    } forms[] = {
+        {"misaligned ldaddal w", mis_add32, 4, 1}, {"misaligned ldaddal x", mis_add64, 8, 1},
+        {"misaligned swpal w", mis_swp32, 4, 0},   {"misaligned swpal x", mis_swp64, 8, 0},
+        {"misaligned casal w", mis_cas32, 4, 0},   {"misaligned casal x", mis_cas64, 8, 0},
+    };
+    for (unsigned i = 0; i < sizeof forms / sizeof forms[0]; i++) {
+        unsigned size = forms[i].size;
+        uint64_t mask = size == 8 ? ~0ull : 0xffffffffull;
+        uint64_t old = before & mask, want = (forms[i].add ? before + v : v) & mask;
+        uint64_t got = 0;
+        static volatile uint64_t read;
+        static volatile uintptr_t at;
+        uint8_t *p = buf + 1;
+        memset(buf, 0, sizeof buf);
+        memcpy(p, &old, size);
+        bus_pc = 0;
+        int done = 0;
+        if (!sigsetjmp(env, 1)) {
+            read = forms[i].op(p, old, v, &at);
+            done = 1;
+        }
+        memcpy(&got, p, size);
+        int outside = buf[0] != 0 || buf[1 + size] != 0;
+        if (lse2) {
+            CHECK(done && read == old && got == want && !outside, forms[i].name);
+        } else {
+            CHECK(!done && got == old && !outside && bus_addr == (uintptr_t)p && bus_pc == at, forms[i].name);
+        }
     }
 }
 
