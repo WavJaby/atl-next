@@ -118,19 +118,17 @@ impl Guest {
         self.set_reg(at + 8, 0);
     }
 
-    /// The engine ABI lanes of a CALL or binding trap whose integer argument registers are `args` (x0..x7): v0..v7 into `fp[0..8]`, the window's words at sp into `stack` (a word past the guest's mapped memory is 0).
+    /// The engine ABI lanes of a CALL or binding trap whose integer argument registers are `args` (x0..x7): v0..v7 into `fp`.
     #[cfg_attr(
         not(feature = "engine-so"),
         allow(dead_code, reason = "the C ABI's trap only")
     )]
     pub(crate) fn trap_lanes(&self, args: &[u64; 8]) -> AtlLanes {
-        let mut l = AtlLanes::default();
-        l.regs[..8].copy_from_slice(args);
-        for i in 0..8 {
-            l.fp[i] = self.v(i);
+        AtlLanes {
+            regs: *args,
+            fp: std::array::from_fn(|i| self.v(i)),
+            ret: [0; 2],
         }
-        l.stack = self.stack_window();
-        l
     }
 
     /// Writes a trap's answer beyond x0 (`fp[0]` into v0) and returns x0's (`ret[0]`), which the trap dispatch sets.

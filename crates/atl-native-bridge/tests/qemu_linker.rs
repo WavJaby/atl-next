@@ -202,18 +202,15 @@ fn on_trap(trap: qemu::Trap) -> qemu::Answer {
             }
             qemu::Answer::default()
         }
-        qemu::Trap::Bind { id, lanes } => {
-            TRAPS
-                .lock()
-                .expect("traps")
-                .push((id, std::array::from_fn(|i| lanes.regs[i])));
+        qemu::Trap::Bind { id, frame } => {
+            TRAPS.lock().expect("traps").push((id, frame.lanes.regs));
             match PLAN.get() {
                 Some(plan) if id == plan.ids[POST_INIT] => qemu::Answer::default(),
                 Some(plan) if id == plan.ids[CALL_GUEST] => qemu::Answer {
                     x0: CALL_GUEST_ANSWER,
                     ..qemu::Answer::default()
                 },
-                _ => qemu::on_trap(trap),
+                _ => qemu::on_trap(qemu::Trap::Bind { id, frame }),
             }
         }
         other => qemu::on_trap(other),

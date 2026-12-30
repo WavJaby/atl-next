@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use atl_engine_api::{AtlLanes, AtlStack, PROT_READ, PROT_WRITE};
+use atl_engine_api::{AtlLanes, AtlStack, LANE_STACK, PROT_READ, PROT_WRITE};
 use atl_native_bridge::engine::{self, Engine as _, qemu};
 
 /// fixture.c `qa_run`: x0..x7 = 0x101 + i.
@@ -50,8 +50,8 @@ const FORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// BOOT's payload: the address of the fixture's entry table (`qa_run`, `qa_sum`, `qa_edge`); identity, so the host reads it directly.
 static TABLE: AtomicU64 = AtomicU64::new(0);
-/// The lanes of the gate's last host call (checks x, v, k, e, g), as the host received them.
-static LAST: Mutex<Option<AtlLanes>> = Mutex::new(None);
+/// The lanes and stack window of the gate's last host call (checks x, v, k, e, g), as the host received them.
+static LAST: Mutex<Option<(AtlLanes, [u64; LANE_STACK])>> = Mutex::new(None);
 
 fn check(letter: char, result: Result<(), String>) -> bool {
     match result {
@@ -81,8 +81,8 @@ fn on_trap(trap: qemu::Trap) -> qemu::Answer {
             TABLE.store(table, Ordering::Relaxed);
             qemu::Answer::default()
         }
-        qemu::Trap::Call(lanes) => {
-            *LAST.lock().expect("last") = Some(lanes);
+        qemu::Trap::Call(frame) => {
+            *LAST.lock().expect("last") = Some((*frame.lanes, frame.stack.words()));
             qemu::Answer {
                 v0: ANSWER.to_bits(),
                 ..qemu::Answer::default()
@@ -127,7 +127,7 @@ fn two_pages() -> Result<usize, String> {
 /// Check d: `qa_sum` through `call_ex`, its ninth int and ninth double as stack arguments. The double result is the answer lane v0.
 fn check_sum(sum: u64) -> Result<(), String> {
     let mut lanes = AtlLanes::default();
-    lanes.regs[..8].copy_from_slice(&SUM_INTS[..8]);
+    lanes.regs.copy_from_slice(&SUM_INTS[..8]);
     for (v, d) in lanes.fp.iter_mut().zip(SUM_DOUBLES) {
         *v = d.to_bits();
     }
@@ -160,12 +160,12 @@ fn edge_window(edge: u64, base: usize) -> Result<(), String> {
     let mut lanes = AtlLanes::default();
     lanes.regs[0] = (base + PAGE - 16) as u64;
     qemu::call_ex(edge, &mut lanes, &[]);
-    let seen = LAST.lock().expect("last").take().unwrap_or_default().stack;
+    let (_, seen) = LAST.lock().expect("last").take().unwrap_or_default();
     same("stack words 0..2", [seen[0], seen[1]], [EDGE_S0, EDGE_S1])?;
     same(
         "stack words 2..16 past the readable page",
         seen[2..].to_vec(),
-        vec![0; atl_engine_api::LANE_STACK - 2],
+        vec![0; LANE_STACK - 2],
     )
 }
 
@@ -232,27 +232,20 @@ fn holds_pair(stack: AtlStack, pair: [u64; 2]) -> bool {
 /// Runs the checks in order against the fixture's entries. Returns true when every check passed.
 fn checks([run, sum, edge]: [u64; 3]) -> bool {
     let returned = qemu::call(run, &[]);
-    let lanes = LAST.lock().expect("last").take().unwrap_or_default();
+    let (lanes, window) = LAST.lock().expect("last").take().unwrap_or_default();
     let mut ok = true;
-    ok &= check(
-        'x',
-        same("x0..x7", lanes.regs[..8].to_vec(), X_EXPECT.to_vec()),
-    );
+    ok &= check('x', same("x0..x7", lanes.regs.to_vec(), X_EXPECT.to_vec()));
     ok &= check(
         'v',
         same(
             "v0..v7 bits",
-            lanes.fp[..8].to_vec(),
+            lanes.fp.to_vec(),
             V_EXPECT.map(f64::to_bits).to_vec(),
         ),
     );
     ok &= check(
         'k',
-        same(
-            "stack words 0..2",
-            [lanes.stack[0], lanes.stack[1]],
-            K_EXPECT,
-        ),
+        same("stack words 0..2", [window[0], window[1]], K_EXPECT),
     );
     ok &= check('r', same("qa_run returned", returned, ANSWER.to_bits()));
     ok &= check('d', check_sum(sum));

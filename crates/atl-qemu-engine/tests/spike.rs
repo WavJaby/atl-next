@@ -1871,7 +1871,7 @@ mod engine_so {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-        PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     /// The auxv pointer BOOT delivered (x0), written by the host trap on the boot helper.
@@ -1900,7 +1900,13 @@ mod engine_so {
     }
 
     /// The host's trap for CALL and BIND. Nothing but BOOT is expected in this probe, so it answers what `trap` answers: x0 = 0, v0 left as the guest had it (fp[0] in).
-    unsafe extern "C" fn trap_ex(ctx: *mut c_void, kind: u32, id: u32, lanes: *mut AtlLanes) {
+    unsafe extern "C" fn trap_ex(
+        ctx: *mut c_void,
+        kind: u32,
+        id: u32,
+        _: *mut AtlTrap,
+        lanes: *mut AtlLanes,
+    ) {
         // SAFETY: lanes is the engine's live AtlLanes for this call (the ABI).
         let lanes = unsafe { &mut *lanes };
         // SAFETY: the same trap as `trap`, with the first eight register lanes it reads.

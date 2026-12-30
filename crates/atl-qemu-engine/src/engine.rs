@@ -618,6 +618,18 @@ impl Guest {
         Self { env: env.cast() }
     }
 
+    /// The C ABI's name of this CPU's running trap (`atl_trap`): its CPU state.
+    #[cfg(feature = "engine-so")]
+    pub(crate) fn trap_token(&self) -> *mut atl_engine_api::AtlTrap {
+        self.env.cast()
+    }
+
+    /// The CPU behind a token [`Guest::trap_token`] made.
+    #[cfg(feature = "engine-so")]
+    pub(crate) fn from_trap_token(trap: *mut atl_engine_api::AtlTrap) -> Self {
+        Self { env: trap.cast() }
+    }
+
     fn reg(&self, offset: usize) -> u64 {
         // SAFETY: env is the live CPUArchState (hook contract); offset is a u64 field from its clang layout.
         unsafe { self.env.add(offset).cast::<u64>().read() }

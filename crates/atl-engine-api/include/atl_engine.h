@@ -12,12 +12,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ATL_ENGINE_ABI_MAJOR 5
+#define ATL_ENGINE_ABI_MAJOR 6
 #define ATL_ENGINE_ABI_MINOR 0
 
-/* Lanes per bank of atl_lanes: the widest guest convention's registers (arm r0..r15 / aarch64 x0..x15 cover every argument register), and a trap's stack window of 16 guest stack slots. */
-#define ATL_LANE_REGS 16
-#define ATL_LANE_FP 16
+/* Lanes per bank of atl_lanes: the argument registers of the widest guest convention (aarch64 x0..x7, v0..v7). A trap's stack window (stack_window) is 16 guest stack slots. */
+#define ATL_LANE_REGS 8
+#define ATL_LANE_FP 8
 #define ATL_LANE_STACK 16
 
 /* Page protection, QEMU's page flags (include/exec/page-protection.h). */
@@ -38,16 +38,15 @@ enum atl_trap_kind {
 
 typedef struct atl_engine_handle atl_engine_handle; /* opaque, one per process */
 typedef struct atl_cpu atl_cpu;       /* opaque, one per attached host thread */
+typedef struct atl_trap atl_trap;     /* opaque, one running CALL / BIND trap: valid until its trap_ex returns, on its thread */
 
 /* The lanes of a call or trap, guest-neutral: each bank holds one convention's slots in order, zero-extended to 64 bits, unused lanes 0. Which lanes a guest uses is its calling convention's, not the ABI's:
  * regs: the integer argument registers (aarch64 AAPCS64 x0..x7; arm AAPCS32 r0..r3).
  * fp: the low 64 bits of the fp argument registers (aarch64 v0..v7; arm softfp none: fp values travel in regs and stack); out, fp[0] is the fp result (aarch64 v0).
- * stack: a trap's stack window, the argument slots at the trapping code's sp, one guest stack slot per lane (aarch64 8 bytes, arm 4 bytes); a slot past the guest's mapped memory reads 0. Unused by call_ex, whose stack arguments have their own parameter.
  * ret: out, the integer result registers (aarch64 x0, x1; arm r0, r1: a 64-bit or softfp double result is the pair). The answer of a call or trap is ret and fp[0]. */
 typedef struct atl_lanes {
     uint64_t regs[ATL_LANE_REGS];
     uint64_t fp[ATL_LANE_FP];
-    uint64_t stack[ATL_LANE_STACK];
     uint64_t ret[2];
 } atl_lanes;
 
@@ -64,8 +63,8 @@ typedef struct atl_host {
     void *ctx;
     /* BOOT and REPORT. Called on the guest's thread, inside the trap; may call back into the engine (create published the handle before BOOT). */
     uint64_t (*trap)(void *ctx, uint32_t kind, uint32_t id, const uint64_t regs[8]);
-    /* CALL and BIND, the same contract with lanes; the answer is lanes->ret and lanes->fp[0]. */
-    void (*trap_ex)(void *ctx, uint32_t kind, uint32_t id, atl_lanes *lanes);
+    /* CALL and BIND, the same contract with lanes; the answer is lanes->ret and lanes->fp[0]. The host owns lanes until it returns (it may rewrite them). Stack arguments are not in lanes: the host asks stack_window(trap) for them. */
+    void (*trap_ex)(void *ctx, uint32_t kind, uint32_t id, atl_trap *trap, atl_lanes *lanes);
     /* 3.1: a guest fault the engine is about to hand to its guest delivery; info / ucontext are the kernel's siginfo_t * / ucontext_t *. Signal context, every signal blocked, possibly on a guest thread pointer: async-signal-safe, no TLS, must return. */
     void (*fault_report)(void *ctx, int sig, void *info, void *ucontext);
 } atl_host;
@@ -92,6 +91,8 @@ typedef struct atl_engine {
     int (*unmap_window)(atl_engine_handle *engine, uint64_t start, uint64_t len);
     /* 4.3: the host address of the guest pc that a guest fault on the calling thread interrupted, for the fault report's module line. Signal context, on the faulting thread, from inside the report: restores the guest CPU to the fault's host pc (QEMU's adjust_signal_pc and cpu_restore_state) and answers g2h(pc). 0 when the thread has no guest CPU or the host pc does not resolve to a guest pc. */
     uint64_t (*fault_pc)(atl_engine_handle *engine, void *ucontext);
+    /* The stack window of the running trap: ATL_LANE_STACK words, the argument slots at the trapping code's sp, one guest stack slot each (aarch64 8 bytes, arm 4 bytes, zero-extended); a slot past the guest's readable memory reads 0. */
+    void (*stack_window)(atl_engine_handle *engine, atl_trap *trap, uint64_t *out);
 } atl_engine;
 
 #endif /* ATL_ENGINE_H */
