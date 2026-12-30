@@ -17,7 +17,7 @@
 //! 9. fp2: scalar float operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patches `guarded f32 ... on the host FPU` and `inline float compare and conversions`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
 //! 10. tbinval: the guest program of `test qemu` (testdata/qemu/tbinval.c: translated code follows changes to the guest's pages; return stack cases) under the same `qemu-aarch64`, on the baseline model alone (the return stack has no V code; about a minute a model). The only gate with a host that has the return stack: on x86_64 the `ret-` cases prove the expected results alone.
 //!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
-//! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp of 16 bytes, for which this host stops all other threads, loses no plain 8- or 4-byte store into the same 16 bytes, waits for no thread asleep in a syscall, and ends when its store faults; on all cores, then with more threads than cores (QEMU patch `16-byte cmpxchg in place, others stopped`).
+//! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp and casp of 16 bytes, for which this host stops all other threads or, with `-atl-cas16-lock`, takes a lock (run both ways; the engine line is required with the flag and refused without it), lose no plain 8- or 4-byte store and no 8-byte atomic into the same 16 bytes, write nothing when the compare fails or the value stays, wait for no thread asleep in a syscall, and drop the stop or the lock when the access faults; on all cores, then with more threads than cores (QEMU patches `16-byte cmpxchg in place, others stopped` and `16-byte cmpxchg under a hashed lock`).
 //! 12. atomics (testdata/qemu/atomics.c, baseline): 4- and 8-byte atomics of several threads, translated inline (QEMU patch `inline 32- and 64-bit cmpxchg and fetch-and-op`); then `a64int` of `test qemu`.
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
@@ -58,6 +58,8 @@ const ATOMIC_INSNS: [&str; 7] = [
 ];
 /// Limit of one run of check 11, `timeout` seconds; its two phases take 3 s each.
 const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
+/// What the engine prints when `-atl-cas16-lock` is in effect.
+const CAS16_LOCK_LINE: &str = "atl-engine: cas16 lock";
 /// SIGILL: how a core without V answers the probe's vsetvli.
 const SIGILL: i32 = 4;
 
@@ -307,7 +309,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     qemu_a64int::run(root, &build, &guest, &work).map_err(|e| format!("{e:#}")),
                 );
             }
-            check("exclusive", run.exclusive(model, &engine, &exclusive)?);
+            check(
+                "exclusive",
+                run.exclusive(model, &engine, &exclusive, &work)?,
+            );
             check("guest-cpu", run.guest_cpu(model, &guest_cpu)?);
         }
         for (name, exe) in &units {
@@ -740,20 +745,40 @@ impl Runner {
         Ok(Ok("max and neoverse-n1, inline forms seen".to_owned()))
     }
 
+    /// Check 11: once as it is (the others are stopped), once with `-atl-cas16-lock`, each in its own work dir.
     fn exclusive(
         &self,
         model: &Model,
         engine: &Path,
         guest: &Path,
+        work: &Path,
     ) -> Result<Result<String, String>> {
-        // a missed wake-up shows as a hang
-        let mut cmd = Command::new("timeout");
-        cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
-        let inner = self.command(model, None);
-        cmd.arg(inner.get_program()).args(inner.get_args());
-        cmd.arg(engine).args(["-cpu", "cortex-a76"]).arg(guest);
-        let output = self.output(cmd, "the exclusive check")?;
-        Ok(exclusive_result(&output))
+        let mut details = Vec::new();
+        for (mode, lock) in [("stop", false), ("lock", true)] {
+            let dir = work.join(format!(
+                "exclusive-{mode}-{}",
+                model.cpu.replace([',', '='], "-")
+            ));
+            std::fs::create_dir_all(&dir)?;
+            // a missed wake-up or a lock never dropped shows as a hang
+            let mut cmd = Command::new("timeout");
+            cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
+            let inner = self.command(model, None);
+            cmd.arg(inner.get_program()).args(inner.get_args());
+            cmd.arg(engine);
+            if lock {
+                cmd.arg("-atl-cas16-lock");
+            }
+            cmd.args(["-cpu", "cortex-a76"])
+                .arg(guest)
+                .current_dir(&dir);
+            let output = self.output(cmd, "the exclusive check")?;
+            match exclusive_result(&output, lock) {
+                Ok(detail) => details.push(format!("{mode}: {detail}")),
+                Err(e) => return Ok(Err(format!("{mode}: {e}"))),
+            }
+        }
+        Ok(Ok(details.join("; ")))
     }
 
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
@@ -1007,7 +1032,17 @@ fn tbinval_result(output: &Output) -> Result<(), String> {
 }
 
 /// Check 11: the fixture judges itself; its phase lines hold the counts.
-fn exclusive_result(output: &Output) -> Result<String, String> {
+fn exclusive_result(output: &Output, lock: bool) -> Result<String, String> {
+    let engine_line = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .any(|l| l == CAS16_LOCK_LINE);
+    if engine_line != lock {
+        return Err(format!(
+            "{}: the engine line `{CAS16_LOCK_LINE}` {}",
+            output.status,
+            if lock { "is missing" } else { "is there" }
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = text.lines().collect();
     match lines.split_last() {
@@ -1261,6 +1296,21 @@ strrchr ok
         );
         // died before its first line
         assert!(engine_result(&out("", exit(0)), asm, true).is_err());
+    }
+
+    #[test]
+    fn exclusive_needs_the_engine_line_exactly_in_lock_mode() {
+        let run = |stderr: &str, ok: &str| {
+            let mut o = out(ok, ExitStatus::from_raw(0));
+            o.stderr = stderr.as_bytes().to_vec();
+            o
+        };
+        let line = "atl-engine: cas16 lock\n";
+        assert!(exclusive_result(&run(line, "exclusive: ok\n"), true).is_ok());
+        assert!(exclusive_result(&run("", "exclusive: ok\n"), false).is_ok());
+        assert!(exclusive_result(&run("", "exclusive: ok\n"), true).is_err());
+        assert!(exclusive_result(&run(line, "exclusive: ok\n"), false).is_err());
+        assert!(exclusive_result(&run(line, "exclusive: FAIL\n"), true).is_err());
     }
 
     #[test]

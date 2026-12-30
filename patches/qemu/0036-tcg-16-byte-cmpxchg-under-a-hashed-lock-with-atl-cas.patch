@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 31 Dec 2026 03:24:11 +0800
+Subject: [PATCH] tcg: 16-byte cmpxchg under a hashed lock with -atl-cas16-lock
+
+On a riscv64 host without a 16-byte atomic the helper takes one of 256
+mutexes, indexed by the line page offset, instead of stopping all other
+threads. Each half that changes is written by an 8-byte cmpxchg; a
+failed or same-value operation writes nothing and ORs zero into the line
+so that a read-only page still faults. cpu_exec_longjmp_cleanup drops
+the lock after a fault. The halves change one after the other: a plain
+or 8-byte atomic reader can see one new and one old.
+
+Upstream-Status: Inappropriate [weaker than the architecture, opt-in]
+Patch-Reason: only the helper can skip the stop; nothing outside QEMU reaches it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ accel/tcg/cpu-exec.c    |   3 +
+ accel/tcg/user-exec.c   | 131 +++++++++++++++++++++++++++++++++++++---
+ include/user/cpu_loop.h |   9 +++
+ linux-user/main.c       |   7 +++
+ 4 files changed, 142 insertions(+), 8 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index fe5dd3ff569506285c07c80e89fed8cfd47b50a3..ad8155f7884f95a71b43be1060766a6f8cc0255d 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -49,6 +49,8 @@
+ #include "internal-common.h"
+ #if !defined(CONFIG_USER_ONLY)
+ #include "accel/tcg/iommu.h"
++#else
++#include "user/cpu_loop.h"
+ #endif
+ 
+ /* -icount align implementation. */
+@@ -573,6 +575,7 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
+     if (have_mmap_lock()) {
+         mmap_unlock();
+     }
++    atl_cas16_release();
+ #else
+     /*
+      * For softmmu, a tlb_fill fault during translation will land here,
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index a06ee4f3735c680b86ee751a2fbbc90e013d5416..33b3dbb4a25cbe6cd1be96642ccc16a564c26855 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -1368,12 +1368,121 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+ 
+ #include "atomic_common.c.inc"
+ 
++/*
++ * ATL: the lock mode of the 16-byte cmpxchg (-atl-cas16-lock), for riscv64
++ * hosts without a 16-byte atomic. The lock this thread holds: a guest fault
++ * leaves the helper by longjmp, and cpu_exec_longjmp_cleanup drops it.
++ */
++static __thread pthread_mutex_t *atl_cas16_held;
++
++void atl_cas16_release(void)
++{
++    pthread_mutex_t *lock = atl_cas16_held;
++
++    if (lock) {
++        atl_cas16_held = NULL;
++        pthread_mutex_unlock(lock);
++    }
++}
++
++#if !HAVE_CMPXCHG128 && defined(__riscv) && __riscv_xlen == 64
++static bool atl_cas16_lock;
++
++void atl_cas16_enable(void)
++{
++    atl_cas16_lock = true;
++    fputs("atl-engine: cas16 lock\n", stderr);
++}
++
++typedef struct {
++    pthread_mutex_t mutex;
++} QEMU_ALIGNED(64) AtlCas16Lock;
++
++static AtlCas16Lock atl_cas16_locks[256] = {
++    [0 ... 255] = { PTHREAD_MUTEX_INITIALIZER }
++};
++
++/*
++ * Every write is a cmpxchg of one half from its expected value: no store of
++ * another thread is overwritten, inline atomics and plain stores included,
++ * and nothing is written when the compare fails or the value stays. The
++ * halves change one after the other, the first one first.
++ * The index is from page offset bits alone, so two mappings of a page share
++ * the lock. cmpv and newv are in memory order.
++ */
++static Int128 atl_cas16_locked(uint64_t *p, Int128 cmpv, Int128 newv)
++{
++    pthread_mutex_t *lock =
++        &atl_cas16_locks[((uintptr_t)p >> 4) & 255].mutex;
++    uint64_t c[2], n[2], o[2], seen;
++    bool wrote = false;
++    Int128 oldv;
++
++    memcpy(c, &cmpv, 16);
++    memcpy(n, &newv, 16);
++
++    /* as strong as the exclusive section, which this replaces */
++    smp_mb();
++    pthread_mutex_lock(lock);
++    atl_cas16_held = lock;
++    signal_barrier();
++
++    o[0] = qatomic_read(&p[0]);
++    o[1] = qatomic_read(&p[1]);
++    if (o[0] == c[0] && o[1] == c[1]) {
++        if (n[0] != c[0]) {
++            /* the first half changes: its cmpxchg decides the operation */
++            seen = qatomic_cmpxchg(&p[0], c[0], n[0]);
++            if (seen != c[0]) {
++                o[0] = seen;
++            } else {
++                wrote = true;
++                if (n[1] != c[1]) {
++                    qatomic_cmpxchg(&p[1], c[1], n[1]);
++                }
++            }
++        } else if (n[1] != c[1]) {
++            seen = qatomic_cmpxchg(&p[1], c[1], n[1]);
++            if (seen != c[1]) {
++                o[1] = seen;
++            } else {
++                wrote = true;
++            }
++        }
++    }
++    if (!wrote) {
++        /*
++         * A page without write permission faults all the same: OR with zero
++         * is a store that undoes no other. asm: a compiler may make a load
++         * of it.
++         */
++        asm volatile("amoor.d zero, zero, (%0)" : : "r"(p) : "memory");
++    }
++
++    signal_barrier();
++    atl_cas16_release();
++    smp_mb();
++
++    memcpy(&oldv, o, 16);
++    return oldv;
++}
++#else
++/* a host with a 16-byte atomic, or not riscv64: the switch has no effect */
++#define atl_cas16_lock false
++#define atl_cas16_locked(p, cmpv, newv) ((void)(p), int128_zero())
++
++void atl_cas16_enable(void)
++{
++}
++#endif
++
+ #if !HAVE_CMPXCHG128
+ /*
+  * The host has no 16-byte cmpxchg: compare and store with the other cpus
+  * stopped, as cpu_exec_step_atomic would, but without leaving the TB. Like
+  * there, memory is written back when the comparison fails, so a page without
+  * write permission faults either way.
++ * In lock mode (ATL) the other cpus keep running: atl_cas16_locked.
+  */
+ static Int128 exclusive_cmpxchgo(CPUArchState *env, vaddr addr, Int128 cmpv,
+                                  Int128 newv, MemOpIdx oi, bool bswap,
+@@ -1383,16 +1492,22 @@ static Int128 exclusive_cmpxchgo(CPUArchState *env, vaddr addr, Int128 cmpv,
+     uint64_t *haddr = atomic_mmu_lookup(cpu, addr, oi, 16, ra);
+     Int128 oldv, val;
+ 
+-    if (!start_exclusive_running()) {
++    if (atl_cas16_lock) {
++        oldv = atl_cas16_locked(haddr, bswap ? bswap128(cmpv) : cmpv,
++                                bswap ? bswap128(newv) : newv);
+         clear_helper_retaddr();
+-        cpu_loop_exit_atomic(cpu, ra);
++    } else {
++        if (!start_exclusive_running()) {
++            clear_helper_retaddr();
++            cpu_loop_exit_atomic(cpu, ra);
++        }
++        memcpy(&oldv, haddr, 16);
++        val = int128_eq(oldv, bswap ? bswap128(cmpv) : cmpv)
++              ? (bswap ? bswap128(newv) : newv) : oldv;
++        memcpy(haddr, &val, 16);
++        clear_helper_retaddr();
++        end_exclusive();
+     }
+-    memcpy(&oldv, haddr, 16);
+-    val = int128_eq(oldv, bswap ? bswap128(cmpv) : cmpv)
+-          ? (bswap ? bswap128(newv) : newv) : oldv;
+-    memcpy(haddr, &val, 16);
+-    clear_helper_retaddr();
+-    end_exclusive();
+ 
+     oldv = bswap ? bswap128(oldv) : oldv;
+     atomic_trace_rmw_post(env, addr, int128_getlo(oldv), int128_gethi(oldv),
+diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
+index e155d73a5129ed9dfc42f275fa0586f73c5cbc44..01fab34517aa0c6b5478d360c0e095b863a52dcf 100644
+--- a/include/user/cpu_loop.h
++++ b/include/user/cpu_loop.h
+@@ -111,6 +111,15 @@ G_NORETURN void cpu_loop_exit_sigbus(CPUState *cpu, vaddr addr,
+ 
+ void cpu_loop(CPUArchState *env);
+ 
++/*
++ * ATL: -atl-cas16-lock. A guest 16-byte cmpxchg on a riscv64 host without a
++ * 16-byte atomic takes a hashed lock in place of stopping the other cpus; no
++ * effect on other hosts. Set before the first guest code runs.
++ */
++void atl_cas16_enable(void);
++/* Drop the lock this thread's cmpxchg holds, if any: after a longjmp */
++void atl_cas16_release(void);
++
+ /*
+  * ATL P1: the embedder sees each svc before the syscall path.
+  * Return <0: not taken, the syscall runs; 0: handled, resume at env->pc
+diff --git a/linux-user/main.c b/linux-user/main.c
+index 7dbda60741446da7f25fae85504a84db3bd14451..3d3cc888acefda47f53575a430ce5545e31e7968 100644
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -412,6 +412,11 @@ static void handle_arg_rtsig_map(const char *arg)
+     rtsig_map = arg;
+ }
+ 
++static void handle_arg_atl_cas16_lock(const char *arg)
++{
++    atl_cas16_enable();
++}
++
+ static void handle_arg_one_insn_per_tb(const char *arg)
+ {
+     opt_one_insn_per_tb = true;
+@@ -511,6 +516,8 @@ static const struct qemu_argument arg_table[] = {
+      "range[,...]","filter logging based on address range"},
+     {"D",          "QEMU_LOG_FILENAME", true, handle_arg_log_filename,
+      "logfile",     "write logs to 'logfile' (default stderr)"},
++    {"atl-cas16-lock", "",           false, handle_arg_atl_cas16_lock,
++     "",           "16-byte cmpxchg takes a lock, the other cpus keep running"},
+     {"one-insn-per-tb",
+                    "QEMU_ONE_INSN_PER_TB",  false, handle_arg_one_insn_per_tb,
+      "",           "run with one guest instruction per emulated TB"},
