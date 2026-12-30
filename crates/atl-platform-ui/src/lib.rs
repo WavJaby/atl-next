@@ -19,6 +19,8 @@ mod proxy;
 mod web_engine;
 
 #[cfg(target_os = "linux")]
+pub use module::preload as preload_module;
+#[cfg(target_os = "linux")]
 pub use web_engine::{PlatformWebEngine, PlatformWebView, probe_web_engine};
 
 #[cfg(target_os = "linux")]
