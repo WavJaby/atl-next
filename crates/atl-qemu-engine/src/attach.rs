@@ -189,6 +189,13 @@ pub(crate) fn parallel(env: *mut u8) {
     }
 }
 
+/// Whether the calling thread has a guest CPU (`thread_cpu` set).
+#[cfg(feature = "engine-so")]
+pub(crate) fn on_guest_thread() -> bool {
+    // SAFETY: this thread's thread_cpu instance, a plain pointer word.
+    thread_cpu_slot().is_ok_and(|slot| !unsafe { slot.read() }.is_null())
+}
+
 /// A host thread's guest CPU, from [`crate::Booted::attach`]. Not `Send`: QEMU's per-thread state (`thread_cpu`, `tcg_ctx`, RCU) belongs to the attaching thread, which also detaches it on drop.
 pub struct Cpu {
     env: *mut u8,

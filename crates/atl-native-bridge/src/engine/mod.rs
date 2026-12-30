@@ -534,6 +534,15 @@ impl Active {
         }
     }
 
+    /// The host `fork` of a guest fork, inside the engine's fork bracket (QEMU: every guest CPU stopped, its locks held, the child left with this thread's CPU alone). Identity runs guest code natively: nothing to bracket.
+    pub(crate) fn around_fork(self, fork: impl FnOnce() -> i32) -> i32 {
+        match self {
+            #[cfg(atl_nb_identity)]
+            Active::Identity => fork(),
+            Active::Qemu(_) => qemu::fork::around(fork),
+        }
+    }
+
     /// [`Engine::end_call`] on this engine.
     ///
     /// # Safety
