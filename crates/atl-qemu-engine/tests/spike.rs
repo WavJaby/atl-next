@@ -10,7 +10,7 @@
 mod spike {
     use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Barrier, LazyLock, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -79,7 +79,8 @@ mod spike {
         pub const HC: usize = 57;
         pub const HC_NEST: usize = 58;
         pub const HC_SIG: usize = 59;
-        pub const LEN: usize = 60;
+        pub const HC_COUNT: usize = 60;
+        pub const LEN: usize = 61;
     }
 
     /// What the host answers a CALL with during gate (a): any value the guest cannot produce itself.
@@ -383,6 +384,8 @@ mod spike {
     const HC_BLOCK: u64 = 1;
     const HC_NEST: u64 = 2;
     const HC_SIG: u64 = 3;
+    /// `fx_hc_count`'s call, as its literal there.
+    const HC_SHORT: u64 = 4;
     const HC_ANSWER: u64 = 100;
     /// A step of gate (H) that waits for the other thread or for QEMU; a protection missing shows as this.
     const HC_DEADLINE: Duration = Duration::from_secs(20);
@@ -405,8 +408,33 @@ mod spike {
                 unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1) };
                 HC_ANSWER
             }
+            HC_SHORT => {
+                // long enough in the host that an exclusive section often starts while the CPU is not running
+                spin(Duration::from_micros(2));
+                HC_ANSWER
+            }
             other => panic!("gate (H): CALL {other}"),
         }
+    }
+
+    fn spin(time: Duration) {
+        let t = std::time::Instant::now();
+        while t.elapsed() < time {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Ends the process with `(H) FAIL hung: step` unless the returned sender is dropped in time.
+    fn hc_deadline(step: &'static str) -> std::sync::mpsc::Sender<()> {
+        let (done, watch) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if watch.recv_timeout(HC_DEADLINE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                println!("spike: (H) FAIL hung: {step}");
+                // SAFETY: the other threads hang for good; end the process.
+                unsafe { libc::_exit(1) };
+            }
+        });
+        done
     }
 
     /// `f(args)` on a thread and CPU of its own; while it is inside its blocking CALL, `during` runs on this thread.
@@ -422,22 +450,65 @@ mod spike {
                 let cpu = booted.attach()?;
                 Ok::<_, String>(cpu.guest().call(f, &[HC_BLOCK]))
             });
-            let (done, watch) = std::sync::mpsc::channel::<()>();
-            std::thread::spawn(move || {
-                if watch.recv_timeout(HC_DEADLINE)
-                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    println!("spike: (H) FAIL hung: {step}");
-                    // SAFETY: the other threads hang for good; end the process.
-                    unsafe { libc::_exit(1) };
-                }
-            });
+            let done = hc_deadline(step);
             HC_ENTERED.wait();
             during();
             HC_RELEASE.wait();
             let r = t.join().unwrap_or_else(|_| Err("panicked".to_owned()));
             drop(done);
             r
+        })
+    }
+
+    /// A thread loops short CALLs and counts in guest code behind each; inside each of many exclusive sections, one that also waits out a grace period, the count stands still.
+    fn hc_exclusive(
+        booted: &Booted,
+        [start_exclusive, end_exclusive, synchronize_rcu]: [unsafe extern "C" fn(); 3],
+    ) -> Result<(), String> {
+        let count = AtomicU64::new(0);
+        let stop = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                GATE.with(|c| c.set('H'));
+                let cpu = booted.attach()?;
+                cpu.guest().call(
+                    w(t::HC_COUNT),
+                    &[count.as_ptr() as u64, stop.as_ptr() as u64],
+                );
+                Ok::<_, String>(())
+            });
+            let done = hc_deadline("exclusive sections beside short calls");
+            while count.load(Ordering::SeqCst) == 0 && !t.is_finished() {
+                std::hint::spin_loop();
+            }
+            let mut moved = 0;
+            for _ in 0..2000 {
+                // let the calls run freely first: a CPU that a section kicked goes round cpu_loop, which waits by itself
+                let seen = count.load(Ordering::SeqCst);
+                while count.load(Ordering::SeqCst) < seen + 4 && !t.is_finished() {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: QEMU's own calls, outside cpu_exec on a thread with a CPU.
+                unsafe { start_exclusive() };
+                let before = count.load(Ordering::SeqCst);
+                spin(Duration::from_micros(200));
+                moved += u32::from(count.load(Ordering::SeqCst) != before);
+                // SAFETY: as above; no CPU runs, so none holds the RCU read lock for long.
+                unsafe {
+                    synchronize_rcu();
+                    end_exclusive();
+                }
+            }
+            stop.store(1, Ordering::SeqCst);
+            let r = t.join().unwrap_or_else(|_| Err("panicked".to_owned()));
+            drop(done);
+            r?;
+            if moved != 0 {
+                return Err(format!(
+                    "guest code ran inside {moved} of 2000 exclusive sections"
+                ));
+            }
+            Ok(())
         })
     }
 
@@ -482,6 +553,7 @@ mod spike {
         if r != HC_ANSWER {
             return Err(format!("blocked call answered {r}, expected {HC_ANSWER}"));
         }
+        hc_exclusive(booted, [start_exclusive, end_exclusive, synchronize_rcu])?;
 
         // `svc #CALL; mov x0, #1; ret` in a page the host writes
         const CODE: [u32; 3] = [0xd40f_4201, 0xd280_0020, 0xd65f_03c0];
