@@ -4317,6 +4317,13 @@ fn run(a: &Args) -> Result<ExitCode> {
         host_features.push(FEATURE_WIFI);
     }
     host_features.extend(accelerometer_feature(accelerometer));
+    // gralloc's udmabuf device: bound into the import probe when it opens, into gralloc only when its tier uses it
+    let udmabuf = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(UDMABUF_DEVICE)
+        .map(drop)
+        .map_err(|e| format!("{UDMABUF_DEVICE}: {e}"));
     // whether the apps' GPUs import a gralloc buffer, as the probe of the path that runs reports it (node::IMPORT_LINE): gralloc's allocator tier
     let mut imports = None;
     if let (Some((n, ..)), Some(probe)) = (&planned, &a.gpu_probe) {
@@ -4335,6 +4342,9 @@ fn run(a: &Args) -> Result<ExitCode> {
             )?;
             spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
             spawn.devices = devices;
+            if udmabuf.is_ok() {
+                spawn.devices.push(PathBuf::from(UDMABUF_DEVICE));
+            }
             // as arguments, not the probe's environment: it allocates its import buffer before setting them, as the allocator (without them) does
             for (k, v) in env {
                 let mut kv = k;
@@ -4519,16 +4529,10 @@ fn run(a: &Args) -> Result<ExitCode> {
         }
         app_env.push((node::VK_DRIVER_FILES.into(), value));
     }
-    // gralloc on the planned node, with its allocator tier: udmabuf only where no GPU of an app process imports its buffer and /dev/udmabuf opens (node::choose_allocator_tier); the device is bound only then
+    // gralloc on the planned node, with its allocator tier (node::choose_allocator_tier); the udmabuf device is bound only for a udmabuf tier
     let mut gralloc = None;
     let mut gpu = None;
     if let (Some(program), Some((n, source, modifiers, renderer))) = (&a.gralloc, planned) {
-        let udmabuf = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(UDMABUF_DEVICE)
-            .map(drop)
-            .map_err(|e| format!("{UDMABUF_DEVICE}: {e}"));
         let (want, why) = node::choose_allocator_tier(imports.as_ref(), udmabuf);
         let mut spawn = system_spawn(
             "gralloc",
@@ -4557,7 +4561,7 @@ fn run(a: &Args) -> Result<ExitCode> {
             spawn.args.push(arg.into());
         }
         spawn.devices = gpu::device_class(Path::new(&n)).context("gralloc's device nodes")?;
-        if want == AllocatorTier::Udmabuf {
+        if want != AllocatorTier::Gbm {
             spawn.devices.push(PathBuf::from(UDMABUF_DEVICE));
         }
         let mut p = broker

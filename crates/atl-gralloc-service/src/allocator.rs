@@ -58,11 +58,13 @@ pub struct Allocator {
     counters_logged: Mutex<LogKey>,
     /// Modifiers already named by a `gralloc: modifier ... first used` line.
     modifiers_seen: Mutex<Vec<u64>>,
+    /// (backed by udmabuf, usage) pairs already named by a `gralloc: buffer backing ...` line.
+    backings_seen: Mutex<Vec<(bool, u64)>>,
     pid: u32,
 }
 
-/// (modifier_invalid_linear, refused_no_modifier, alloc_linear != 0, alloc_modifier != 0, alloc_implicit != 0, alloc_udmabuf != 0)
-type LogKey = (u64, u64, bool, bool, bool, bool);
+/// (modifier_invalid_linear, refused_no_modifier, udmabuf_to_gbm, alloc_linear != 0, alloc_modifier != 0, alloc_implicit != 0, alloc_udmabuf != 0)
+type LogKey = (u64, u64, u64, bool, bool, bool, bool);
 
 impl Allocator {
     pub fn new(backend: Backend) -> Self {
@@ -70,8 +72,9 @@ impl Allocator {
             backend,
             counter: AtomicU32::new(1),
             refused_no_modifier: AtomicU64::new(0),
-            counters_logged: Mutex::new((0, 0, false, false, false, false)),
+            counters_logged: Mutex::new((0, 0, 0, false, false, false, false)),
             modifiers_seen: Mutex::new(Vec::new()),
+            backings_seen: Mutex::new(Vec::new()),
             pid: std::process::id(),
         };
         // the probe allocation may already have counted; the start line prints that value
@@ -97,6 +100,7 @@ impl Allocator {
         (
             load(&c.modifier_invalid_linear),
             load(&self.refused_no_modifier),
+            load(&c.udmabuf_to_gbm),
             load(&c.alloc_linear) != 0,
             load(&c.alloc_modifier) != 0,
             load(&c.alloc_implicit) != 0,
@@ -121,12 +125,13 @@ impl Allocator {
         let c = self.backend.counters();
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
-            "gralloc: counters modifier_invalid_linear={} alloc_linear={} alloc_modifier={} alloc_implicit={} alloc_udmabuf={} refused_no_modifier={}",
+            "gralloc: counters modifier_invalid_linear={} alloc_linear={} alloc_modifier={} alloc_implicit={} alloc_udmabuf={} udmabuf_to_gbm={} refused_no_modifier={}",
             load(&c.modifier_invalid_linear),
             load(&c.alloc_linear),
             load(&c.alloc_modifier),
             load(&c.alloc_implicit),
             load(&c.alloc_udmabuf),
+            load(&c.udmabuf_to_gbm),
             load(&self.refused_no_modifier),
         )
     }
@@ -162,6 +167,23 @@ impl Allocator {
                     d.name,
                     d.usage,
                     d.modifiers.len()
+                );
+            }
+        }
+        {
+            let mut seen = self.backings_seen.lock().unwrap_or_else(|p| p.into_inner());
+            let key = (dmabuf.udmabuf, d.usage);
+            if !seen.contains(&key) {
+                seen.push(key);
+                // one line per distinct backing and usage
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "gralloc: buffer backing {} first used ({}, {}x{}, usage {:#x})",
+                    if dmabuf.udmabuf { "udmabuf" } else { "gbm" },
+                    d.name,
+                    d.width,
+                    d.height,
+                    d.usage
                 );
             }
         }

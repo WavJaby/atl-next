@@ -2,7 +2,7 @@
 //! The graphics allocator HAL service (AIDL `android.hardware.graphics.allocator.IAllocator`, instance `default`) AOSP libui's Gralloc5 allocates through.
 //!
 //! - `policy`: the modifier set per usage, from atld's probe lists.
-//! - `backend`: the one allocation entry, two tiers: dma-bufs from the host's DRM device through GBM (LINEAR, or GBM's pick inside the set), on a thread of their own (GBM objects are not `Send`); or `udmabuf` buffers when atld asks for that tier.
+//! - `backend`: the one allocation entry, two backings: dma-bufs from the host's DRM device through GBM (LINEAR, or GBM's pick inside the set), on a thread of their own (GBM objects are not `Send`); and `udmabuf` for the CPU-read buffers or for all, by the tier atld asks for.
 //! - `udmabuf`: memfd-backed dma-bufs through `/dev/udmabuf` (cached system memory, LINEAR).
 //! - `prime`: the dma-buf export (DRM PRIME ioctl) and the GEM handle read out of GBM.
 //! - `allocator`: one allocation -- the dma-buf, the shared metadata page, the handle parameters.
