@@ -6,7 +6,7 @@
 use core::ffi::{c_char, c_int, c_void};
 
 /// Major version: a host refuses an engine with another major.
-pub const ABI_MAJOR: u32 = 6;
+pub const ABI_MAJOR: u32 = 7;
 /// Minor version: additions only, appended to a struct.
 pub const ABI_MINOR: u32 = 0;
 
@@ -16,6 +16,9 @@ pub const LANE_REGS: usize = 8;
 pub const LANE_FP: usize = 8;
 /// `ATL_LANE_STACK`: words of a trap's stack window ([`StackWindowFn`]).
 pub const LANE_STACK: usize = 16;
+
+/// `ATL_VREG_STRIDE`: bytes between two guest V registers as an [`EntryFn`] sees them.
+pub const VREG_STRIDE: usize = 16;
 
 /// `ATL_PROT_READ`.
 pub const PROT_READ: u32 = 0x1;
@@ -86,6 +89,23 @@ pub type TrapExFn = unsafe extern "C" fn(
     lanes: *mut AtlLanes,
 );
 
+/// `atl_entry_fn`: a binding call made from translated code. `x`: the guest's x registers, 8 bytes apart; `v`: its V registers, [`VREG_STRIDE`] apart (header).
+pub type EntryFn = unsafe extern "C" fn(x: *mut u64, v: *mut u64, target: usize);
+
+/// `atl_entry`: what the host answers for a thunk that needs no trap.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AtlEntry {
+    /// The typed call.
+    pub function: Option<EntryFn>,
+    /// The host function it calls.
+    pub target: usize,
+}
+
+/// `atl_host::entry`: 0 with `out` filled, nonzero to keep the trap. Asked at translation time (header).
+pub type EntryQueryFn =
+    unsafe extern "C" fn(ctx: *mut c_void, id: u32, out: *mut AtlEntry) -> c_int;
+
 /// `atl_host`: what the host hands the engine in `create`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -104,6 +124,8 @@ pub struct AtlHost {
     pub trap_ex: Option<TrapExFn>,
     /// 3.1: reports a guest fault before the engine's guest delivery (signal context; header).
     pub fault_report: Option<FaultReportFn>,
+    /// 7: the typed call of a binding thunk, asked at its translation.
+    pub entry: Option<EntryQueryFn>,
 }
 
 /// The fault-report callback of [`AtlHost`]: `info` / `ucontext` are the kernel's `siginfo_t *` / `ucontext_t *`. Signal context, async-signal-safe, must return (header).
@@ -316,8 +338,8 @@ mod tests {
     }
 
     #[test]
-    fn admits_a_full_6_0_engine() {
-        assert_eq!(check_engine_table(&full(6, 0)), Ok(()));
+    fn admits_a_full_7_0_engine() {
+        assert_eq!(check_engine_table(&full(7, 0)), Ok(()));
     }
 
     #[test]
@@ -330,15 +352,15 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_6_0_engine_without_fault_by_name() {
+    fn refuses_a_7_0_engine_without_fault_by_name() {
         let table = AtlEngine {
             fault: None,
-            ..full(6, 0)
+            ..full(7, 0)
         };
         assert_eq!(
             check_engine_table(&table),
             Err(format!(
-                "engine ABI 6.0 lacks [fault], host needs {}",
+                "engine ABI 7.0 lacks [fault], host needs {}",
                 host()
             ))
         );

@@ -5,7 +5,6 @@
 //! Immediates, aarch64 (imm16): Linux ignores the svc immediate and bionic uses `svc #0`, so nonzero values in the 0x7a1x range are ours, and so is any immediate with bit 15 ([`BIND`]: a binding thunk, id = the low 15 bits). The guest fixture (xtask-harness/testdata/qemu-spike/fixture.c) repeats them.
 //! Immediates, arm (Thumb imm8 / Arm imm24, patch 0005 reads the insn): the trap's low byte, 0x10..0x14, which fits the 8 bits of a Thumb svc. EABI Linux takes the syscall number from r7 in both modes and bionic writes `svc #0`; an Arm nonzero imm24 is an OABI number only in 0x900000..0x9fffff. Binding thunks are Arm-mode `svc #(BIND | id)`, bit 15 as on aarch64 (bridgegen arm.rs). Fixture: fixture_arm.c.
 
-use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 
 use crate::engine::{Guest, Trap, lib};
@@ -43,41 +42,29 @@ const HANDLED: c_int = 0;
 const LEAVE: c_int = 1;
 const NOT_OURS: c_int = -1;
 
-thread_local! {
-    /// CALL / BIND traps running on this thread (nested through guest calls from their callbacks).
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// [`end_call`] ran inside the innermost running trap: its return leaves the `cpu_loop` of the guest call it interrupted.
-    static END: Cell<bool> = const { Cell::new(false) };
-}
-
 /// ABI `end_call`: the innermost CALL / BIND trap running on this thread, when it returns, ends the guest call it interrupted with its answer (x0), instead of resuming the guest after the svc. False when no such trap runs.
 #[cfg_attr(
     not(feature = "engine-so"),
     allow(dead_code, reason = "the C ABI's end_call (lib.rs, engine-so)")
 )]
 pub(crate) fn end_call() -> bool {
-    if DEPTH.with(Cell::get) == 0 {
-        return false;
-    }
-    END.with(|e| e.set(true));
-    true
+    // SAFETY: reads and writes only this thread's trap word (linux-user/main.c).
+    unsafe { (lib().trap_end)() }
 }
 
 /// A CALL / BIND trap: the callback's answer in x0, then resume past the svc, or leave this `cpu_loop` when the callback asked [`end_call`]. An outer trap's pending request is kept aside while this one runs.
 fn host_trap(g: Guest, t: Trap) -> c_int {
-    let outer = END.with(|e| e.replace(false));
-    DEPTH.with(|d| d.set(d.get() + 1));
-    let r = (lib().on_trap)(g, t);
-    DEPTH.with(|d| d.set(d.get() - 1));
+    let lib = lib();
+    // SAFETY: this thread's trap word only; paired with the leave below on every path (a panic aborts in atl_svc_hook).
+    let outer = unsafe { (lib.trap_enter)() };
+    let r = (lib.on_trap)(g, t);
+    // SAFETY: as above.
+    let ended = unsafe { (lib.trap_leave)(outer) };
     // break `ret-reg` (gate a): the answer arrives corrupted
     #[cfg(atl_qe_ret_reg)]
     let r = r ^ 1;
     g.set_ret(r);
-    if END.with(|e| e.replace(outer)) {
-        LEAVE
-    } else {
-        HANDLED
-    }
+    if ended { LEAVE } else { HANDLED }
 }
 
 /// # Safety
@@ -125,6 +112,43 @@ fn dispatch(g: Guest, imm: u32) -> c_int {
         ),
         _ => syscall(&g),
     }
+}
+
+/// Read by QEMU's A64 translator for a binding thunk: the typed call the host answers for slot `imm` (ABI 7 `atl_host.entry`), false to keep the trap. Only the engine .so has a C host; the spike's bindings stay traps.
+///
+/// # Safety
+/// `function` and `target` are writable (the translator's locals).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atl_svc_entry(
+    imm: u32,
+    function: *mut *const c_void,
+    target: *mut u64,
+) -> bool {
+    if !is_bind(imm) {
+        return false;
+    }
+    // a panic must not unwind into QEMU's C frames
+    let found = std::panic::catch_unwind(|| typed_entry(imm & !BIND))
+        .unwrap_or_else(|_| std::process::abort());
+    let Some((f, t)) = found else {
+        return false;
+    };
+    // SAFETY: caller contract.
+    unsafe {
+        function.write(f);
+        target.write(t as u64);
+    }
+    true
+}
+
+#[cfg(feature = "engine-so")]
+fn typed_entry(id: u32) -> Option<(*const c_void, usize)> {
+    crate::capi::typed_entry(id)
+}
+
+#[cfg(not(feature = "engine-so"))]
+fn typed_entry(_id: u32) -> Option<(*const c_void, usize)> {
+    None
 }
 
 /// A plain guest syscall (any immediate that is not ours): the two QEMU linux-user cannot answer for an app's own process tree, ptrace and PR_SET_PTRACER (ptrace.rs). Everything else is QEMU's.

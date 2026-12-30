@@ -80,7 +80,8 @@ mod abi_check {
     use core::mem::{offset_of, size_of};
 
     use atl_engine_api::{
-        AtlEngine, AtlHost, AtlLanes, AtlStack, PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind,
+        AtlEngine, AtlEntry, AtlHost, AtlLanes, AtlStack, PROT_EXEC, PROT_READ, PROT_WRITE,
+        TrapKind,
     };
 
     use super::abi_layout as l;
@@ -104,6 +105,11 @@ mod abi_check {
     const _: () = assert!(offset_of!(AtlHost, trap_ex) as u64 == l::ATL_OFFSET_HOST_TRAP_EX);
     const _: () =
         assert!(offset_of!(AtlHost, fault_report) as u64 == l::ATL_OFFSET_HOST_FAULT_REPORT);
+    const _: () = assert!(offset_of!(AtlHost, entry) as u64 == l::ATL_OFFSET_HOST_ENTRY);
+    const _: () = assert!(size_of::<AtlEntry>() as u64 == l::ATL_SIZEOF_ENTRY);
+    const _: () = assert!(offset_of!(AtlEntry, function) as u64 == l::ATL_OFFSET_ENTRY_FN);
+    const _: () = assert!(offset_of!(AtlEntry, target) as u64 == l::ATL_OFFSET_ENTRY_TARGET);
+    const _: () = assert!(atl_engine_api::VREG_STRIDE as u64 == l::ATL_VALUE_VREG_STRIDE as u64);
     const _: () = assert!(size_of::<AtlLanes>() as u64 == l::ATL_SIZEOF_LANES);
     const _: () = assert!(atl_engine_api::LANE_REGS as u64 == l::ATL_VALUE_LANE_REGS as u64);
     const _: () = assert!(atl_engine_api::LANE_FP as u64 == l::ATL_VALUE_LANE_FP as u64);
@@ -145,13 +151,27 @@ mod capi {
     use std::sync::OnceLock;
 
     use atl_engine_api::{
-        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-        PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn, TrapFn, TrapKind,
+        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
+        AtlStack, EntryQueryFn, PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn, TrapFn, TrapKind,
     };
     use atl_engine_api::{AtlTrap, LANE_STACK};
 
     use crate::engine::{boot_env, guest_cpu, on_loader_thread, set_pages, start_linked};
     use crate::{Cpu, Guest, Trap, page};
+
+    /// The host's typed call for binding slot `id`, as (function, target): `atl_host.entry` (trap.rs `atl_svc_entry`).
+    pub(crate) fn typed_entry(id: u32) -> Option<(*const c_void, usize)> {
+        let host = HOST.get()?;
+        let mut out = AtlEntry {
+            function: None,
+            target: 0,
+        };
+        // SAFETY: host.entry and host.ctx are the host's, valid by the ABI (HostRef); out is a local it fills.
+        if unsafe { (host.entry)(host.ctx, id, &mut out) } != 0 {
+            return None;
+        }
+        Some((out.function? as *const c_void, out.target))
+    }
 
     /// The engine handle: this static's address, the only one there is.
     static ENGINE: u8 = 0;
@@ -162,6 +182,7 @@ mod capi {
         ctx: *mut c_void,
         trap: TrapFn,
         trap_ex: TrapExFn,
+        entry: EntryQueryFn,
     }
 
     // SAFETY: the ABI's contract: the host keeps ctx and trap valid until the process ends, and only reads this struct after create.
@@ -229,7 +250,8 @@ mod capi {
         {
             return -libc::EINVAL;
         }
-        let (Some(trap), Some(trap_ex), Some(fault_report)) = (h.trap, h.trap_ex, h.fault_report)
+        let (Some(trap), Some(trap_ex), Some(fault_report), Some(entry)) =
+            (h.trap, h.trap_ex, h.fault_report, h.entry)
         else {
             return -libc::EINVAL;
         };
@@ -248,6 +270,7 @@ mod capi {
                 ctx: h.ctx,
                 trap,
                 trap_ex,
+                entry,
             })
             .is_err()
         {

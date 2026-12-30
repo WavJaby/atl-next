@@ -10,19 +10,25 @@ translator calls atl_svc_hook from the block, with the CPU not running
 and no RCU read lock, and keeps the block unless code was flushed or
 invalidated, a kick or signal is pending, or the hook moved pc.
 
+For a binding thunk the translator also asks atl_svc_entry for a typed
+function, which reads the arguments from env itself (helper atl_call,
+same state change). The running-call depth and its "end the guest call"
+flag become one initial-exec word, atl_trap_word.
+
 Upstream-Status: Inappropriate [embedder seam]
 Patch-Reason: the svc exception path is fixed in trans_SVC and cpu_loop; an embedder cannot call from inside a block
 Signed-off-by: WavJaby <WavJaby@gmail.com>
 ---
 SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
- accel/tcg/tb-maint.c             |  6 ++++
- include/exec/tb-flush.h          |  8 +++++
- include/user/cpu_loop.h          | 13 ++++++++
- linux-user/aarch64/cpu_loop.c    | 31 +++++++++++-------
- target/arm/tcg/helper-a64-defs.h |  2 ++
- target/arm/tcg/helper-a64.c      | 55 ++++++++++++++++++++++++++++++++
- target/arm/tcg/translate-a64.c   | 14 ++++++++
- 7 files changed, 118 insertions(+), 11 deletions(-)
+ accel/tcg/tb-maint.c             |  6 +++
+ include/exec/tb-flush.h          |  8 +++
+ include/user/cpu_loop.h          | 48 +++++++++++++++++
+ linux-user/aarch64/cpu_loop.c    | 31 +++++++----
+ linux-user/main.c                | 21 ++++++++
+ target/arm/tcg/helper-a64-defs.h |  3 ++
+ target/arm/tcg/helper-a64.c      | 91 ++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-a64.c   | 22 ++++++++
+ 8 files changed, 219 insertions(+), 11 deletions(-)
 
 diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
 index ce6c6a26975ed5aa8b4ed074a04ac652103189d8..1fbc09ff39ce519affaa203fad67a7e2a7823f32 100644
@@ -59,10 +65,10 @@ index 479d5f18b103930ed7b7c7beb90e3c53917abd94..af342879ef709dc31ba3dafbbf2cf76f
 +
  #endif /* _TB_FLUSH_H_ */
 diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
-index 9680b88afa25847689f6eef576ef8cdcda0030ce..9b2afa48b8d09329d8fa19fea29b16caf59a7cc9 100644
+index 9680b88afa25847689f6eef576ef8cdcda0030ce..e155d73a5129ed9dfc42f275fa0586f73c5cbc44 100644
 --- a/include/user/cpu_loop.h
 +++ b/include/user/cpu_loop.h
-@@ -118,6 +118,19 @@ void cpu_loop(CPUArchState *env);
+@@ -118,6 +118,54 @@ void cpu_loop(CPUArchState *env);
   */
  int atl_svc_hook(CPUArchState *env, uint32_t imm);
  
@@ -78,6 +84,41 @@ index 9680b88afa25847689f6eef576ef8cdcda0030ce..9b2afa48b8d09329d8fa19fea29b16ca
 +
 +/* This thread is inside helper atl_svc's hook call */
 +extern __thread bool atl_in_svc;
++
++/*
++ * The typed call a binding thunk makes in place of atl_svc_hook() (A64). x: env->xregs; v: the low 64 bits of V0, one ARMVectorReg apart. Asked at translation time; false: no such call.
++ */
++typedef void (*atl_entry_fn)(uint64_t *x, uint64_t *v, uintptr_t target);
++bool atl_svc_entry(uint32_t imm, atl_entry_fn *fn, uint64_t *target);
++
++/*
++ * The embedder calls running on this thread (CALL / BIND traps and typed calls): depth, and ATL_TRAP_END = the innermost one, when it returns, ends the guest call it interrupted. One initial-exec word: no __tls_get_addr on either side.
++ */
++#define ATL_TRAP_END 0x80000000u
++extern __thread uint32_t atl_trap_word __attribute__((tls_model("initial-exec")));
++
++/* A call starts: answers the word to hand atl_trap_pop(); an outer call's pending end is kept aside */
++static inline uint32_t atl_trap_push(void)
++{
++    uint32_t outer = atl_trap_word;
++
++    atl_trap_word = (outer & ~ATL_TRAP_END) + 1;
++    return outer;
++}
++
++/* The call returned: true when atl_trap_end() ran inside it */
++static inline bool atl_trap_pop(uint32_t outer)
++{
++    bool ended = atl_trap_word & ATL_TRAP_END;
++
++    atl_trap_word = outer;
++    return ended;
++}
++
++/* The same two for the embedder, and its end request: false when no call runs */
++uint32_t atl_trap_enter(void);
++bool atl_trap_leave(uint32_t outer);
++bool atl_trap_end(void);
 +
  void target_exception_dump(CPUArchState *env, const char *fmt, int code);
  #define EXCP_DUMP(env, fmt, code) \
@@ -151,21 +192,54 @@ index f7465d6799bca330a1f27e803714640f8a516bb7..a15e86503316ba35d84649416ad3ceda
  }
  
  void init_main_thread(CPUState *cs, struct image_info *info)
+diff --git a/linux-user/main.c b/linux-user/main.c
+index dc64747d19115d4c758c91455719c7fb26bff5b9..99121f7e42875dfec349edc3dbfc7f6b1f77fbad 100644
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -184,6 +184,27 @@ void fork_end(pid_t pid)
+ 
+ __thread CPUState *thread_cpu;
+ 
++__thread uint32_t atl_trap_word __attribute__((tls_model("initial-exec")));
++
++uint32_t atl_trap_enter(void)
++{
++    return atl_trap_push();
++}
++
++bool atl_trap_leave(uint32_t outer)
++{
++    return atl_trap_pop(outer);
++}
++
++bool atl_trap_end(void)
++{
++    if (!(atl_trap_word & ~ATL_TRAP_END)) {
++        return false;
++    }
++    atl_trap_word |= ATL_TRAP_END;
++    return true;
++}
++
+ bool qemu_cpu_is_self(CPUState *cpu)
+ {
+     return thread_cpu == cpu;
 diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
-index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..2933480453622309d6c988276abacb45b9df471a 100644
+index aa08af2760cdb96feafbe496c8047bb6f74ce8fc..1367d7bf09ac94035550d58ef70c8e194266e2e4 100644
 --- a/target/arm/tcg/helper-a64-defs.h
 +++ b/target/arm/tcg/helper-a64-defs.h
-@@ -158,6 +158,8 @@ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
+@@ -158,6 +158,9 @@ DEF_HELPER_FLAGS_5(gvec_fscale_d, TCG_CALL_NO_RWG, void, ptr, ptr, ptr, fpst, i3
  
  #ifdef CONFIG_USER_ONLY
  DEF_HELPER_FLAGS_1(a64_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
 +/* user mode only */
 +DEF_HELPER_2(atl_svc, void, env, i32)
++DEF_HELPER_3(atl_call, void, env, ptr, i64)
  #else
  DEF_HELPER_2(exception_return, void, env, i64)
  #endif
 diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
-index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca0c7a90af 100644
+index 436c85d742b522947741f16063802d6e57514e82..0a94337198f764304aa489197f8f329db0c504d6 100644
 --- a/target/arm/tcg/helper-a64.c
 +++ b/target/arm/tcg/helper-a64.c
 @@ -50,6 +50,11 @@
@@ -180,7 +254,7 @@ index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca
  
  /* C2.4.7 Multiply and divide */
  /* special cases for 0 and LLONG_MIN are mandated by the standard */
-@@ -1810,3 +1815,53 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
+@@ -1810,3 +1815,89 @@ const void *HELPER(a64_lookup_tb_ptr)(CPUARMState *env)
      return helper_lookup_tb_ptr(env);
  }
  #endif
@@ -203,6 +277,12 @@ index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca
 +    return false;
 +}
 +
++bool __attribute__((weak)) atl_svc_entry(uint32_t imm, atl_entry_fn *fn,
++                                         uint64_t *target)
++{
++    return false;
++}
++
 +/*
 + * ATL: an embedder svc without leaving translated code. The hook may block for long, run guest code (a nested cpu_loop) and let
 + * other threads flush, so it runs as cpu_loop's SWI case does: CPU not
@@ -210,17 +290,19 @@ index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca
 + * for the loop: pc already points behind the svc, so leaving from here
 + * loses nothing. A host signal kicks the CPU (exit_request).
 + */
-+void HELPER(atl_svc)(CPUARMState *env, uint32_t imm)
++static inline void atl_svc_out(CPUState *cs)
 +{
-+    CPUState *cs = env_cpu(env);
-+    uint64_t next = env->pc;
-+    unsigned gen = tb_generation();
-+    int ret;
-+
 +    rcu_read_unlock();
 +    cpu_exec_end(cs);
 +    atl_in_svc = true;
-+    ret = atl_svc_hook(env, imm);
++}
++
++/* 'ret': atl_svc_hook's answer, 0 resume or 1 leave the loop */
++static inline void atl_svc_back(CPUARMState *env, uint64_t next,
++                                unsigned gen, int ret)
++{
++    CPUState *cs = env_cpu(env);
++
 +    atl_in_svc = false;
 +    cpu_exec_start(cs);
 +    rcu_read_lock();
@@ -233,9 +315,37 @@ index 436c85d742b522947741f16063802d6e57514e82..89441300ab0776012a08065eb3d924ca
 +    cs->exception_index = ret == 1 ? EXCP_ATL_LEAVE : EXCP_INTERRUPT;
 +    cpu_loop_exit(cs);
 +}
++
++void HELPER(atl_svc)(CPUARMState *env, uint32_t imm)
++{
++    uint64_t next = env->pc;
++    unsigned gen = tb_generation();
++    int ret;
++
++    atl_svc_out(env_cpu(env));
++    ret = atl_svc_hook(env, imm);
++    atl_svc_back(env, next, gen, ret);
++}
++
++/*
++ * The same state change around a typed call: the embedder's function reads its arguments from env, calls the host function and writes the result back.
++ */
++void HELPER(atl_call)(CPUARMState *env, void *fn, uint64_t target)
++{
++    uint64_t next = env->pc;
++    unsigned gen = tb_generation();
++    uint32_t outer;
++    bool ended;
++
++    atl_svc_out(env_cpu(env));
++    outer = atl_trap_push();
++    ((atl_entry_fn)fn)(env->xregs, &env->vfp.zregs[0].d[0], target);
++    ended = atl_trap_pop(outer);
++    atl_svc_back(env, next, gen, ended);
++}
 +#endif
 diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
-index bdd9c7830398fe06d2941554e39b93be30d4075d..8c4a7aa890342088280c7c93152589be736bbe1c 100644
+index bdd9c7830398fe06d2941554e39b93be30d4075d..0646865c03c7db858f2f5158ca05413b93d30fcb 100644
 --- a/target/arm/tcg/translate-a64.c
 +++ b/target/arm/tcg/translate-a64.c
 @@ -23,6 +23,9 @@
@@ -248,7 +358,7 @@ index bdd9c7830398fe06d2941554e39b93be30d4075d..8c4a7aa890342088280c7c93152589be
  #include "translate.h"
  #include "translate-a64.h"
  #include "tcg/tcg-op.h"
-@@ -3361,6 +3364,17 @@ static bool trans_SVC(DisasContext *s, arg_i *a)
+@@ -3361,6 +3364,25 @@ static bool trans_SVC(DisasContext *s, arg_i *a)
          gen_exception_insn_el(s, 0, EXCP_UDEF, syndrome, 2);
          return true;
      }
@@ -258,8 +368,16 @@ index bdd9c7830398fe06d2941554e39b93be30d4075d..8c4a7aa890342088280c7c93152589be
 +     * it. Single-step needs the exception.
 +     */
 +    if (!s->ss_active && atl_svc_direct(a->imm)) {
++        atl_entry_fn fn;
++        uint64_t target;
++
 +        gen_a64_update_pc(s, 4);
-+        gen_helper_atl_svc(tcg_env, tcg_constant_i32(a->imm));
++        if (atl_svc_entry(a->imm, &fn, &target)) {
++            gen_helper_atl_call(tcg_env, tcg_constant_ptr(fn),
++                                tcg_constant_i64(target));
++        } else {
++            gen_helper_atl_svc(tcg_env, tcg_constant_i32(a->imm));
++        }
 +        return true;
 +    }
 +#endif

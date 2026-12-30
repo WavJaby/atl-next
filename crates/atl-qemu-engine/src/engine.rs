@@ -44,6 +44,10 @@ pub(crate) type AdjustSignalPcFn = unsafe extern "C" fn(*mut usize, bool) -> c_i
 pub(crate) type SplitRefusedFn = unsafe extern "C" fn(*mut u8, *mut c_void, usize) -> bool;
 /// `int host_to_target_signal(int)` / `int target_to_host_signal(int)` (linux-user/signal.c): QEMU's signal number tables (the guest's rt signals sit above the host's glibc-reserved ones, SIGABRT has its own host number).
 pub(crate) type SignalMapFn = unsafe extern "C" fn(c_int) -> c_int;
+/// The running-trap word of the calling thread (include/user/cpu_loop.h, our patch): `uint32_t atl_trap_enter(void)`, `bool atl_trap_leave(uint32_t)`, `bool atl_trap_end(void)`.
+pub(crate) type TrapEnterFn = unsafe extern "C" fn() -> u32;
+pub(crate) type TrapLeaveFn = unsafe extern "C" fn(u32) -> bool;
+pub(crate) type TrapEndFn = unsafe extern "C" fn() -> bool;
 
 /// QEMU's user-mode page flags (include/exec/page-protection.h:12-16), the `set` argument of [`Guest::map_pages`].
 pub mod page {
@@ -97,6 +101,18 @@ pub(crate) struct Lib {
     pub(crate) target_to_host_signal: SignalMapFn,
     /// What a host-attached CPU needs from linux-user (attach.rs).
     pub(crate) thread: crate::attach::Api,
+    pub(crate) trap_enter: TrapEnterFn,
+    pub(crate) trap_leave: TrapLeaveFn,
+    /// Marks the innermost running trap of this thread ([`crate::trap::end_call`]); false when none runs.
+    #[cfg_attr(
+        not(feature = "engine-so"),
+        allow(
+            dead_code,
+            reason = "read by the C ABI's end_call only (lib.rs, engine-so)"
+        )
+    )]
+    pub(crate) trap_end: TrapEndFn,
+
     /// Handle of the QEMU library (the spike's, or this engine `.so`): `helper_retaddr` and `thread_cpu` are dlsym'd on it later.
     pub(crate) handle: usize,
     pub(crate) on_trap: OnTrap,
@@ -195,6 +211,9 @@ mod linked_syms {
         pub(super) fn tcg_split_refused();
         pub(super) fn host_to_target_signal();
         pub(super) fn target_to_host_signal();
+        pub(super) fn atl_trap_enter();
+        pub(super) fn atl_trap_leave();
+        pub(super) fn atl_trap_end();
         pub(super) static tcg_splitwx_diff: isize;
         pub(super) static guest_base: usize;
         pub(super) static guest_addr_max: usize;
@@ -233,6 +252,9 @@ fn linked(name: &[u8]) -> Option<*mut c_void> {
         b"tcg_split_refused" => s::tcg_split_refused as *const (),
         b"host_to_target_signal" => s::host_to_target_signal as *const (),
         b"target_to_host_signal" => s::target_to_host_signal as *const (),
+        b"atl_trap_enter" => s::atl_trap_enter as *const (),
+        b"atl_trap_leave" => s::atl_trap_leave as *const (),
+        b"atl_trap_end" => s::atl_trap_end as *const (),
         b"tcg_splitwx_diff" => return Some(&raw const s::tcg_splitwx_diff as *mut c_void),
         b"guest_base" => return Some(&raw const s::guest_base as *mut c_void),
         b"guest_addr_max" => return Some(&raw const s::guest_addr_max as *mut c_void),
@@ -500,6 +522,9 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
     let split_refused = sym(handle, c"tcg_split_refused")?;
     let host_to_target_signal = sym(handle, c"host_to_target_signal")?;
     let target_to_host_signal = sym(handle, c"target_to_host_signal")?;
+    let trap_enter = sym(handle, c"atl_trap_enter")?;
+    let trap_leave = sym(handle, c"atl_trap_leave")?;
+    let trap_end = sym(handle, c"atl_trap_end")?;
     let lib = Lib {
         // SAFETY: cpu_loop is `void cpu_loop(CPUArchState *)` (include/user/cpu_loop.h with P1).
         cpu_loop: unsafe { std::mem::transmute::<*mut c_void, CpuLoopFn>(cpu_loop) },
@@ -543,6 +568,12 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
         target_to_host_signal: unsafe {
             std::mem::transmute::<*mut c_void, SignalMapFn>(target_to_host_signal)
         },
+        // SAFETY: `uint32_t atl_trap_enter(void)` (linux-user/main.c, our patch).
+        trap_enter: unsafe { std::mem::transmute::<*mut c_void, TrapEnterFn>(trap_enter) },
+        // SAFETY: `bool atl_trap_leave(uint32_t)` (linux-user/main.c, our patch).
+        trap_leave: unsafe { std::mem::transmute::<*mut c_void, TrapLeaveFn>(trap_leave) },
+        // SAFETY: `bool atl_trap_end(void)` (linux-user/main.c, our patch).
+        trap_end: unsafe { std::mem::transmute::<*mut c_void, TrapEndFn>(trap_end) },
         thread: crate::attach::Api::resolve(handle)?,
         handle,
         on_trap,

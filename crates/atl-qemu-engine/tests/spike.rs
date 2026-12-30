@@ -1870,8 +1870,8 @@ mod engine_so {
     use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
     use atl_engine_api::{
-        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-        AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
+        AtlStack, AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     /// The auxv pointer BOOT delivered (x0), written by the host trap on the boot helper.
@@ -1920,6 +1920,11 @@ mod engine_so {
         _: *mut c_void,
         _: *mut c_void,
     ) {
+    }
+
+    /// No typed entry: every binding stays a trap.
+    unsafe extern "C" fn no_entry(_: *mut c_void, _: u32, _: *mut AtlEntry) -> std::ffi::c_int {
+        1
     }
 
     /// D9 at BOOT: `map_window` a page and `map` it again, then `attach` a CPU from a thread of its own, both inside the trap. Attach runs on another thread: a boot thread attaching itself would register its RCU state twice. That thread parks with its CPU, since a thread that exits while registered with RCU leaves a dangling registry node; gate (r) detaches its own.
@@ -2084,6 +2089,7 @@ mod engine_so {
             trap: Some(trap),
             trap_ex: Some(trap_ex),
             fault_report: Some(fault_report),
+            entry: Some(no_entry),
         };
         let create = table.create.ok_or("engine table has no create")?;
         // SAFETY: host, boot (NUL-terminated) and the handle out parameter (in the leaked probe) outlive the call; the ABI's create.

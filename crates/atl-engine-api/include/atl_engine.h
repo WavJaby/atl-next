@@ -12,8 +12,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ATL_ENGINE_ABI_MAJOR 6
+#define ATL_ENGINE_ABI_MAJOR 7
 #define ATL_ENGINE_ABI_MINOR 0
+
+/* Bytes between two of the guest's V registers as an entry sees them (atl_entry_fn): the low 64 bits of v<i> are at byte i * ATL_VREG_STRIDE. */
+#define ATL_VREG_STRIDE 16
 
 /* Lanes per bank of atl_lanes: the argument registers of the widest guest convention (aarch64 x0..x7, v0..v7). A trap's stack window (stack_window) is 16 guest stack slots. */
 #define ATL_LANE_REGS 8
@@ -58,6 +61,14 @@ typedef struct atl_stack {
     uint64_t len;
 } atl_stack;
 
+/* A binding call made from translated code (A64 guest). x: the guest's x0.., 8 bytes apart; v: its V registers, ATL_VREG_STRIDE apart. Reads its arguments there, calls `target`, and writes the result back (x[0]; or v0's low and high halves). Runs on the guest's thread as a trap does (end_call works; it may call back into the engine). */
+typedef void (*atl_entry_fn)(uint64_t *x, uint64_t *v, uintptr_t target);
+
+typedef struct atl_entry {
+    atl_entry_fn fn;
+    uintptr_t target;
+} atl_entry;
+
 typedef struct atl_host {
     uint32_t major, minor, size;
     void *ctx;
@@ -67,6 +78,8 @@ typedef struct atl_host {
     void (*trap_ex)(void *ctx, uint32_t kind, uint32_t id, atl_trap *trap, atl_lanes *lanes);
     /* 3.1: a guest fault the engine is about to hand to its guest delivery; info / ucontext are the kernel's siginfo_t * / ucontext_t *. Signal context, every signal blocked, possibly on a guest thread pointer: async-signal-safe, no TLS, must return. */
     void (*fault_report)(void *ctx, int sig, void *info, void *ucontext);
+    /* 7: asked while a binding thunk `id` is translated, on the translating thread. 0 with *out filled: the thunk calls out->fn(x, v, out->target) with no trap_ex, and the answer holds for the life of the process. Nonzero: the trap stays. */
+    int (*entry)(void *ctx, uint32_t id, atl_entry *out);
 } atl_host;
 
 typedef struct atl_engine {

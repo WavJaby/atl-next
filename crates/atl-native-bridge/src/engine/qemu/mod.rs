@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atl_engine_api::{
-    ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack, AtlTrap,
-    LANE_STACK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+    ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
+    AtlStack, AtlTrap, LANE_STACK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
 };
 
 use super::image::Image;
@@ -132,6 +132,7 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
         trap: Some(host_trap),
         trap_ex: Some(host_trap_ex),
         fault_report: Some(host_fault_report),
+        entry: Some(host_entry),
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: host and exe live for the call (the ABI); engine is an out parameter. create returns after BOOT answered.
@@ -193,6 +194,11 @@ unsafe extern "C" fn fault(
     };
     // SAFETY: the delivery's siginfo and ucontext, passed through as the ABI's fault takes them.
     unsafe { f(sig, info.cast(), uc) }
+}
+
+/// `atl_host.entry`: no binding has a typed call yet, so every thunk traps.
+unsafe extern "C" fn host_entry(_ctx: *mut c_void, _id: u32, _out: *mut AtlEntry) -> c_int {
+    1
 }
 
 /// The engine's host trap for BOOT and REPORT (`atl_host.trap`): decodes the kind, records BOOT's auxv, and calls the callback [`boot`] installed. Answers x0.

@@ -53,6 +53,8 @@ const ZREGS: usize = crate::layout::ATL_OFFSET_ZREGS as usize;
 const ZREG_SIZE: usize = crate::layout::ATL_SIZEOF_ZREG as usize;
 const ZREG_D: usize = crate::layout::ATL_OFFSET_ZREG_D as usize;
 const _: () = assert!(ZREGS + 32 * ZREG_SIZE <= Env::SIZE);
+// a typed entry (ABI 7) reads v<i> at byte i * ATL_VREG_STRIDE from zregs[0].d, and x<i> at 8 * i from xregs
+const _: () = assert!(ZREG_SIZE == atl_engine_api::VREG_STRIDE && ZREG_D == 0);
 /// One stack argument slot (AAPCS64).
 pub(super) type StackWord = u64;
 /// Bytes per stack word.

@@ -19,8 +19,8 @@ mod refused {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use atl_engine_api::{
-        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlHost, AtlLanes, AtlStack,
-        AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
+        AtlStack, AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     use super::decode::{Access, decode, self_check};
@@ -182,6 +182,10 @@ mod refused {
 
     unsafe extern "C" fn fault_report(_: *mut c_void, _: c_int, _: *mut c_void, _: *mut c_void) {}
 
+    unsafe extern "C" fn no_entry(_: *mut c_void, _: u32, _: *mut AtlEntry) -> c_int {
+        1
+    }
+
     fn env(name: &str) -> Result<CString, String> {
         let v = std::env::var(name).map_err(|_| format!("{name} unset"))?;
         CString::new(v).map_err(|e| e.to_string())
@@ -329,6 +333,7 @@ mod refused {
                 trap: Some(trap),
                 trap_ex: Some(trap_ex),
                 fault_report: Some(fault_report),
+                entry: Some(no_entry),
             };
             let mut engine = std::ptr::null_mut();
             // SAFETY: host, exe and engine outlive the call.

@@ -10,7 +10,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use atl_engine_api::{
-    ABI_MAJOR, ABI_MINOR, AtlEngine, AtlHost, AtlLanes, AtlTrap, check_engine_table,
+    ABI_MAJOR, ABI_MINOR, AtlEngine, AtlEntry, AtlHost, AtlLanes, AtlTrap, check_engine_table,
 };
 
 /// The probe raises no trap; a trap means the engine ran something else.
@@ -36,6 +36,11 @@ unsafe extern "C" fn no_trap_ex(
 
 /// The probe raises no guest fault worth a report: nothing to do.
 unsafe extern "C" fn no_fault_report(_: *mut c_void, _: c_int, _: *mut c_void, _: *mut c_void) {}
+
+/// No typed entry: every binding stays a trap.
+unsafe extern "C" fn no_entry(_: *mut c_void, _: u32, _: *mut AtlEntry) -> c_int {
+    1
+}
 
 fn run(isa: &str) -> Result<Infallible, String> {
     let library = atl_android_paths::engine_library(isa);
@@ -68,6 +73,7 @@ fn run(isa: &str) -> Result<Infallible, String> {
         trap: Some(no_trap),
         trap_ex: Some(no_trap_ex),
         fault_report: Some(no_fault_report),
+        entry: Some(no_entry),
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: host and probe live for the call (the ABI); engine is an out parameter. The probe's exit_group ends the process inside this call.
