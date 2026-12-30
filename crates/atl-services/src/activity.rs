@@ -609,6 +609,8 @@ enum KillReason {
     Bad { try_again: bool },
 }
 
+/// AMC DEFAULT_PROCESS_KILL_TIMEOUT_MS (ActivityManagerConstants.java:249, 10 s): how long a start waits for its killed predecessor before it is cancelled.
+const PROCESS_KILL_TIMEOUT_BASE_MS: u64 = 10_000;
 /// AMC DEFAULT_SERVICE_START_FOREGROUND_TIMEOUT_MS (ActivityManagerConstants.java:318, 30 s): a startForegroundService's service must call startForeground within it.
 const SERVICE_START_FOREGROUND_TIMEOUT_MS: u64 = 30_000;
 /// AMC DEFAULT_SERVICE_START_FOREGROUND_ANR_DELAY_MS (ActivityManagerConstants.java:320, 10 s): the ANR follows a startForeground timeout this long after its stop (AS :7640).
@@ -625,7 +627,9 @@ enum Timer {
     EmptyProcess(i64),
     /// a service's restart (service_records.rs `Restart.at`, ActiveServices.scheduleServiceRestartLocked's restarter): one per component, re-armed by each scheduled restart
     Restart((String, String)),
-    /// a process's start timeout (PROC_START_TIMEOUT_BASE_MS x the multiplier), by ProcessRecord.start_seq: a process still unattached when it fires failed to attach; the one place an unattached process ends
+    /// a deferred start's limit on its predecessor's death (PROCESS_KILL_TIMEOUT_BASE_MS x the multiplier), by the waiting record's start_seq
+    PredecessorKill(i64),
+    /// a process's start timeout (PROC_START_TIMEOUT_BASE_MS x the multiplier), by ProcessRecord.start_seq: a process still unattached when it fires failed to attach
     ProcessStart(i64),
     /// a broadcast delivery's timeout (BROADCAST_FG / BG_TIMEOUT): the delivery (pid, broadcast, receiver index); broadcasts_am.rs ignores a delivery that ended
     Broadcast { pid: i32, id: u64, index: usize },
@@ -740,6 +744,17 @@ struct State {
     app_errors: crate::app_errors::AppErrors,
     /// processes (by start_seq) whose activity launch waits for their package's first-start BOOT_COMPLETED to finish (broadcasts_am.rs release_held_launches_locked)
     held_launches: std::collections::BTreeSet<i64>,
+    /// by start_seq, the starts waiting for the death of a killed process of the same (name, uid) (ProcessRecord.mPredecessor): their record has no process yet, its pid is -start_seq
+    deferred: std::collections::BTreeMap<i64, StartRequest>,
+}
+
+impl State {
+    /// The record of (process, uid) that can be given work (mProcessNames). A killed one keeps its place until its death is reported, and is no target.
+    fn usable(&self, process: &str, uid: u32) -> Option<&ProcessRecord> {
+        self.processes
+            .iter()
+            .find(|r| r.kill_reason.is_none() && r.process_name == process && r.uid == uid)
+    }
 }
 
 /// An IIntentReceiver as a registration key: equal when the binder is (mRegisteredReceivers is keyed by `receiver.asBinder()`). `System` is the services' own resultTo (AOSP's in-process
@@ -1687,23 +1702,135 @@ impl Inner {
 
     /// M29 for the process `pid`: its last activity is destroyed, so it ends (a process already ending for another reason is left to it).
     fn end_idle_process(&self, pid: i32) {
-        let ending = {
+        let fx = {
             let mut st = self.state();
-            st.processes
-                .iter_mut()
+            let Some(name) = st
+                .processes
+                .iter()
                 .find(|r| r.pid == pid && r.kill_reason.is_none())
-                .map(|r| {
-                    r.kill_reason = Some(KillReason::WindowClosed);
-                    r.process_name.clone()
-                })
-        };
-        if let Some(name) = ending {
+                .map(|r| r.process_name.clone())
+            else {
+                return;
+            };
             log(format_args!(
                 "process {name} (pid {pid}) has no activity left: ending it at={}",
                 atl_diag::wall_stamp()
             ));
-            self.kill(&[pid]);
+            self.retire_locked(&mut st, pid, KillReason::WindowClosed)
+        };
+        self.deliver(fx);
+    }
+
+    /// The one place a process record is killed (ProcessRecord.killLocked): from here it is no target for an activity, service, provider or receiver, so its services, deliveries and
+    /// providers end now; its activities and Tasks wait for its death (app_died). One that never attached reports no death (noteAppKill records only a linked one): it leaves at once.
+    fn retire_locked(&self, st: &mut State, pid: i32, reason: KillReason) -> Effects {
+        let Some(i) = st
+            .processes
+            .iter()
+            .position(|r| r.pid == pid && r.kill_reason.is_none())
+        else {
+            return Effects::default();
+        };
+        let mut fx = Effects {
+            pids: vec![pid],
+            ..Effects::default()
+        };
+        if st.processes[i].attach.is_none() {
+            let rec = st.processes.remove(i);
+            fx.lost = self.end_unattached_locked(st, &rec);
+            return fx;
         }
+        let r = &mut st.processes[i];
+        r.kill_reason = Some(reason);
+        let (package, name, uid) = (r.package.clone(), r.process_name.clone(), r.uid);
+        self.atm.detached(pid);
+        let allow_restart = match reason {
+            KillReason::WindowClosed => !self.window_close_stops_services,
+            KillReason::Bad { try_again } => try_again,
+            KillReason::EmptyHeadless => true,
+        };
+        self.services_died(st, pid, &package, allow_restart);
+        fx.lost = Self::remove_providers_of_process(st, &package, &name, |_| true);
+        self.broadcasts_died_locked(st, pid, &ProcKey { name, uid });
+        fx
+    }
+
+    /// An unattached process's end, its record already out of the table: the start it may still wait to make is dropped and every side is told. The waiters of its providers, to tell after the lock.
+    fn end_unattached_locked(&self, st: &mut State, rec: &ProcessRecord) -> Vec<LostWaiter> {
+        st.deferred.remove(&rec.start_seq);
+        let lost = self.unattached_ended_locked(st, rec);
+        self.services_died(st, rec.pid, &rec.package, false);
+        self.hosted_gone_locked(st, rec.pid, &[]);
+        self.uid_gone_locked(st, rec.uid);
+        self.touch_all_locked(st);
+        lost
+    }
+
+    /// The killed predecessor of (name, uid) is gone: the start that waited for it is made now (ProcessList.handlePredecessorProcDied).
+    fn start_successor_locked(&self, st: &mut State, name: &str, uid: u32) -> Vec<LostWaiter> {
+        let same = |r: &ProcessRecord| r.process_name == name && r.uid == uid;
+        if st
+            .processes
+            .iter()
+            .any(|r| same(r) && r.kill_reason.is_some())
+        {
+            return Vec::new();
+        }
+        let Some(i) = st
+            .processes
+            .iter()
+            .position(|r| same(r) && st.deferred.contains_key(&r.start_seq))
+        else {
+            return Vec::new();
+        };
+        let start_seq = st.processes[i].start_seq;
+        let request = st.deferred.remove(&start_seq).expect("found by its key");
+        self.handler.remove(&Timer::PredecessorKill(start_seq));
+        match self.control.start(&request) {
+            Ok(pid) => {
+                let now = self.now_ms();
+                let r = &mut st.processes[i];
+                let old = std::mem::replace(&mut r.pid, pid);
+                r.started = now;
+                self.tasks.rehost(old, pid);
+                self.atm.rebind(old, pid);
+                self.arm(
+                    Timer::ProcessStart(start_seq),
+                    now + self.hw.scale(PROC_START_TIMEOUT_BASE_MS),
+                );
+                self.touch_all_locked(st);
+                Vec::new()
+            }
+            Err(e) => {
+                let rec = st.processes.remove(i);
+                log(format_args!("start of process {name} failed: {e}"));
+                self.end_unattached_locked(st, &rec)
+            }
+        }
+    }
+
+    /// PROC_KILL_TIMEOUT (handleProcessStartOrKillTimeoutLocked, isKillTimeout): the predecessor refuses to die, so the waiting start is cancelled.
+    fn predecessor_timed_out(&self, start_seq: i64) {
+        let mut st = self.state();
+        if !st.deferred.contains_key(&start_seq) {
+            return;
+        }
+        let Some(i) = st.processes.iter().position(|r| r.start_seq == start_seq) else {
+            return;
+        };
+        let rec = st.processes.remove(i);
+        log(format_args!(
+            "process {}: the killed process before it refused to die, start cancelled at={}",
+            rec.process_name,
+            atl_diag::wall_stamp()
+        ));
+        atl_diag::refused(AM, "start cancelled: the killed predecessor did not die");
+        let lost = self.end_unattached_locked(&mut st, &rec);
+        drop(st);
+        self.deliver(Effects {
+            lost,
+            ..Effects::default()
+        });
     }
 
     /// The timer of a removeTask: the processes end now unless the destroy came first (KILL_TASK_PROCESSES_TIMEOUT_MSG).
@@ -1741,7 +1868,7 @@ impl Inner {
         let viewers = self.tasks.viewers(task);
         let in_task =
             |r: &ProcessRecord| (r.uid == uid && r.package == package) || viewers.contains(&r.pid);
-        let pids: Vec<i32> = {
+        let fx = {
             let mut st = self.state();
             let held = st
                 .processes
@@ -1760,19 +1887,27 @@ impl Inner {
                 self.send_close_task(task, agent);
                 return;
             }
-            let mut pids = Vec::new();
-            for r in st.processes.iter_mut().filter(|r| in_task(r)) {
-                r.kill_reason = Some(KillReason::WindowClosed);
-                pids.push(r.pid);
+            let pids: Vec<i32> = st
+                .processes
+                .iter()
+                .filter(|r| in_task(r) && r.kill_reason.is_none())
+                .map(|r| r.pid)
+                .collect();
+            // ahead of the retiring: its own lines (scheduled restarts) follow the kill they come from
+            log(format_args!(
+                "task {} removed: killing {package} pids {pids:?} at={}",
+                task.raw(),
+                atl_diag::wall_stamp()
+            ));
+            let mut fx = Effects::default();
+            for &pid in &pids {
+                let one = self.retire_locked(&mut st, pid, KillReason::WindowClosed);
+                fx.pids.extend(one.pids);
+                fx.lost.extend(one.lost);
             }
-            pids
+            fx
         };
-        log(format_args!(
-            "task {} removed: killing {package} pids {pids:?} at={}",
-            task.raw(),
-            atl_diag::wall_stamp()
-        ));
-        self.kill(&pids);
+        self.deliver(fx);
     }
     /// WindowProcessController.dispatchConfiguration:1743-1771 to each attached process of `pids`: its configuration now ([`process_configuration`]) as a ConfigurationChangeItem. Returns the processes told.
     fn dispatch_process_configuration(&self, pids: &[i32]) -> usize {
@@ -2354,7 +2489,7 @@ impl Inner {
                 .iter_mut()
                 .zip(groups)
                 .filter_map(|(r, group)| {
-                    (r.group.replace(group) != Some(group)).then_some((r.pid, group))
+                    (r.pid >= 0 && r.group.replace(group) != Some(group)).then_some((r.pid, group))
                 })
                 .collect()
         };
@@ -2426,6 +2561,7 @@ impl Inner {
             Timer::EmptyProcess(seq) => self.end_headless(|r| r.start_seq == seq),
             Timer::Restart(component) => self.restart_service(component),
             Timer::ProcessStart(start_seq) => self.process_start_timed_out(start_seq),
+            Timer::PredecessorKill(start_seq) => self.predecessor_timed_out(start_seq),
             Timer::Broadcast { pid, id, index } => self.broadcast_timeout(pid, id, index),
             Timer::ColdStart { key, token } => self.cold_start_timeout(&key, token),
             Timer::TempExpiry(uid) => self.temp_expired(uid),
@@ -2506,7 +2642,7 @@ impl Inner {
         let weak = Arc::downgrade(inner);
         let mut death = DeathRecipient::new(move || {
             if let Some(inner) = weak.upgrade() {
-                inner.app_died(pid);
+                inner.app_died(pid, Some(start_seq));
             }
         });
         thread
@@ -2693,12 +2829,7 @@ impl Inner {
 
     fn bind_waiting_start_locked(&self, st: &mut State, w: WaitingStart) -> Bound {
         let packages = self.packages.snapshot();
-        let find = |st: &State| {
-            st.processes
-                .iter()
-                .find(|r| r.uid == w.uid && r.process_name == w.process)
-                .map(|r| r.pid)
-        };
+        let find = |st: &State| st.usable(&w.process, w.uid).map(|r| r.pid);
         let task = self.tasks.task_of_token(Some(&w.token));
         // a start's new Task with no process yet: this one is its host, started as a launch (the control `start` path)
         let hostless = task.filter(|&t| self.tasks.host(t).is_none());
@@ -2923,7 +3054,7 @@ impl Inner {
     /// Each one ended is marked EmptyHeadless, logged and counted, then killed after the state lock. A window's process is never here: its Task holds it, and its uid is active.
     fn end_headless(&self, only: impl Fn(&ProcessRecord) -> bool) {
         let now = self.now_ms();
-        let victims: Vec<(String, i32)> = {
+        let fx = {
             let mut st = self.state();
             let due: Vec<usize> = (0..st.processes.len())
                 .filter(|&i| {
@@ -2939,28 +3070,30 @@ impl Inner {
                         )
                 })
                 .collect();
-            due.into_iter()
-                .map(|i| {
-                    let r = &mut st.processes[i];
-                    r.kill_reason = Some(KillReason::EmptyHeadless);
-                    (r.process_name.clone(), r.pid)
-                })
-                .collect()
+            let victims: Vec<(String, i32)> = due
+                .into_iter()
+                .map(|i| (st.processes[i].process_name.clone(), st.processes[i].pid))
+                .collect();
+            let mut fx = Effects::default();
+            for (name, pid) in victims {
+                atl_diag::answered(AM, "headless process ended: empty, uid idle, grace run");
+                log(format_args!(
+                    "process {name} ended: empty headless (grace {} ms)",
+                    self.empty_grace_ms
+                ));
+                let one = self.retire_locked(&mut st, pid, KillReason::EmptyHeadless);
+                fx.pids.extend(one.pids);
+                fx.lost.extend(one.lost);
+            }
+            fx
         };
-        for (name, _) in &victims {
-            atl_diag::answered(AM, "headless process ended: empty, uid idle, grace run");
-            log(format_args!(
-                "process {name} ended: empty headless (grace {} ms)",
-                self.empty_grace_ms
-            ));
-        }
-        let pids: Vec<i32> = victims.iter().map(|(_, pid)| *pid).collect();
-        self.kill(&pids);
+        self.deliver(fx);
     }
 
     /// Kills processes by pid, after the state lock was released (AOSP's Process.killProcess is a local syscall; here it is a request to atld).
     fn kill(&self, pids: &[i32]) {
-        for &pid in pids {
+        // a negative pid names a start that still waits: there is no process
+        for &pid in pids.iter().filter(|&&pid| pid >= 0) {
             if let Err(e) = self.control.kill(pid) {
                 log(format_args!("killing pid {pid}: {e}"));
             }
@@ -3068,7 +3201,10 @@ impl Inner {
         // runs off the state lock (Timer::HeldLaunch) once attached, else at its attach (attach: launch_attached)
         if launch_activity
             && let Some(i) = st.processes.iter().position(|r| {
-                r.package == p.name() && r.process_name == process_name && r.uid == p.uid
+                r.kill_reason.is_none()
+                    && r.package == p.name()
+                    && r.process_name == process_name
+                    && r.uid == p.uid
             })
         {
             if !st.processes[i].launch_activity {
@@ -3091,7 +3227,7 @@ impl Inner {
         // the root's fixed orientation turns the display before the process starts (AOSP fixed-rotation launch), so the process binds in the turned configuration
         self.launch_turn(declared, now);
         let disabled_compat_changes = self.disabled_compat_changes(p.app().target_sdk_version);
-        let started = self.control.start(&StartRequest {
+        let request = StartRequest {
             uid: p.uid,
             process_name: process_name.to_owned(),
             package: p.name().to_owned(),
@@ -3103,8 +3239,22 @@ impl Inner {
             args: vec![format!("{PROC_START_SEQ_IDENT}{start_seq}")],
             instruction_set: p.instruction_set.clone(),
             rights: atl_broker::rights_of(self.permissions.granted_names(p.uid).as_slice()),
-        });
-        let pid = started?;
+        };
+        // a killed process of this name not yet dead: the start waits for its death (ProcessList.handleProcessStartWithPredecessor)
+        let dying = st
+            .processes
+            .iter()
+            .any(|r| r.kill_reason.is_some() && r.process_name == process_name && r.uid == p.uid);
+        let pid = if dying {
+            log(format_args!(
+                "start of process {process_name} waits for the death of the killed one at={}",
+                atl_diag::wall_stamp()
+            ));
+            st.deferred.insert(start_seq, request);
+            -i32::try_from(start_seq).unwrap_or(i32::MAX)
+        } else {
+            self.control.start(&request)?
+        };
         // the launch's Task exists before the process attaches: the composer asks for its bounds and package at its window's install (registry TASK_INFO); it is made at the turned size
         self.open_task(st, p, root, pid, now);
         let settle = st.uids.on_process_started(p.uid, now);
@@ -3126,10 +3276,15 @@ impl Inner {
         });
         self.arm_settle(p.uid, settle);
         self.touch_all_locked(st);
-        self.arm(
-            Timer::ProcessStart(start_seq),
-            now + self.hw.scale(PROC_START_TIMEOUT_BASE_MS),
-        );
+        let (timer, limit) = if dying {
+            (
+                Timer::PredecessorKill(start_seq),
+                PROCESS_KILL_TIMEOUT_BASE_MS,
+            )
+        } else {
+            (Timer::ProcessStart(start_seq), PROC_START_TIMEOUT_BASE_MS)
+        };
+        self.arm(timer, now + self.hw.scale(limit));
         Ok(())
     }
 
@@ -3220,7 +3375,7 @@ impl Inner {
         let own = st
             .processes
             .iter()
-            .any(|r| r.package == p.name() && r.process_name == process);
+            .any(|r| r.kill_reason.is_none() && r.package == p.name() && r.process_name == process);
         if own {
             atl_diag::answered(AM, "getContentProvider: waits for its running process");
         } else {
@@ -3310,13 +3465,12 @@ impl Inner {
                 // a force stop finishes every activity of the package (AOSP onForceStopPackage): none is started again
                 let (out, _) = self.process_out_locked(st, &rec, false, false);
                 fx.lost.extend(out.lost);
+                // a start of another package sharing the name may have waited for it
+                fx.lost
+                    .extend(self.start_successor_locked(st, &rec.process_name, rec.uid));
             } else {
                 // no binder death comes for an unattached process: its end is the one shared with the start timeout (unattached_ended_locked), whose providers are the unpublished ones only
-                fx.lost.extend(self.unattached_ended_locked(st, &rec));
-                self.services_died(st, rec.pid, &rec.package, false);
-                self.hosted_gone_locked(st, rec.pid, &[]);
-                self.uid_gone_locked(st, rec.uid);
-                self.touch_all_locked(st);
+                fx.lost.extend(self.end_unattached_locked(st, &rec));
             }
             if let Some(instr) = rec.instr.take() {
                 // the process is being killed with its package: the same CANCELED a crash reports (no further force stop: the package's processes are all gone)
@@ -3397,12 +3551,22 @@ impl Inner {
             .filter_map(|w| self.tasks.task_of_token(Some(&w.token)))
             .collect();
         self.hosted_gone_locked(st, rec.pid, &kept);
-        self.broadcasts_died_locked(st, rec);
+        // a killed one's deliveries and providers ended when it was retired: what waits under its name now is its successor's
+        let retired = rec.kill_reason.is_some();
+        if !retired {
+            let key = ProcKey {
+                name: rec.process_name.clone(),
+                uid: rec.uid,
+            };
+            self.broadcasts_died_locked(st, rec.pid, &key);
+        }
         self.services_died(st, rec.pid, &rec.package, allow_restart);
         self.uid_gone_locked(st, rec.uid);
         st.provider_connections.client_gone(rec.pid);
         self.touch_all_locked(st);
-        let lost = Self::remove_providers_of_process(st, &rec.package, &rec.process_name, |_| true);
+        let lost = Self::remove_providers_of_process(st, &rec.package, &rec.process_name, |p| {
+            !retired || p.pid == Some(rec.pid)
+        });
         // after the dead process is gone from every table, so the new one starts from a clean state; a start that fails drops its record, and the app may then have ended after all
         let bound = died
             .restart
@@ -3443,23 +3607,19 @@ impl Inner {
         log(format_args!(
             "Process {name} has crashed too many times, killing! (bad, services restart {try_again})"
         ));
-        st.processes[i].kill_reason = Some(KillReason::Bad { try_again });
+        let fx = self.retire_locked(&mut st, pid, KillReason::Bad { try_again });
         drop(st);
-        self.deliver(Effects {
-            pids: vec![pid],
-            ..Effects::default()
-        });
+        self.deliver(fx);
     }
 
     /// AppDeathRecipient.binderDied -> appDiedLocked -> handleAppDiedLocked (:3347-3367): the record leaves the table, and an instrumentation it ran ends CANCELED with "Process crashed.".
-    fn app_died(&self, pid: i32) {
+    fn app_died(&self, pid: i32, start_seq: Option<i64>) {
         let (fx, last_app) = {
             let mut st = self.state();
-            let Some(i) = st
-                .processes
-                .iter()
-                .position(|r| r.pid == pid && r.attach.is_attached())
-            else {
+            // a death link names its own start: a late one must not take a record the pid was given to since
+            let Some(i) = st.processes.iter().position(|r| {
+                r.pid == pid && start_seq.is_none_or(|s| r.start_seq == s) && r.attach.is_attached()
+            }) else {
                 return;
             };
             let mut rec = st.processes.remove(i);
@@ -3478,10 +3638,7 @@ impl Inner {
                 && rec.instr.is_none()
                 && self.persistent_main(&rec.package, &rec.process_name)
                 // a surviving activity record may have started it already
-                && !st
-                    .processes
-                    .iter()
-                    .any(|r| r.package == rec.package && r.process_name == rec.process_name)
+                && st.usable(&rec.process_name, rec.uid).is_none()
                 && !self.stopping.load(Ordering::SeqCst)
                 && !st.frozen.contains_key(&rec.package)
             {
@@ -3519,6 +3676,8 @@ impl Inner {
             };
             fx.lost.extend(out.lost);
             fx.bound.extend(out.bound);
+            fx.lost
+                .extend(self.start_successor_locked(&mut st, &rec.process_name, rec.uid));
             (fx, finished)
         };
         self.deliver(fx);
@@ -4323,7 +4482,7 @@ impl IActivityManager for ActivityManager {
         if let Some((mut provider, pid)) = published
             && provider.ping_binder().is_err()
         {
-            self.inner.app_died(pid);
+            self.inner.app_died(pid, None);
         }
         Ok(())
     }
@@ -6485,7 +6644,7 @@ mod tests {
         let (thread, events) = binding_caller();
         mark_pending_bind_process(&am, process, &thread);
 
-        am.inner.app_died(process.pid);
+        am.inner.app_died(process.pid, None);
         assert!(am.inner.state().processes.is_empty());
         register_bind_process(&am, process);
         assert!(
@@ -6753,7 +6912,7 @@ mod tests {
             });
             st.processes[0].pid
         };
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         assert_eq!(
             *control.starts.lock().expect("starts"),
             ["com.example.p1", "com.example.p2"],
@@ -6851,7 +7010,7 @@ mod tests {
         am.inner.state().processes[0].attach_finished = true;
         am.unbind_service_as_system(first);
         // the process ends (empty headless, or a death): its record leaves
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         assert!(
             am.inner.state().processes.is_empty(),
             "no record of the ended process"
@@ -6877,7 +7036,7 @@ mod tests {
         assert_eq!(started.len(), 1, "one start at boot");
         let pid = am.inner.state().processes[0].pid;
         attach_process(&am, pid);
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         assert_eq!(
             *control.starts.lock().expect("starts"),
             [started[0].clone(), started[0].clone()],
@@ -6943,7 +7102,7 @@ mod tests {
         let pid = am.inner.state().processes[0].pid;
         attach_process(&am, pid);
         am.force_stop_package("com.example.sys");
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         assert_eq!(
             control.starts.lock().expect("starts").len(),
             1,
@@ -6959,7 +7118,7 @@ mod tests {
         let pid = am.inner.state().processes[0].pid;
         attach_process(&am, pid);
         let frozen = am.freeze_package("com.example.sys");
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         am.start_persistent_apps();
         assert_eq!(
             control.starts.lock().expect("starts").len(),
@@ -7013,7 +7172,7 @@ mod tests {
         let pid = am.inner.state().processes[0].pid;
         attach_process(&am, pid);
         am.stop_restarts();
-        am.inner.app_died(pid);
+        am.inner.app_died(pid, None);
         assert_eq!(control.starts.lock().expect("starts").len(), 1);
     }
 
@@ -7081,6 +7240,91 @@ mod tests {
     }
 
     /// The start every caller reaches: start_process_locked for the provider package's default process, under the state lock.
+    const REOPEN: &str = "com.example.reopen";
+    const REOPEN_SERVICE: &str = "com.example.reopen.Svc";
+
+    /// An app with a launcher activity and a service, its launcher started, attached, and its Task then removed with the process not yet reported dead: the window's close.
+    fn closed_app(control: &Arc<RecordingProcesses>) -> (ActivityManager, TaskId) {
+        const MAIN: &str = "android.intent.action.MAIN";
+        const LAUNCHER: &str = "android.intent.category.LAUNCHER";
+        let mut record = with_service(fixture::record(REOPEN), REOPEN_SERVICE);
+        record.info.activities = Some(vec![Some(fixture::activity(REOPEN, ".Main"))]);
+        record.intents.push(ComponentIntents {
+            kind: Kind::ActivityIntents,
+            name: ".Main".to_owned(),
+            intents: vec![fixture::filter(&[MAIN], &[LAUNCHER])],
+        });
+        let am = manager_over(control.clone(), vec![record]);
+        am.start_launcher(REOPEN, None).expect("a start");
+        attach_process(&am, 1);
+        am.inner.state().processes[0].attach_finished = true;
+        let task = am.inner.tasks.hosted_by(1)[0];
+        am.remove_task(task);
+        am.inner.kill_task_processes(task);
+        assert_eq!(*control.kills.lock().expect("kills"), [1]);
+        (am, task)
+    }
+
+    fn bind_reopen(am: &ActivityManager) {
+        let intent = Intent {
+            component: Some(ComponentName {
+                package: REOPEN.to_owned(),
+                class: REOPEN_SERVICE.to_owned(),
+            }),
+            ..Default::default()
+        };
+        let conn = BnServiceConnection::new_binder(IgnoredConnection, BinderFeatures::default());
+        am.bind_service_as_system(&intent, conn, 1);
+    }
+
+    /// A killed process is no target (ProcessRecord.killLocked): a launch before its death is reported makes a new record, started at that death (handlePredecessorProcDied),
+    /// which keeps its Task and activity. Red when the launch joins the killed record: no second start, and the death leaves nothing.
+    #[test]
+    fn a_launch_before_the_killed_process_dies_starts_after_its_death() {
+        let control = Arc::new(RecordingProcesses::default());
+        let (am, _) = closed_app(&control);
+        am.start_launcher(REOPEN, None).expect("a start");
+        let starts = || control.starts.lock().expect("starts").len();
+        assert_eq!(starts(), 1, "the predecessor still lives");
+        am.inner.app_died(1, None);
+        assert_eq!(starts(), 2);
+        let pids: Vec<i32> = am.inner.state().processes.iter().map(|r| r.pid).collect();
+        assert_eq!(pids, [2]);
+        let tasks = am.inner.tasks.hosted_by(2);
+        assert_eq!(tasks.len(), 1, "the new Task is the new process's");
+        assert!(am.inner.atm.hosts_activity(2));
+    }
+
+    #[test]
+    fn a_bind_before_the_killed_process_dies_starts_after_its_death() {
+        let control = Arc::new(RecordingProcesses::default());
+        let (am, _) = closed_app(&control);
+        bind_reopen(&am);
+        assert_eq!(control.starts.lock().expect("starts").len(), 1);
+        am.inner.app_died(1, None);
+        assert_eq!(control.starts.lock().expect("starts").len(), 2);
+        let st = am.inner.state();
+        assert_eq!(st.processes.len(), 1);
+        assert!(
+            st.services.held_by(2, REOPEN, st.processes[0].uid).bound,
+            "the binding waits for the new process"
+        );
+    }
+
+    /// PROC_KILL_TIMEOUT: a predecessor that never dies cancels the waiting start (handleProcessStartOrKillTimeoutLocked).
+    #[test]
+    fn a_predecessor_that_does_not_die_cancels_the_waiting_start() {
+        let control = Arc::new(RecordingProcesses::default());
+        let (am, _) = closed_app(&control);
+        am.start_launcher(REOPEN, None).expect("a start");
+        let start_seq = am.inner.state().processes[1].start_seq;
+        am.inner.predecessor_timed_out(start_seq);
+        am.inner.app_died(1, None);
+        assert_eq!(control.starts.lock().expect("starts").len(), 1);
+        assert!(am.inner.state().processes.is_empty());
+        assert_eq!(*control.kills.lock().expect("kills"), [1]);
+    }
+
     fn start_provider_process(am: &ActivityManager) -> std::io::Result<()> {
         let mut st = am.inner.state();
         let packages = am.inner.packages.snapshot();
@@ -7637,7 +7881,7 @@ mod tests {
             st.processes.push(attached_process(UID, 41, true));
         }
         am.inner.task_gone(task);
-        am.inner.app_died(41);
+        am.inner.app_died(41, None);
         am.inner
             .state()
             .processes
@@ -7714,7 +7958,7 @@ mod tests {
             st.processes.push(attached_process(UID, 61, true));
             st.processes.push(attached_process(UID, 62, false));
         }
-        am.inner.app_died(61);
+        am.inner.app_died(61, None);
         let view = am.uid_view(UID);
         assert_eq!(view.state, Some(ProcessState::CachedEmpty));
         let since = view.restricted_since.expect("second process keeps settle");
@@ -7727,7 +7971,7 @@ mod tests {
             appops::eval_mode(OP_TAKE_AUDIO_FOCUS, app_ops::FOREGROUND, &at(since + 5_000)),
             app_ops::IGNORED
         );
-        am.inner.app_died(62);
+        am.inner.app_died(62, None);
         am.inner
             .state()
             .processes
