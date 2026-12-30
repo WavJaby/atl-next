@@ -520,19 +520,24 @@ fn routed_net(default_route: bool) -> String {
     )
 }
 
-/// The bind of a run's own `/etc/hosts` ([`Runtime::with_hosts`]) inside its private mount namespace (`unshare -Urm`), then exec.
-const OWN_HOSTS: &str = r#"set -eu
-mount --bind "$1" /etc/hosts
-shift
-exec "$@""#;
-
-/// `inner` in a routed namespace ([`routed_net`]).
-fn routed(inner: &Command, default_route: bool) -> Command {
-    let script = routed_net(default_route);
+/// `inner` in a routed namespace ([`routed_net`]); with `hosts`, a mount namespace of the same user namespace shows it as `/etc/hosts`
+/// (a user namespace nested for it would be refused by the user bus: the peer's uid would not be the one the client names).
+fn routed(inner: &Command, default_route: bool, hosts: Option<&Path>) -> Command {
+    let mut script = routed_net(default_route);
     let mut cmd = Command::new("unshare");
-    cmd.args(["-Urn", "--", "sh", "-c", script.as_str(), "sh"])
-        .arg(inner.get_program())
-        .args(inner.get_args());
+    if hosts.is_some() {
+        script = format!("mount --bind \"$1\" /etc/hosts\nshift\n{script}");
+    }
+    cmd.args([
+        if hosts.is_some() { "-Urnm" } else { "-Urn" },
+        "--",
+        "sh",
+        "-c",
+    ])
+    .args([script.as_str(), "sh"])
+    .args(hosts)
+    .arg(inner.get_program())
+    .args(inner.get_args());
     cmd
 }
 
@@ -2128,7 +2133,7 @@ impl Runtime {
         self
     }
 
-    /// atld runs with `hosts` as its `/etc/hosts` (a gate stands in for the user's own entries).
+    /// A routed run's atld and apps see `hosts` as `/etc/hosts` (a gate stands in for the user's own entries).
     pub fn with_hosts(mut self, hosts: PathBuf) -> Self {
         self.hosts = Some(hosts);
         self
@@ -2717,16 +2722,8 @@ impl Runtime {
                 c
             }
         };
-        if let Some(hosts) = &self.hosts {
-            let inner = cmd;
-            cmd = Command::new("unshare");
-            cmd.args(["-Urm", "--", "sh", "-c", OWN_HOSTS, "sh"])
-                .arg(hosts)
-                .arg(inner.get_program())
-                .args(inner.get_args());
-        }
         if self.routed {
-            cmd = routed(&cmd, self.default_route);
+            cmd = routed(&cmd, self.default_route, self.hosts.as_deref());
         } else if self.offline {
             // outermost: the fake-kernel namespace (if any) nests inside it. unshare(1) leaves lo down in a new namespace; ns-root raises it (needs iproute2's `ip`), then execs on
             let inner = cmd;
@@ -3515,7 +3512,7 @@ mod tests {
         let mark = format!("{name}-{}", std::process::id());
         let mut inner = Command::new("sh");
         inner.args(["-c", script]);
-        let mut cmd = dying_with_parent(&routed(&inner, true), "KILL");
+        let mut cmd = dying_with_parent(&routed(&inner, true, None), "KILL");
         // a leaked process must not hold the test binary's output open (a piped `cargo test` would wait for it)
         cmd.env("ATL_ROUTED_MARK", &mark)
             .stdin(Stdio::null())

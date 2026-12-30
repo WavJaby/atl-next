@@ -40,8 +40,8 @@ const LIB: &str = "libatlresolve.so";
 const API: u32 = 29;
 /// The gate's list. `justwatch.com` is the parent of a name in atl-nss-block's KEEP.
 const LIST: &str = "ad.atl-gate.test\njustwatch.com\n";
-/// The user's own entry, under a listed domain.
-const OWN: (&str, &str) = ("mine.ad.atl-gate.test", "10.9.9.9");
+/// The user's own entry, under a listed domain: a loopback address, so the WebView's connection is refused there.
+const OWN: (&str, &str) = ("mine.ad.atl-gate.test", "127.0.0.2");
 /// Each name (Main.java `NAMES`) and whether the switch blocks it.
 const NAMES: [(&str, bool); 6] = [
     ("ad.atl-gate.test", true),
