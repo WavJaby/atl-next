@@ -472,7 +472,8 @@ __attribute__((noinline)) u64 fx_hc_count(volatile u64 *count, volatile uint32_t
 }
 
 // (H) each round stores its number and CALLs from the same block, behind 400 dependent loads of `chain` (each a cache miss: tens of us): a CPU the host stops as it sees the number is running, past the block's exit check, so the CALL's leave is what answers the host.
-__attribute__((noinline)) u64 fx_hc_busy(volatile u64 *at, u64 *chain, u64 rounds) {
+// Page aligned: a block ends at a page end, and a second block's head would take the stop instead.
+__attribute__((noinline, aligned(4096))) u64 fx_hc_busy(volatile u64 *at, u64 *chain, u64 rounds) {
     for (u64 i = 1; i <= rounds; i++) {
         register u64 x0 __asm__("x0") = 5;
         __asm__ volatile("str %2, [%3]\n"
