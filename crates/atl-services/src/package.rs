@@ -2222,6 +2222,7 @@ mod tests {
     use crate::install_source::InstallSource;
     use crate::installed::UsesLibrary;
     use crate::package_state::COMPONENT_ENABLED_STATE_ENABLED;
+    use crate::package_state::PackageUserStates;
     use crate::packages::MATCH_DISABLED_COMPONENTS;
     use crate::packages::fixture::*;
     use atl_parcelables::android::os::Bundle;
