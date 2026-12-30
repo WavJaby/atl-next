@@ -23,10 +23,10 @@ SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
  4 files changed, 142 insertions(+), 8 deletions(-)
 
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
-index fe5dd3ff569506285c07c80e89fed8cfd47b50a3..ad8155f7884f95a71b43be1060766a6f8cc0255d 100644
+index 1a22349d10fb3e1238b5f1ff763e117352ca01af..01ce9d434b7dc7e08932065847bf369ca3fef5a2 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
-@@ -49,6 +49,8 @@
+@@ -50,6 +50,8 @@
  #include "internal-common.h"
  #if !defined(CONFIG_USER_ONLY)
  #include "accel/tcg/iommu.h"
@@ -35,7 +35,7 @@ index fe5dd3ff569506285c07c80e89fed8cfd47b50a3..ad8155f7884f95a71b43be1060766a6f
  #endif
  
  /* -icount align implementation. */
-@@ -573,6 +575,7 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
+@@ -574,6 +576,7 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
      if (have_mmap_lock()) {
          mmap_unlock();
      }
