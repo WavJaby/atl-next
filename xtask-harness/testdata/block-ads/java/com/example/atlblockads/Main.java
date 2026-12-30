@@ -18,8 +18,8 @@ import java.net.UnknownHostException;
  */
 public class Main extends Activity {
     static final String TAG = "AtlBlockAds";
-    /** Listed by the gate's list, and `localhost`, which the host's own file names. */
-    static final String[] NAMES = {"ad.atl-gate.test", "localhost"};
+    /** The gate's names (block_ads.rs `NAMES`). */
+    static final String[] NAMES = {"ad.atl-gate.test", "x.ad.atl-gate.test", "notad.atl-gate.test", "sentry.justwatch.com", "mine.ad.atl-gate.test", "localhost"};
 
     private int next;
 

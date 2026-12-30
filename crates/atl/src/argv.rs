@@ -14,7 +14,7 @@ use crate::tree::{Error, Tree};
 /// The ad list atld keeps under the cache root (atld ad_block).
 pub const AD_LIST_FILE: &str = "ad-hosts.txt";
 
-/// `--block-ads` (atld ad_block): ad hosts answer 0.0.0.0 / :: to every app.
+/// `--block-ads` (atld ad_block): ad domains and their subdomains answer 0.0.0.0 / :: to every app.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum BlockAds {
     #[default]
@@ -229,19 +229,21 @@ pub fn atld_argv(tree: &Tree, session: &Session) -> Result<Vec<OsString>, Error>
         a.push(flag.into());
         a.push(tree.path(input)?.into());
     }
-    // the ART libraries, the NativeBridge core's, the platform module's, the allocator's mapper (a PathBuf would take an absolute second as a replacement), then the session's own
+    // the ART libraries, the NativeBridge core's, the platform module's, the NSS module's, the allocator's mapper (a PathBuf would take an absolute second as a replacement), then the session's own
     let mut lib_path = OsString::from(tree.path(Input::ArtLibDir)?);
     let dirs = [
         Input::NativeBridgeLibDir,
         Input::PlatformModuleDir,
+        Input::NssDir,
         Input::MapperDir,
     ]
     .into_iter()
     .filter_map(|i| tree.get(i).map(std::path::Path::as_os_str))
     .chain(session.extra_lib_dirs.iter().map(|d| d.as_os_str()));
-    // PlatformModuleDir and NativeBridgeLibDir are required
+    // PlatformModuleDir, NativeBridgeLibDir and NssDir are required
     tree.path(Input::NativeBridgeLibDir)?;
     tree.path(Input::PlatformModuleDir)?;
+    tree.path(Input::NssDir)?;
     for dir in dirs {
         lib_path.push(":");
         lib_path.push(dir);

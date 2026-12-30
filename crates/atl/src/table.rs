@@ -70,6 +70,8 @@ pub enum Input {
     NativeBridgeLibDir,
     /// The platform module's directory (`libatl_platform_ui_linux.so`, which the app launcher's facade opens by name).
     PlatformModuleDir,
+    /// The NSS module's directory (`libnss_atlblock.so.2`, which glibc opens by name in an app under `--block-ads on`).
+    NssDir,
     FrameworkRes,
     BuildProp,
     /// atld's `--font-data`: AOSP's font tables.
@@ -92,7 +94,7 @@ pub enum Input {
 
 impl Input {
     /// Every input, in the order [`crate::Tree`] lists a missing one.
-    pub const ALL: [Input; 32] = [
+    pub const ALL: [Input; 33] = [
         Input::Atld,
         Input::Binderd,
         Input::Sandbox,
@@ -109,6 +111,7 @@ impl Input {
         Input::ArtLibDir,
         Input::NativeBridgeLibDir,
         Input::PlatformModuleDir,
+        Input::NssDir,
         Input::FrameworkRes,
         Input::BuildProp,
         Input::FontData,
@@ -147,6 +150,7 @@ impl Input {
             | Input::ArtLibDir
             | Input::NativeBridgeLibDir
             | Input::PlatformModuleDir
+            | Input::NssDir
             | Input::FontData
             | Input::MapperDir => Kind::Dir,
             _ => Kind::File,
@@ -172,6 +176,7 @@ impl Input {
             Input::ArtLibDir => "lib/atl/art/lib64",
             Input::NativeBridgeLibDir => "lib/atl/native-bridge/lib",
             Input::PlatformModuleDir => "lib/atl/ui-module/lib",
+            Input::NssDir => "lib/atl/nss/lib",
             Input::FrameworkRes => "share/atl/framework-res.apk",
             Input::BuildProp => "share/atl/build.prop",
             Input::FontData => "share/atl/fonts",

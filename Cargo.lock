@@ -616,6 +616,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atl-nss-block"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+]
+
+[[package]]
 name = "atl-parcel-truth"
 version = "0.0.0"
 dependencies = [
@@ -998,6 +1006,7 @@ dependencies = [
  "atl-fonts-table",
  "atl-gralloc",
  "atl-launch",
+ "atl-nss-block",
  "atl-platform-host",
  "atl-platform-types",
  "atl-platform-ui",
@@ -3223,6 +3232,7 @@ dependencies = [
  "atl-labwc-setup",
  "atl-layout",
  "atl-native-bridge",
+ "atl-nss-block",
  "atl-platform-host",
  "atl-property-service",
  "atl-sepolicy",

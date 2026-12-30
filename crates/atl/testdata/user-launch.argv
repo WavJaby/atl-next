@@ -255,7 +255,7 @@ $OUT/api-impl/dex/classes.dex
 --artd
 $OUT/cargo-converter/release/atl-artd
 --lib-path
-$OUT/run-apk-art/lib64:$OUT/native-bridge/lib:$OUT/ui-module-lib:$OUT/gralloc/lib
+$OUT/run-apk-art/lib64:$OUT/native-bridge/lib:$OUT/ui-module-lib:$OUT/nss/lib:$OUT/gralloc/lib
 --art-root
 $OUT/run-apk-art
 --build-prop

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "atl-nss-block"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# `--block-ads on`: the glibc NSS service `atlblock` (staged as `libnss_atlblock.so.2` on the runtime library path, where glibc dlopens it by name) and, as a library, the domain list it reads, which atld writes.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

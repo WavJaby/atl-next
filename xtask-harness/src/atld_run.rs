@@ -520,6 +520,12 @@ fn routed_net(default_route: bool) -> String {
     )
 }
 
+/// The bind of a run's own `/etc/hosts` ([`Runtime::with_hosts`]) inside its private mount namespace (`unshare -Urm`), then exec.
+const OWN_HOSTS: &str = r#"set -eu
+mount --bind "$1" /etc/hosts
+shift
+exec "$@""#;
+
 /// `inner` in a routed namespace ([`routed_net`]).
 fn routed(inner: &Command, default_route: bool) -> Command {
     let script = routed_net(default_route);
@@ -701,6 +707,8 @@ pub struct Runtime {
     offline: bool,
     /// A routed run ([`Runtime::set_routed`]): atld in a user + network namespace with a dummy link and a default route through it; the gate removes and restores the route with `nsenter`.
     routed: bool,
+    /// The `/etc/hosts` atld and its apps see instead of the host's ([`Runtime::with_hosts`]).
+    hosts: Option<PathBuf>,
     /// Whether a routed start has its default route (the default); false: the route is added later by [`set_default_route`] (see [`Runtime::set_route_at_start`]).
     default_route: bool,
     /// The gate this runtime was staged for: each run writes its record (remote.rs `record_path`) under `out`.
@@ -1330,6 +1338,7 @@ impl Runtime {
             (Input::ArtLibDir, art.lib_path.clone()),
             (Input::NativeBridgeLibDir, native_bridge),
             (Input::PlatformModuleDir, platform_module),
+            (Input::NssDir, built.staged_dir(crate::gate_build::NSS_DIR)),
             (Input::FrameworkRes, framework_res),
             (Input::BuildProp, art.build_prop.clone()),
             (Input::FontData, fonts.font_data.clone()),
@@ -1414,6 +1423,7 @@ impl Runtime {
             fake_devices: None,
             offline: false,
             routed: false,
+            hosts: None,
             default_route: true,
             site: remote::Site::Host,
             data_root: None,
@@ -2118,6 +2128,12 @@ impl Runtime {
         self
     }
 
+    /// atld runs with `hosts` as its `/etc/hosts` (a gate stands in for the user's own entries).
+    pub fn with_hosts(mut self, hosts: PathBuf) -> Self {
+        self.hosts = Some(hosts);
+        self
+    }
+
     /// atld `--in-app-purchases` (on by default, as the product).
     pub fn with_in_app_purchases(mut self, mode: atl::InAppPurchases) -> Self {
         self.in_app_purchases = mode;
@@ -2485,7 +2501,10 @@ impl Runtime {
             match input {
                 Input::Launcher | Input::BuildProp | Input::ArtRoot | Input::ArtLibDir => {}
                 Input::FontData => inputs.dirs.push(path.to_path_buf()),
-                Input::NativeBridgeLibDir | Input::PlatformModuleDir | Input::MapperDir => {
+                Input::NativeBridgeLibDir
+                | Input::PlatformModuleDir
+                | Input::NssDir
+                | Input::MapperDir => {
                     inputs.files.extend(remote::lib_files(path)?);
                 }
                 _ => inputs.files.push(path.to_path_buf()),
@@ -2662,6 +2681,7 @@ impl Runtime {
             Input::ArtLibDir,
             Input::NativeBridgeLibDir,
             Input::PlatformModuleDir,
+            Input::NssDir,
             Input::FrameworkRes,
             Input::MapperDir,
         ]
@@ -2697,6 +2717,14 @@ impl Runtime {
                 c
             }
         };
+        if let Some(hosts) = &self.hosts {
+            let inner = cmd;
+            cmd = Command::new("unshare");
+            cmd.args(["-Urm", "--", "sh", "-c", OWN_HOSTS, "sh"])
+                .arg(hosts)
+                .arg(inner.get_program())
+                .args(inner.get_args());
+        }
         if self.routed {
             cmd = routed(&cmd, self.default_route);
         } else if self.offline {

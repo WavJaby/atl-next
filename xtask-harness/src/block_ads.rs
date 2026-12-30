@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `xtask test block-ads`: an app's lookups with atld `--block-ads` off, then on. The list is the gate's own, put where atld keeps the downloaded one, so it is new and nothing is fetched;
-//! atld runs in a namespace with a dummy link and no route ([`Runtime::set_routed`]): a name server is unreachable at once, and nothing leaves the machine. Not loopback only: the engine's resolver asks with AI_ADDRCONFIG, which there drops 0.0.0.0. The app (testdata/block-ads) resolves a listed name and `localhost` from ART, from guest native code and by a WebView load to a port nobody has.
-//! Off: the listed name is unknown (ERROR_HOST_LOOKUP). On: it is 0.0.0.0 everywhere and the WebView is refused at once (ERROR_CONNECT). `localhost` reads the same in both.
+//! atld runs in a namespace with a dummy link and no route ([`Runtime::set_routed`]): a name server is unreachable at once, and nothing leaves the machine. Not loopback only: the engine's resolver asks with AI_ADDRCONFIG, which there drops 0.0.0.0.
+//! The app (testdata/block-ads) resolves each of [`NAMES`] from ART, from guest native code and by a WebView load to a port nobody has: a listed domain, its subdomain, a name that only ends in its letters,
+//! a kept name under a listed parent, a name of the user's own `/etc/hosts` under a listed parent, and `localhost`.
+//! Off: an unknown name fails (ERROR_HOST_LOOKUP). On: the listed domain and its subdomain are 0.0.0.0 everywhere and the WebView is refused at once (ERROR_CONNECT); the others read as when off.
 //! `--break-off`: the second run keeps the switch off under the same expectations; it must be red.
 
 use std::path::{Path, PathBuf};
@@ -36,7 +38,19 @@ const FIXTURE: &str = "xtask-harness/testdata/block-ads";
 const PACKAGE: &str = "com.example.atlblockads";
 const LIB: &str = "libatlresolve.so";
 const API: u32 = 29;
-const LISTED: &str = "ad.atl-gate.test";
+/// The gate's list. `justwatch.com` is the parent of a name in atl-nss-block's KEEP.
+const LIST: &str = "ad.atl-gate.test\njustwatch.com\n";
+/// The user's own entry, under a listed domain.
+const OWN: (&str, &str) = ("mine.ad.atl-gate.test", "10.9.9.9");
+/// Each name (Main.java `NAMES`) and whether the switch blocks it.
+const NAMES: [(&str, bool); 6] = [
+    ("ad.atl-gate.test", true),
+    ("x.ad.atl-gate.test", true),
+    ("notad.atl-gate.test", false),
+    ("sentry.justwatch.com", false),
+    (OWN.0, false),
+    ("localhost", false),
+];
 /// A cold start (ART without a boot image), as `xtask test app`'s limit.
 const START: Duration = Duration::from_secs(225);
 /// WebViewClient ERROR_HOST_LOOKUP and ERROR_CONNECT.
@@ -45,18 +59,18 @@ const REFUSED: &str = "-6";
 
 /// The lines Main.java must log with the switch `on`.
 fn expected(on: bool) -> Vec<String> {
-    let (listed, web) = if on {
-        ("0.0.0.0", REFUSED)
-    } else {
-        ("failed", UNKNOWN)
-    };
     let mut lines = Vec::new();
-    for by in ["java", "native"] {
-        lines.push(format!("{by} {LISTED} {listed}"));
-        lines.push(format!("{by} localhost 127.0.0.1"));
+    for (name, blocked) in NAMES {
+        let (address, web) = match name {
+            _ if blocked && on => ("0.0.0.0", REFUSED),
+            "localhost" => ("127.0.0.1", REFUSED),
+            _ if name == OWN.0 => (OWN.1, REFUSED),
+            _ => ("failed", UNKNOWN),
+        };
+        lines.push(format!("java {name} {address}"));
+        lines.push(format!("native {name} {address}"));
+        lines.push(format!("web {name} {web}"));
     }
-    lines.push(format!("web {LISTED} {web}"));
-    lines.push(format!("web localhost {REFUSED}"));
     lines
 }
 
@@ -82,10 +96,16 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let work = rt.out.join("block-ads");
     std::fs::create_dir_all(&work)?;
     let nested = crate::nested_wayland::NestedCompositor::start(&work.join("nested"))?;
+    let hosts = work.join("hosts");
+    std::fs::write(
+        &hosts,
+        format!("127.0.0.1 localhost\n{} {}\n", OWN.1, OWN.0),
+    )?;
     let mut rt = rt
         .with_ui("gtk")
         .with_wayland(&nested.socket)
-        .with_monitor(nested.display().to_arg());
+        .with_monitor(nested.display().to_arg())
+        .with_hosts(hosts);
     rt.set_routed(true);
     rt.set_route_at_start(false);
     let ndk = match &args.ndk {
@@ -127,10 +147,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         std::fs::create_dir_all(&data)?;
         let cache = atl_data_root::cache_root(&data);
         std::fs::create_dir_all(&cache)?;
-        std::fs::write(
-            cache.join(atl::AD_LIST_FILE),
-            format!("127.0.0.1 {LISTED}\n"),
-        )?;
+        std::fs::write(cache.join(atl::AD_LIST_FILE), LIST)?;
         rt.set_data_root(Some(&data));
         rt = rt.with_block_ads(if on && !args.break_off {
             BlockAds::On
@@ -192,6 +209,6 @@ mod tests {
             .map(|l| format!("I AtlBlockAds: {l}\n"))
             .collect();
         assert!(missing(&off, false).is_empty());
-        assert_eq!(missing(&off, true).len(), 3);
+        assert_eq!(missing(&off, true).len(), 6);
     }
 }

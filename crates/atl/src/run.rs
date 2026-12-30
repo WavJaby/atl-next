@@ -135,7 +135,7 @@ pub struct StartSettings {
     #[arg(long, value_name = "off|on", default_value_t = OverlayMode::Off)]
     pub debug_overlay: OverlayMode,
     /// Desktop adaptation: ad hosts answer 0.0.0.0 / :: to every app with INTERNET, so ads do not load; `off` (default): the host's names as they are.
-    /// `on` downloads AdAway's list at start (when missing or a week old). Ads from the host that serves the content stay; an ad that pays a reward pays none. The value is required (`--block-ads on`).
+    /// `on` downloads HaGeZi's Multi LIGHT list of domains (each with its subdomains) at start (when missing or a week old). Ads from the host that serves the content stay; an ad that pays a reward pays none. The value is required (`--block-ads on`).
     #[arg(long, value_name = "off|on", default_value_t = BlockAds::Off)]
     pub block_ads: BlockAds,
     /// `off`: no app finds a store's billing service (BillingClient reports BILLING_UNAVAILABLE), so a tap cannot open a payment sheet; `on` (default): purchases work as the store provides them.

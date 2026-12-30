@@ -2539,8 +2539,6 @@ struct Host {
     boot: Vec<String>,
     /// What every app process and the shell's command see ([`app_view`]).
     app_view: Vec<Mount>,
-    /// `--block-ads on`: the hosts file each app with INTERNET gets ([`ad_block`]).
-    ad_block: Option<ad_block::AdBlock>,
     /// Where each app process's cgroup leaf goes, and whether it takes a CPU weight.
     cgroups: atl_platform_host::cgroup_scope::AppCgroups,
     /// The zygote every app process is forked from ([`start_zygote`]).
@@ -3060,7 +3058,6 @@ impl Host {
         mounts.extend(self.package_mounts(&req.package, system));
         mounts.push(self.xdg_cache(&req.package)?);
         mounts.extend(self.profiles(&req.package)?);
-        mounts.extend(self.ad_block.as_ref().and_then(|b| b.mount(&req.rights)));
         // /data/system is the system uid's (init.rc `mkdir /data/system 0775 system system`): a process of that uid (SettingsProvider, shared user android.uid.system) writes its state
         // there (Environment.getUserSystemDirectory: /data/system/users/<user>); no other uid sees it. The zygote's view has it ([`start_zygote`]).
         if atl_services_types::permission::app_id(req.uid) == AID_SYSTEM {
@@ -4688,6 +4685,16 @@ fn run(a: &Args) -> Result<ExitCode> {
     let mut view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
     // the empty VK_DRIVER_FILES dir of a run whose GPU has no Vulkan driver
     view.extend(vk_mounts);
+    match a.block_ads {
+        atl::BlockAds::Off => {
+            log(format_args!("block-ads: off"));
+        }
+        atl::BlockAds::On => {
+            if let Some(b) = ad_block::AdBlock::start(r.root.join("block-ads"), &r.cache_root)? {
+                view.extend(b.mounts());
+            }
+        }
+    }
     // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs and cache dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
     let packages_dir = r.data_root.join("apps");
     // read before the services start: their sessions add packages only after the boot scan
@@ -4707,14 +4714,6 @@ fn run(a: &Args) -> Result<ExitCode> {
         })
         .collect();
     sources.push(ro_at_own_path(&code_view::shown(&r.data_root)));
-    let ad_block = match a.block_ads {
-        atl::BlockAds::Off => {
-            log(format_args!("block-ads: off"));
-            None
-        }
-        atl::BlockAds::On => ad_block::AdBlock::start(r.root.join("block-ads"), &r.cache_root)?,
-    };
-    sources.extend(ad_block.as_ref().map(|b| ro_at_own_path(b.dir())));
     sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
     if let Some(w) = &wayland {
         sources.push(ro_at_own_path(&w.socket));
@@ -4810,7 +4809,6 @@ fn run(a: &Args) -> Result<ExitCode> {
         art_root: a.art_root.clone(),
         boot,
         app_view: view,
-        ad_block,
         zygote,
         zygote_ended,
         no_audio_service: a.no_audio_service,

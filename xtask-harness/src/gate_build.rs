@@ -38,10 +38,17 @@ const BINS: [(&str, &str); 11] = [
 pub const NATIVE_BRIDGE_DIR: &str = "native-bridge/lib";
 /// nb-isa's copy: not below `<out>/nb-isa`, which its `compile` recreates.
 pub const NB_ISA_DIR: &str = "nb-isa-lib";
+/// atld runs: the NSS module's dir on every app's library path (atld_run).
+pub const NSS_DIR: &str = "nss/lib";
 
 /// The cdylibs a runtime process dlopens by file name, as `(package, staging dir under <out>, installed name)`; one built file may be staged in several dirs.
-fn staged() -> [(&'static str, &'static str, String); 7] {
+fn staged() -> [(&'static str, &'static str, String); 8] {
     [
+        (
+            "atl-nss-block",
+            NSS_DIR,
+            atl_nss_block::MODULE_FILE.to_owned(),
+        ),
         // the GL driver every atld run with `with_gl_driver` places (egl_driver.rs `placement`)
         (
             crate::egl_driver::DRIVER_PACKAGE,

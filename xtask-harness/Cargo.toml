@@ -26,6 +26,7 @@ atl-fonts-table = { path = "../crates/atl-fonts-table" }
 atl-gralloc = { path = "../crates/atl-gralloc" }
 atl-host-load = { path = "../crates/atl-host-load", features = ["serde"] }
 atl-layout = { path = "../crates/atl-layout" }
+atl-nss-block = { path = "../crates/atl-nss-block" }
 atl-native-bridge = { path = "../crates/atl-native-bridge" }
 atl-sigaction-hook = { path = "../crates/atl-sigaction-hook" }
 atl-platform-host = { path = "../crates/atl-platform-host" }

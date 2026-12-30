@@ -44,6 +44,7 @@ fn build_dir(input: Input) -> PathBuf {
         Input::ArtLibDir => "/out/run-apk-art/lib64",
         Input::NativeBridgeLibDir => "/out/native-bridge/lib",
         Input::PlatformModuleDir => "/out/ui-module-lib",
+        Input::NssDir => "/out/nss/lib",
         Input::FrameworkRes => "/out/device/framework-res/framework-res.apk",
         Input::BuildProp => "/out/gen/build.prop",
         Input::FontData => "/src/frameworks/base/data/fonts",
@@ -252,10 +253,11 @@ fn an_install_root_gives_the_install_argv() {
     assert_eq!(
         values(&argv, "--lib-path"),
         [format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             at("lib/atl/art/lib64"),
             at("lib/atl/native-bridge/lib"),
             at("lib/atl/ui-module/lib"),
+            at("lib/atl/nss/lib"),
             at("lib/atl/gralloc/lib")
         )]
     );
