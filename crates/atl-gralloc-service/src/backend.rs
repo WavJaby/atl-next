@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The allocation backend, two tiers behind one `allocate`: GBM (dma-bufs from the host's DRM device, LINEAR or a layout GBM picks from the request's modifier set; the baseline) and udmabuf (memfd pages, udmabuf.rs; asked for by atld where no GPU of an app process imports, node::choose_allocator_tier).
+//! The allocation backend, two backings behind one `allocate`: GBM (dma-bufs from the host's DRM device, LINEAR or a layout GBM picks from the request's modifier set; the baseline) and udmabuf (memfd pages, udmabuf.rs). Which buffers take udmabuf is the run's tier, asked for by atld (node::choose_allocator_tier): none, the CPU-read ones, or all ([`on_udmabuf`]).
 //! GBM objects are not `Send`, so one thread owns the device and serves allocation requests over a channel; the binder threads only send requests.
 //! Node choice is by trial, not by driver name: every node under the DRM directory is opened and asked for a test buffer in `candidates` order (real GPUs before virtual ones, `renderD*` before `card*`), and the first that gives one wins.
 //! Render nodes are tried first because on real GPUs they allocate without master rights; a driver that only allocates dumb / linear buffers on its card node (the kernel's `vgem`, which the WSL setup uses: measured 2026-11-04 on 6.6.87.2-microsoft-standard-WSL2, `DRM_IOCTL_MODE_CREATE_DUMB` on `renderD128` fails EACCES, on `card0` works) is found the same way.
@@ -78,8 +78,10 @@ pub struct Counters {
     pub alloc_implicit: AtomicU64,
     /// Buffers allocated with set `[LINEAR]` (GBM LINEAR flag): CPU usage, or the linear tier (no probe list). The node probe's own buffer included.
     pub alloc_linear: AtomicU64,
-    /// Buffers of the udmabuf allocator tier (memfd pages), its probe buffer included.
+    /// Buffers on udmabuf (memfd pages), its probe buffer included.
     pub alloc_udmabuf: AtomicU64,
+    /// cpu-udmabuf tier: CPU-read buffers udmabuf refused (the kernel's `size_limit_mb`, default 64), allocated on GBM instead.
+    pub udmabuf_to_gbm: AtomicU64,
 }
 
 /// One `/dev/udmabuf` buffer for `c` (udmabuf.rs `layout`: LINEAR, pitch aligned, size page-rounded).
@@ -97,12 +99,24 @@ fn alloc_udmabuf(u: &Udmabuf, c: &Checked, counters: &Counters) -> Result<Dmabuf
         pitch,
         size,
         modifier: DRM_FORMAT_MOD_LINEAR,
+        udmabuf: true,
     })
 }
 
-/// The udmabuf tier when `want` asks for it and it allocates the probe request; else why not.
+/// Whether `c` allocates on udmabuf under `tier`. cpu-udmabuf: CPU reads want cached memory; a CPU-written, never-read buffer stays where the GPU samples it fastest.
+fn on_udmabuf(tier: AllocatorTier, c: &Checked) -> bool {
+    match tier {
+        AllocatorTier::Gbm => false,
+        AllocatorTier::CpuUdmabuf => {
+            usage::cpu_reads(c.usage) && c.modifiers.contains(&DRM_FORMAT_MOD_LINEAR)
+        }
+        AllocatorTier::Udmabuf => true,
+    }
+}
+
+/// The udmabuf device when `want` uses it and it allocates the probe request; else why not.
 fn open_udmabuf(want: AllocatorTier, dev: &Path, counters: &Counters) -> Result<Udmabuf, String> {
-    if want != AllocatorTier::Udmabuf {
+    if want == AllocatorTier::Gbm {
         return Err("not requested".to_owned());
     }
     let u = Udmabuf::open(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
@@ -120,6 +134,8 @@ pub struct Dmabuf {
     pub size: u64,
     /// The layout's DRM modifier: the one GBM picked from the set; `LINEAR` (0) for a `[LINEAR]` request even when the driver answers "invalid" for it (vgem does).
     pub modifier: u64,
+    /// The backing: udmabuf, else GBM.
+    pub udmabuf: bool,
 }
 
 #[derive(Debug)]
@@ -164,7 +180,7 @@ pub struct Backend {
     node: PathBuf,
     /// `node`'s st_rdev: every handle carries it, on both tiers (the udmabuf tier keeps the run's node as the buffers' identity: the importers compare it with the node atld named).
     device: DeviceNumber,
-    /// The tier that allocates, and why (the request, or why the udmabuf request fell back to GBM).
+    /// The tier that runs, and why (the request, or why a udmabuf request fell back to GBM).
     tier: (AllocatorTier, String),
     counters: Arc<Counters>,
 }
@@ -279,6 +295,7 @@ fn alloc(
         pitch,
         size,
         modifier,
+        udmabuf: false,
     })
 }
 
@@ -300,7 +317,7 @@ impl Backend {
         Self::start_tier(dir, node, AllocatorTier::Gbm, Path::new(udmabuf::DEVICE))
     }
 
-    /// [`Self::start`] asking for tier `want`. [`AllocatorTier::Udmabuf`]: buffers come from `udmabuf_dev` when it allocates the probe request too, else from GBM ([`Self::tier`] says which and why); the DRM node is opened either way (the buffers' identity, and the fallback).
+    /// [`Self::start`] asking for tier `want`. A udmabuf tier holds when `udmabuf_dev` allocates the probe request too, else every buffer comes from GBM ([`Self::tier`] says which and why); the DRM node is opened either way (the buffers' identity, and the fallback).
     pub fn start_tier(
         dir: &Path,
         node: Option<&Path>,
@@ -336,12 +353,12 @@ impl Backend {
                     return;
                 };
                 let (udmabuf, tier) = match open_udmabuf(want, &udmabuf_dev, &thread_counters) {
-                    Ok(u) => (Some(u), (AllocatorTier::Udmabuf, "requested".to_owned())),
-                    Err(why) if want == AllocatorTier::Udmabuf => (
+                    Ok(u) => (Some(u), (want, "requested".to_owned())),
+                    Err(why) if want != AllocatorTier::Gbm => (
                         None,
                         (
                             AllocatorTier::Gbm,
-                            format!("udmabuf requested, unavailable: {why}"),
+                            format!("{} requested, unavailable: {why}", want.name()),
                         ),
                     ),
                     Err(_) => (None, (AllocatorTier::Gbm, "requested".to_owned())),
@@ -349,8 +366,19 @@ impl Backend {
                 let _ = ready_tx.send(Ok((node, tier)));
                 while let Ok(r) = rx.recv() {
                     let buf = match &udmabuf {
-                        Some(u) => alloc_udmabuf(u, &r.checked, &thread_counters),
-                        None => alloc(&dev, &r.checked, &thread_counters),
+                        Some(u) if on_udmabuf(want, &r.checked) => {
+                            alloc_udmabuf(u, &r.checked, &thread_counters).or_else(|e| {
+                                // the whole-run tier has no GPU that imports GBM's buffers: nothing to fall back to
+                                if want != AllocatorTier::CpuUdmabuf {
+                                    return Err(e);
+                                }
+                                thread_counters
+                                    .udmabuf_to_gbm
+                                    .fetch_add(1, Ordering::Relaxed);
+                                alloc(&dev, &r.checked, &thread_counters)
+                            })
+                        }
+                        _ => alloc(&dev, &r.checked, &thread_counters),
                     };
                     let _ = r.reply.send(buf);
                 }
@@ -608,6 +636,51 @@ mod tests {
             1,
             "the node's probe only"
         );
+    }
+
+    /// cpu-udmabuf takes CPU reads of LINEAR only; written-only and GPU-only buffers stay on GBM.
+    #[test]
+    fn cpu_udmabuf_takes_the_cpu_read_buffers() {
+        let with = |usage, modifiers: &[u64]| {
+            let mut c = probe_request();
+            c.usage = usage;
+            c.modifiers = modifiers.to_vec();
+            on_udmabuf(AllocatorTier::CpuUdmabuf, &c)
+        };
+        let lin = [DRM_FORMAT_MOD_LINEAR];
+        // BufferUsage.aidl: CPU_READ_RARELY 2, _OFTEN 3, CPU_WRITE_OFTEN 0x30, GPU_TEXTURE 0x100
+        assert!(with(0x933, &lin) && with(2, &lin) && with(3, &lin));
+        assert!(!with(0x30, &lin) && !with(0x300, &lin) && !with(3, &[1]));
+        assert!(!on_udmabuf(AllocatorTier::Gbm, &probe_request()));
+        assert!(on_udmabuf(AllocatorTier::Udmabuf, &probe_request()));
+    }
+
+    /// Where udmabuf opens: per buffer the backing follows the usage, and a buffer past udmabuf's size limit still allocates (GBM, counted).
+    #[test]
+    fn cpu_udmabuf_backs_per_buffer_and_falls_back_past_the_size_limit() {
+        let Ok(b) = Backend::start_tier(
+            Path::new(DRM_DIR),
+            None,
+            AllocatorTier::CpuUdmabuf,
+            Path::new(udmabuf::DEVICE),
+        ) else {
+            return;
+        };
+        if b.tier().0 != AllocatorTier::CpuUdmabuf {
+            return; // host lacks udmabuf
+        }
+        let mut c = probe_request();
+        assert!(b.allocate(&c).expect("cpu read").udmabuf);
+        c.usage = usage::CPU_WRITE_MASK & 0x30;
+        assert!(!b.allocate(&c).expect("cpu write only").udmabuf);
+        // 4096 x 4352 x 4 B = 68 MiB, past the default 64 (udmabuf.c `size_limit_mb`)
+        let limit = std::fs::read_to_string("/sys/module/udmabuf/parameters/size_limit_mb");
+        if limit.is_ok_and(|l| l.trim() != "64") {
+            return;
+        }
+        (c.usage, c.width, c.height) = (3, 4096, 4352);
+        assert!(!b.allocate(&c).expect("over the limit").udmabuf);
+        assert_eq!(b.counters().udmabuf_to_gbm.load(Ordering::Relaxed), 1);
     }
 
     /// Allocates when the host has a DRM node that does (this machine: vgem); without one the failure must say how to get one.

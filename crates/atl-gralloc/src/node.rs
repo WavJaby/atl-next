@@ -298,11 +298,13 @@ pub struct Imports {
     pub device: Result<(), String>,
     /// The desktop's Wayland EGL display: import + texture (what GDK's GL import needs).
     pub display: Result<(), String>,
+    /// Both of the above for a `/dev/udmabuf` buffer (LINEAR).
+    pub udmabuf: Result<(), String>,
 }
 
 const IMPORT_OK: &str = "ok";
 
-/// The probe's line for one importer (`device` or `display`).
+/// The probe's line for one result (`device`, `display` or `udmabuf`).
 pub fn import_line(who: &str, r: &Result<(), String>) -> String {
     match r {
         Ok(()) => format!("{IMPORT_LINE} {who} {IMPORT_OK}"),
@@ -310,7 +312,7 @@ pub fn import_line(who: &str, r: &Result<(), String>) -> String {
     }
 }
 
-/// Both importers from the probe's output (last line of each wins); None when either is missing.
+/// The import results from the probe's output (last line of each wins); None when one is missing.
 pub fn parse_import_lines(text: &str) -> Option<Imports> {
     let find = |who: &str| {
         text.lines()
@@ -328,30 +330,38 @@ pub fn parse_import_lines(text: &str) -> Option<Imports> {
     Some(Imports {
         device: find("device")?,
         display: find("display")?,
+        udmabuf: find("udmabuf")?,
     })
 }
 
-/// gralloc's allocation tier: one allocator, two backings behind its one `allocate` (atl-gralloc-service backend.rs).
+/// gralloc's allocation tier: one allocator, two backings behind its one `allocate` (atl-gralloc-service backend.rs); which buffers take which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocatorTier {
     /// GBM on the run's DRM node: GPU-importable memory (zero-copy where a GPU imports it). The baseline: works on every host gralloc runs on.
     Gbm,
+    /// Buffers the CPU reads (LINEAR) on udmabuf, the rest on GBM: a GPU's linear buffer may lie in graphics memory, where each CPU read crosses the bus.
+    CpuUdmabuf,
     /// memfd pages through `/dev/udmabuf`: cached system memory, for hosts where no GPU in the process imports the buffer and every access is a CPU access.
     Udmabuf,
 }
 
 impl AllocatorTier {
+    pub const ALL: [AllocatorTier; 3] = [
+        AllocatorTier::Gbm,
+        AllocatorTier::CpuUdmabuf,
+        AllocatorTier::Udmabuf,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             AllocatorTier::Gbm => "gbm",
+            AllocatorTier::CpuUdmabuf => "cpu-udmabuf",
             AllocatorTier::Udmabuf => "udmabuf",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [AllocatorTier::Gbm, AllocatorTier::Udmabuf]
-            .into_iter()
-            .find(|t| t.name() == s)
+        AllocatorTier::ALL.into_iter().find(|t| t.name() == s)
     }
 }
 
@@ -374,7 +384,7 @@ pub fn parse_tier_line(text: &str) -> Option<(AllocatorTier, String)> {
     })
 }
 
-/// The tier atld asks gralloc for: udmabuf only when neither GPU of an app process imports gralloc's buffer and `/dev/udmabuf` opens (`udmabuf`: Err = why not); otherwise GBM, today's path. `imports` None: no probe answered, nothing known -> GBM.
+/// The tier atld asks gralloc for. Neither GPU of an app process imports gralloc's GBM buffer -> udmabuf for all; else, where both import a udmabuf buffer too, udmabuf for the CPU-read buffers only; else GBM. Both udmabuf tiers need `/dev/udmabuf` to open (`udmabuf`: Err = why not). `imports` None: no probe answered, nothing known -> GBM.
 pub fn choose_allocator_tier(
     imports: Option<&Imports>,
     udmabuf: Result<(), String>,
@@ -382,19 +392,29 @@ pub fn choose_allocator_tier(
     let Some(i) = imports else {
         return (AllocatorTier::Gbm, "no import probe".to_owned());
     };
-    match (&i.device, &i.display) {
-        (Ok(()), _) => (AllocatorTier::Gbm, "the app's GPU imports".to_owned()),
-        (_, Ok(())) => (AllocatorTier::Gbm, "the display imports".to_owned()),
+    let gbm = match (&i.device, &i.display) {
+        (Ok(()), _) => "the app's GPU imports",
+        (_, Ok(())) => "the display imports",
         (Err(dev), Err(disp)) => {
             let none = format!("no GPU in the process imports: device {dev}; display {disp}");
-            match udmabuf {
+            return match udmabuf {
                 Ok(()) => (AllocatorTier::Udmabuf, none),
                 Err(why) => (
                     AllocatorTier::Gbm,
                     format!("{none}; udmabuf unavailable: {why}"),
                 ),
-            }
+            };
         }
+    };
+    match udmabuf.and_then(|()| i.udmabuf.clone()) {
+        Ok(()) => (
+            AllocatorTier::CpuUdmabuf,
+            format!("{gbm}; both import udmabuf"),
+        ),
+        Err(why) => (
+            AllocatorTier::Gbm,
+            format!("{gbm}; CPU-read buffers stay on GBM: {why}"),
+        ),
     }
 }
 
@@ -669,11 +689,12 @@ mod tests {
 
     /// The WSL case as the app log reports it (driver: EGL error 0x3003; GDK: no import extension), the laptop case (device imports), and the two udmabuf answers.
     #[test]
-    fn tier_is_udmabuf_only_when_nothing_imports_and_udmabuf_opens() {
+    fn whole_run_udmabuf_only_when_no_gbm_buffer_imports_and_udmabuf_opens() {
         let fail = |w: &str| Err(w.to_owned());
         let wsl = Imports {
             device: fail("EGL error 0x3003"),
             display: fail("no EGL_EXT_image_dma_buf_import"),
+            udmabuf: fail("x"),
         };
         let (t, why) = choose_allocator_tier(Some(&wsl), Ok(()));
         assert_eq!(t, AllocatorTier::Udmabuf);
@@ -687,26 +708,31 @@ mod tests {
             why.contains("udmabuf unavailable: /dev/udmabuf: Permission denied"),
             "{why}"
         );
-        for imports in [
-            Imports {
-                device: Ok(()),
-                display: Ok(()),
-            },
-            Imports {
-                device: Ok(()),
-                display: fail("x"),
-            },
-            Imports {
-                device: fail("x"),
-                display: Ok(()),
-            },
-        ] {
-            assert_eq!(
-                choose_allocator_tier(Some(&imports), Ok(())).0,
-                AllocatorTier::Gbm
-            );
-        }
         assert_eq!(choose_allocator_tier(None, Ok(())).0, AllocatorTier::Gbm);
+    }
+
+    /// A GPU imports GBM's buffer (the laptop, QiLai): CPU-read buffers move to udmabuf only where the device opens and the udmabuf buffer imports.
+    #[test]
+    fn cpu_read_buffers_leave_gbm_only_with_device_and_import() {
+        let fail = |w: &str| Err(w.to_owned());
+        for (device, display) in [(Ok(()), Ok(())), (Ok(()), fail("x")), (fail("x"), Ok(()))] {
+            let mut i = Imports {
+                device,
+                display,
+                udmabuf: Ok(()),
+            };
+            assert_eq!(
+                choose_allocator_tier(Some(&i), Ok(())).0,
+                AllocatorTier::CpuUdmabuf
+            );
+            let (t, why) = choose_allocator_tier(Some(&i), fail("/dev/udmabuf: ENOENT"));
+            assert_eq!(t, AllocatorTier::Gbm);
+            assert!(why.contains("/dev/udmabuf: ENOENT"), "{why}");
+            i.udmabuf = fail("display: EGL 0x3009");
+            let (t, why) = choose_allocator_tier(Some(&i), Ok(()));
+            assert_eq!(t, AllocatorTier::Gbm);
+            assert!(why.contains("display: EGL 0x3009"), "{why}");
+        }
     }
 
     #[test]
@@ -722,17 +748,20 @@ mod tests {
         let i = Imports {
             device: Err("EGL error 0x3003\nsecond".to_owned()),
             display: Ok(()),
+            udmabuf: Err("device: no".to_owned()),
         };
         let text = format!(
-            "noise\n{}\n{}\n",
+            "noise\n{}\n{}\n{}\n",
             import_line("device", &i.device),
-            import_line("display", &i.display)
+            import_line("display", &i.display),
+            import_line("udmabuf", &i.udmabuf)
         );
         assert_eq!(
             parse_import_lines(&text),
             Some(Imports {
                 device: Err("EGL error 0x3003 second".to_owned()),
-                display: Ok(())
+                display: Ok(()),
+                udmabuf: Err("device: no".to_owned())
             })
         );
         assert_eq!(parse_import_lines("gpu-import: device ok\n"), None);

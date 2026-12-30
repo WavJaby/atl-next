@@ -33,17 +33,17 @@ pub struct Args {
     /// The DRM node the allocator uses instead of trying /dev/dri's render then card nodes.
     #[arg(long)]
     drm_node: Option<PathBuf>,
-    /// The allocator tier the gate runs on (atl_gralloc::node::AllocatorTier; the allocator's `--allocator-tier`): `gbm` (default), or `udmabuf` -- forced here whatever atld's import probe would pick, so the tier is gated on hosts whose GPUs import too.
-    /// `udmabuf` where the allocator falls back (device absent or not openable): verdict `ok (1 skipped: udmabuf tier -- host lacks udmabuf)` with the allocator's reason, neither pass nor failure.
+    /// The allocator tier the gate runs on (atl_gralloc::node::AllocatorTier; the allocator's `--allocator-tier`): `gbm` (default), `cpu-udmabuf` or `udmabuf` -- forced here whatever atld's import probe would pick, so the udmabuf tiers are gated on any host. Under them the writer also reads a 1920x1080 buffer and compares its time with a heap copy's (cached memory).
+    /// A udmabuf tier where the allocator falls back (device absent or not openable): verdict `ok (1 skipped: udmabuf tier -- host lacks udmabuf)` with the allocator's reason, neither pass nor failure.
     #[arg(long, default_value = "gbm", value_parser = parse_tier)]
     allocator_tier: AllocatorTier,
-    /// Deliberate check of the "host lacks udmabuf" verdict: with `--allocator-tier udmabuf`, the device is not bound into the allocator's sandbox, so its open fails as on a host without it; the gate must say `host lacks udmabuf`.
+    /// Deliberate check of the "host lacks udmabuf" verdict: with a udmabuf `--allocator-tier`, the device is not bound into the allocator's sandbox, so its open fails as on a host without it; the gate must say `host lacks udmabuf`.
     #[arg(long)]
     break_unbound: bool,
 }
 
 fn parse_tier(s: &str) -> Result<AllocatorTier, String> {
-    AllocatorTier::parse(s).ok_or_else(|| format!("{s}: want gbm or udmabuf"))
+    AllocatorTier::parse(s).ok_or_else(|| format!("{s}: want gbm, cpu-udmabuf or udmabuf"))
 }
 
 /// The gate's outcome for the tier the allocator reported (`gralloc: allocator tier <t> (<why>)`) against the one asked for: Ok(None) = on it; Ok(Some(why)) = udmabuf asked, the host lacks it (the allocator fell back); Err = anything else.
@@ -51,7 +51,7 @@ fn tier_outcome(want: AllocatorTier, log: &str) -> Result<Option<String>, String
     match node::parse_tier_line(log) {
         None => Err("the allocator printed no `allocator tier` line".to_owned()),
         Some((ran, _)) if ran == want => Ok(None),
-        Some((AllocatorTier::Gbm, why)) if want == AllocatorTier::Udmabuf => Ok(Some(why)),
+        Some((AllocatorTier::Gbm, why)) if want != AllocatorTier::Gbm => Ok(Some(why)),
         Some((ran, why)) => Err(format!(
             "allocator tier {} ({why}), asked for {}",
             ran.name(),
@@ -77,7 +77,7 @@ const READY_LINE: &str = "gralloc: ready";
 const COUNTERS_LINE: &str = "gralloc: counters ";
 
 /// Every case each probe role reports, in the order it reports them (crates/atl-gralloc-truth/src/bin/probe.rs). A missing one fails the stage.
-const WRITER_CASES: [&str; 9] = [
+const WRITER_CASES: [&str; 10] = [
     "allocate",
     "describe",
     "id",
@@ -86,6 +86,7 @@ const WRITER_CASES: [&str; 9] = [
     "send-handle",
     "reader-finished",
     "sees-reader-write",
+    "write-only",
     // the line the probe prints last is a case of its own so a probe that died early is not mistaken for one that passed
     "end",
 ];
@@ -179,6 +180,7 @@ fn spawn_probe(
     b: &Broker,
     probe: &Path,
     role: &str,
+    extra: &[&str],
     sock: OwnedFd,
     env: &[(String, String)],
     log: &Path,
@@ -186,6 +188,7 @@ fn spawn_probe(
     let mut cmd = Command::new(probe);
     cmd.arg(role)
         .args(["--sock", PROBE_SOCK_FD])
+        .args(extra)
         .envs(env.iter().cloned());
     let mut s = binder::spawn_of(&cmd, AID_APP, atl_sepolicy::domains::UNTRUSTED_APP)?;
     s.stdin = Some(sock);
@@ -221,7 +224,7 @@ pub fn start_allocator(
         )
         .chain(
             Some(PathBuf::from(node::UDMABUF_DEVICE))
-                .filter(|d| bind_udmabuf && tier == AllocatorTier::Udmabuf && d.exists()),
+                .filter(|d| bind_udmabuf && tier != AllocatorTier::Gbm && d.exists()),
         )
         .collect();
     let Process {
@@ -261,8 +264,8 @@ pub fn allocator(root: &Path, out: &Path) -> Result<PathBuf> {
 
 pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     ensure!(
-        !args.break_unbound || args.allocator_tier == AllocatorTier::Udmabuf,
-        "--break-unbound checks the udmabuf tier: give --allocator-tier udmabuf"
+        !args.break_unbound || args.allocator_tier != AllocatorTier::Gbm,
+        "--break-unbound checks a udmabuf tier: give --allocator-tier cpu-udmabuf or udmabuf"
     );
     let out = crate::build_state::gate_out(root, args.out.as_deref(), &args.host, "gralloc")?;
     let device = out.join("device");
@@ -281,7 +284,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let probe = packages::bin(root, &out, PROBE_PACKAGE, PROBE_BIN)?;
     let mapper_dir = stage_mapper(root, &out)?;
 
-    let test_root = out.join("gralloc-test");
+    // per tier: check's gralloc rows run beside each other
+    let test_root = out.join(format!("gralloc-test-{}", args.allocator_tier.name()));
     binder::fresh_layout_with(&test_root, &vintf::device_hals())?;
     let mut env = crate::stage_env::lib_env(&out)?;
     append_lib_path(&mut env, &mapper_dir);
@@ -342,8 +346,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         )?;
         let writer_log = test_root.join("writer.log");
         let reader_log = test_root.join("reader.log");
-        let mut writer = spawn_probe(&broker, &probe, "writer", a, &env, &writer_log)?;
-        let mut reader = spawn_probe(&broker, &probe, "reader", b, &env, &reader_log)?;
+        // a udmabuf tier: the CPU-read buffers must read as cached memory
+        let cached = args.allocator_tier != AllocatorTier::Gbm;
+        let writer_args: &[&str] = if cached { &["--cached"] } else { &[] };
+        let mut writer = spawn_probe(&broker, &probe, "writer", writer_args, a, &env, &writer_log)?;
+        let mut reader = spawn_probe(&broker, &probe, "reader", &[], b, &env, &reader_log)?;
         let reader_status =
             binder::wait_limited("exit-gralloc-reader", &mut reader.child, PROBE_LIMIT)?;
         let writer_status =
@@ -352,14 +359,22 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         let _ = alloc.wait();
 
         let mut fails = Vec::new();
+        let mut writer_cases = WRITER_CASES.to_vec();
+        if cached {
+            writer_cases.push("cpu-read-cached");
+        }
         for (role, cases, status, log) in [
-            ("writer", &WRITER_CASES[..], writer_status, &writer_log),
+            ("writer", &writer_cases[..], writer_status, &writer_log),
             ("reader", &READER_CASES[..], reader_status, &reader_log),
         ] {
             let text = std::fs::read_to_string(log).unwrap_or_default();
             let ok = status.is_some_and(|s| s.success());
             if status.is_none() {
                 fails.push(format!("{role}: killed after {PROBE_LIMIT:?}"));
+            }
+            // the writer's measured read times (cpu-read-cached)
+            for l in text.lines().filter(|l| l.starts_with("gralloc: read of ")) {
+                println!("{l}");
             }
             let (passes, f) = verdict(role, cases, ok, &text);
             for p in &passes {
@@ -375,6 +390,24 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             fails.push(format!("the allocator panicked:\n{}", alloc_text.trim()));
         }
         // the allocator prints its counters at start and on each change: the last line is the final value (vgem: >= 1, the probe allocation)
+        // the backing per usage (allocator.rs): 0x133 = CPU read + write + GPU sample, 0x130 = written only
+        let udmabuf = args.allocator_tier != AllocatorTier::Gbm;
+        for (usage, on_udmabuf) in [
+            ("0x133", udmabuf),
+            ("0x130", args.allocator_tier == AllocatorTier::Udmabuf),
+        ] {
+            let backing = if on_udmabuf { "udmabuf" } else { "gbm" };
+            let want = format!("gralloc: buffer backing {backing} first used ");
+            let tail = format!("usage {usage})");
+            if !alloc_text
+                .lines()
+                .any(|l| l.starts_with(&want) && l.ends_with(&tail))
+            {
+                fails.push(format!(
+                    "no {backing}-backed buffer of usage {usage} logged"
+                ));
+            }
+        }
         match alloc_text
             .lines()
             .rev()
@@ -382,13 +415,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         {
             Some(line) => {
                 println!("{line}");
-                // the udmabuf tier counted its buffers and GBM picked no layout; the line reprints only when a tier counter first turns non-zero (allocator.rs `log_key`), so later buffers do not show: the tier line is what says every buffer came from the tier (backend.rs routes all of them there)
-                if args.allocator_tier == AllocatorTier::Udmabuf {
+                // a udmabuf tier counted its buffers, none refused, and GBM picked no layout; which buffers took it is the backing lines' check above
+                if udmabuf {
                     let n = counter(line, "alloc_udmabuf").unwrap_or(0);
                     let m = counter(line, "alloc_modifier").unwrap_or(0);
-                    if n < 1 || m != 0 {
+                    let f = counter(line, "udmabuf_to_gbm").unwrap_or(1);
+                    if n < 1 || m != 0 || f != 0 {
                         fails.push(format!(
-                            "alloc_udmabuf={n} alloc_modifier={m}, want >= 1 and 0"
+                            "alloc_udmabuf={n} alloc_modifier={m} udmabuf_to_gbm={f}, want >= 1, 0 and 0"
                         ));
                     }
                 }

@@ -181,6 +181,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["block-ads"], true, true),
     Row::new(&["keystore"], true, true),
     Row::new(&["gralloc"], true, true),
+    // CPU-read buffers on udmabuf, read at cached speed
+    Row::new(&["gralloc", "--allocator-tier", "cpu-udmabuf"], true, true),
     // frame-time bounds
     Row::new(&["composer"], true, true).serial(),
     Row::new(&["instrument"], true, true),

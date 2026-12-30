@@ -31,6 +31,7 @@ use atl_gralloc::format::{
 use atl_gralloc::{node, usage};
 use atl_gralloc_dmabuf::{Mapping, SYNC_READ, SYNC_WRITE, begin_cpu_access, end_cpu_access};
 use atl_gralloc_service::backend::{Backend, DRM_DIR};
+use atl_gralloc_service::udmabuf::{self, Udmabuf};
 use clap::Parser;
 
 /// Buffer edge in pixels: the size the gralloc gate allocates.
@@ -152,6 +153,7 @@ fn main() -> ExitCode {
 fn renderer(render: &str, render_env: &[String]) -> Result<node::Renderer> {
     // the Backend's GBM thread has ended when this returns (Backend's Drop joins it): no other thread runs below
     let buf = gralloc_buffer(Path::new(render)).map_err(|e| format!("gralloc buffer: {e:#}"));
+    let udmabuf = udmabuf_buffer().map_err(|e| format!("udmabuf buffer: {e:#}"));
     for kv in render_env {
         let (k, v) = kv
             .split_once('=')
@@ -188,27 +190,70 @@ fn renderer(render: &str, render_env: &[String]) -> Result<node::Renderer> {
         gl.check("glGetString")?;
         r
     };
-    import_lines(&host, &buf, &display);
+    import_lines(&host, &buf, &udmabuf, &display);
     Ok(r)
 }
 
-/// The two [`node::IMPORT_LINE`]s atld chooses gralloc's allocator tier from (node::choose_allocator_tier), under the apps' render path: does `buf` (GBM, LINEAR, as the allocator's GBM tier gives it) import on `device` -- the EGL device the app's driver renders on -- as a complete FBO (the driver's `buffer tier import`), and on the desktop's Wayland display as a texture (GDK's GL import)?
+/// A udmabuf buffer as the allocator's udmabuf backing gives a CPU-read window buffer.
+fn udmabuf_buffer() -> Result<Buffer> {
+    let device = Udmabuf::open(Path::new(udmabuf::DEVICE)).context(udmabuf::DEVICE)?;
+    let checked = Descriptor {
+        name: b"udmabuf".to_vec(),
+        width: EDGE,
+        height: EDGE,
+        layer_count: 1,
+        format: RGBA_8888,
+        usage: usage::CPU_MASK | usage::GPU_TEXTURE,
+        reserved_size: 0,
+        option_names: vec![],
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+    }
+    .check()
+    .map_err(|e| anyhow!("descriptor refused: {e}"))?;
+    let (pitch, size) = udmabuf::layout(&checked).map_err(|e| anyhow!(e))?;
+    Ok(Buffer {
+        fd: device.create(size).context("UDMABUF_CREATE")?,
+        offset: 0,
+        pitch,
+        size,
+        modifier: DRM_FORMAT_MOD_LINEAR,
+    })
+}
+
+/// The three [`node::IMPORT_LINE`]s atld chooses gralloc's allocator tier from (node::choose_allocator_tier), under the apps' render path: does `buf` (GBM, LINEAR, as the allocator's GBM backing gives it), and does `udmabuf`, import on `device` -- the EGL device the app's driver renders on -- as a complete FBO (the driver's `buffer tier import`), and on the desktop's Wayland display as a texture (GDK's GL import)?
 fn import_lines(
     host: &std::sync::Arc<Host>,
     buf: &std::result::Result<Buffer, String>,
+    udmabuf: &std::result::Result<Buffer, String>,
     device: &Display,
 ) {
-    let on = |display: &Display, fbo: bool| -> std::result::Result<(), String> {
+    let on = |buf: &std::result::Result<Buffer, String>,
+              display: &Display,
+              fbo: bool|
+     -> std::result::Result<(), String> {
         let b = buf.as_ref().map_err(Clone::clone)?;
         import_once(display, b, DRM_FORMAT_ABGR8888, fbo).map_err(|e| format!("{e:#}"))
     };
-    let dev = on(device, true);
-    let disp = host
+    let wayland = host
         .wayland_display_node()
-        .map_err(|e| format!("no Wayland display: {e:#}"))
-        .and_then(|w| on(&w.display, false));
+        .map_err(|e| format!("no Wayland display: {e:#}"));
+    let both = |buf| {
+        (
+            on(buf, device, true),
+            wayland
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|w| on(buf, &w.display, false)),
+        )
+    };
+    let (dev, disp) = both(buf);
+    let (udev, udisp) = both(udmabuf);
     out(&node::import_line("device", &dev));
     out(&node::import_line("display", &disp));
+    let udmabuf = udev
+        .map_err(|e| format!("device: {e}"))
+        .and_then(|()| udisp.map_err(|e| format!("display: {e}")));
+    out(&node::import_line("udmabuf", &udmabuf));
 }
 
 /// Imports `b` on `display` as an EGLImage bound to a texture (a renderbuffer where the driver refuses that) and, with `fbo`, as a complete framebuffer.
