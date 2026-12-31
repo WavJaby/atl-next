@@ -502,6 +502,7 @@ fn main() -> Result<()> {
         atl_services::tasks::Tasks::new(monitor, a.declare_display, a.locale)
             .map_err(anyhow::Error::msg)?
             .with_game_size_compat(a.game_size_compat == "on")
+            .with_touchscreen(system.features.has("android.hardware.touchscreen", 0))
             .with_night(match a.desktop_night.as_deref() {
                 Some(scheme) => atl_services::night::Night::Desktop {
                     dark: scheme == "dark",

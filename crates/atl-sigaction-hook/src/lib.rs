@@ -2,9 +2,10 @@
 //! The process-wide seam where a host signal handler is installed: an executable that invokes `interpose!()` defines `sigaction`, `signal`, `bsd_signal`, `sigset`, `sysv_signal` (exported, `link_arg`), so every library's call binds to it ahead of libsigchain and libc. Each forwards to the next definition (`dlsym(RTLD_NEXT)`: libsigchain where the executable links it, else libc), then calls the hook a later-loaded library registers through the exported setter `SETTER` -- the native bridge wraps the new kernel action there, so a handler a host library installs at any time runs on the host thread pointer (atl-native-bridge engine/signal.rs).
 //! A macro, not `#[no_mangle]` items here: an rlib's definitions would also be pulled into every cdylib linking this crate, binding that library's own calls to a copy whose RTLD_NEXT skips libsigchain.
 //! `bsd_signal` goes through `signal` (as sigchain's own does on LP64-less targets): glibc's is an alias of its `signal`, which would skip sigchain. `sigset` / `sysv_signal` forward to libc's (sigchain has none).
+//! The same seam for the environment: `setenv` / `unsetenv` forward to libc's, then call the hook of `ENV_SETTER` with the name -- the native bridge copies the change into the guest libc's environment (atl-native-bridge environ.rs).
 //! Boundary crate (C ABI exports, `dlsym`).
 
-use std::ffi::{CStr, c_int};
+use std::ffi::{CStr, c_char, c_int};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[doc(hidden)]
@@ -17,20 +18,90 @@ pub type Setter = unsafe extern "C" fn(Hook);
 /// The setter's symbol name, looked up with `dlsym(RTLD_DEFAULT)`; absent in a process whose executable does not invoke `interpose!()`.
 pub const SETTER: &CStr = c"atl_sigaction_hook_set";
 /// The interposed functions; with `SETTER` the executable's exported symbols (xtask-harness's hwui bindings gate holds the launcher's reverse row to these).
-pub const INTERPOSED: [&str; 5] = ["sigaction", "signal", "bsd_signal", "sigset", "sysv_signal"];
+pub const INTERPOSED: [&str; 7] = [
+    "sigaction",
+    "signal",
+    "bsd_signal",
+    "sigset",
+    "sysv_signal",
+    "setenv",
+    "unsetenv",
+];
+/// What the environment hook receives: the name a successful `setenv` / `unsetenv` was called with. It may run under the caller's environment lock (Rust `std::env::set_var`): read with libc `getenv`.
+pub type EnvHook = extern "C" fn(*const c_char);
+/// The exported setter's type.
+pub type EnvSetter = unsafe extern "C" fn(EnvHook);
+/// As [`SETTER`], for the environment hook.
+pub const ENV_SETTER: &CStr = c"atl_env_hook_set";
 
 /// The linker argument exporting the interposer from an executable (executables export no symbols by default).
 pub fn link_arg() -> String {
-    let setter = SETTER.to_str().expect("SETTER is ASCII");
+    let setters = [SETTER, ENV_SETTER].map(|s| s.to_str().expect("setter names are ASCII"));
     let syms: Vec<String> = INTERPOSED
         .iter()
-        .chain(std::iter::once(&setter))
+        .chain(&setters)
         .map(|s| format!("--export-dynamic-symbol={s}"))
         .collect();
     format!("-Wl,{}", syms.join(","))
 }
 
 static HOOK: AtomicUsize = AtomicUsize::new(0);
+static ENV_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+#[doc(hidden)]
+pub fn set_env_hook(h: EnvHook) {
+    ENV_HOOK.store(h as usize, Ordering::Release);
+}
+
+fn env_changed(name: *const c_char) {
+    let h = ENV_HOOK.load(Ordering::Acquire);
+    if h != 0 {
+        // SAFETY: only `set_env_hook` stores here, from an `EnvHook`.
+        let h = unsafe { std::mem::transmute::<usize, EnvHook>(h) };
+        h(name);
+    }
+}
+
+type SetenvFn = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int;
+type UnsetenvFn = unsafe extern "C" fn(*const c_char) -> c_int;
+
+/// # Safety
+/// libc's `setenv` contract.
+#[doc(hidden)]
+pub unsafe fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let f = next(&NEXT, c"setenv");
+    if f == 0 {
+        // SAFETY: this thread's errno.
+        unsafe { *libc::__errno_location() = libc::ENOSYS };
+        return -1;
+    }
+    // SAFETY: the next `setenv` has libc's signature; the arguments are the caller's.
+    let rc = unsafe { std::mem::transmute::<usize, SetenvFn>(f)(name, value, overwrite) };
+    if rc == 0 {
+        env_changed(name);
+    }
+    rc
+}
+
+/// # Safety
+/// libc's `unsetenv` contract.
+#[doc(hidden)]
+pub unsafe fn unsetenv(name: *const c_char) -> c_int {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let f = next(&NEXT, c"unsetenv");
+    if f == 0 {
+        // SAFETY: this thread's errno.
+        unsafe { *libc::__errno_location() = libc::ENOSYS };
+        return -1;
+    }
+    // SAFETY: the next `unsetenv` has libc's signature.
+    let rc = unsafe { std::mem::transmute::<usize, UnsetenvFn>(f)(name) };
+    if rc == 0 {
+        env_changed(name);
+    }
+    rc
+}
 
 #[doc(hidden)]
 pub fn set(h: Hook) {
@@ -173,6 +244,25 @@ macro_rules! interpose {
             $crate::set(h)
         }
         const _: $crate::Setter = atl_sigaction_hook_set;
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn setenv(
+            name: *const ::std::ffi::c_char,
+            value: *const ::std::ffi::c_char,
+            overwrite: ::std::ffi::c_int,
+        ) -> ::std::ffi::c_int {
+            // SAFETY: the caller's arguments under libc's contract.
+            unsafe { $crate::setenv(name, value, overwrite) }
+        }
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn unsetenv(name: *const ::std::ffi::c_char) -> ::std::ffi::c_int {
+            // SAFETY: the caller's argument under libc's contract.
+            unsafe { $crate::unsetenv(name) }
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn atl_env_hook_set(h: $crate::EnvHook) {
+            $crate::set_env_hook(h)
+        }
+        const _: $crate::EnvSetter = atl_env_hook_set;
     };
 }
 
@@ -181,7 +271,8 @@ mod tests {
     #[test]
     fn link_arg_exports_setter() {
         // the macro's setter fn name must equal SETTER (dlsym finds it by that name)
-        assert!(super::link_arg().ends_with("--export-dynamic-symbol=atl_sigaction_hook_set"));
+        assert!(super::link_arg().ends_with("--export-dynamic-symbol=atl_sigaction_hook_set,--export-dynamic-symbol=atl_env_hook_set"));
+        assert_eq!(super::ENV_SETTER, c"atl_env_hook_set");
         assert_eq!(super::SETTER, c"atl_sigaction_hook_set");
     }
 }

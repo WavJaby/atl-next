@@ -1662,6 +1662,7 @@ impl ActivityTasks {
             &self.tasks.display(),
             self.tasks.locale(),
             self.tasks.night(),
+            self.tasks.touchscreen(),
         )
     }
 
@@ -2862,7 +2863,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// getDeviceConfigurationInfo over the global configuration: input fields undefined (0) until the platform layer supplies input -> no features; the GL ES version passes through
+    /// getDeviceConfigurationInfo over the global configuration (no touchscreen feature): NOTOUCH (1), QWERTY (2) -> the hard-keyboard feature, NONAV (1); the GL ES version passes through
     /// (0x30001 = ES 3.1). Then AOSP's derivation on a configuration with a QWERTY keyboard (2) and a d-pad (2): both features; NOKEYS (1) and NONAV (1) give none (the break).
     #[test]
     fn device_configuration_info_follows_the_global_configuration() {
@@ -2871,8 +2872,11 @@ pub(crate) mod tests {
         assert_eq!(
             info,
             ConfigurationInfo {
+                req_touch_screen: 1,
+                req_keyboard_type: 2,
+                req_navigation: 1,
+                req_input_features: INPUT_FEATURE_HARD_KEYBOARD,
                 req_gl_es_version: 0x30001,
-                ..ConfigurationInfo::default()
             }
         );
         let keys = Configuration {

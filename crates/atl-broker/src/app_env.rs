@@ -79,6 +79,14 @@ mod tests {
         );
     }
 
+    /// Every desktop variable forwarded to the sandbox stays out of the guest's environment.
+    #[test]
+    fn forwarded_names_are_host_only() {
+        for name in APP_ENV {
+            assert!(atl_android_paths::env::is_host_only(name), "{name}");
+        }
+    }
+
     /// Each name once: a duplicate would be a second reason recorded for one variable.
     #[test]
     fn names_are_unique() {

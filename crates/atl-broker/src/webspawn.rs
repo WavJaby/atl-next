@@ -24,13 +24,22 @@ use crate::Mount;
 
 /// The variable naming the app's end of the channel (an inherited fd).
 pub const FD_ENV: &str = "ATL_WEBSPAWN_FD";
-/// Where every app sandbox shows the shim: a directory of its own on the app's PATH ([`APP_PATH`]), since WebKit runs `flatpak-spawn` by name.
+/// Where every app sandbox shows the shim: a directory of its own on the app's PATH ([`add_shim_to_path`]), since WebKit runs `flatpak-spawn` by name.
 pub const SHIM_DIR: &str = "/.atl-bin";
 pub const SHIM_AT: &str = "/.atl-bin/flatpak-spawn";
 /// What the shim writes to its stderr (the app's log) before the reason, and only when it exits 1: a refused or failed start, or a probe without a channel. The app gate fails on any such line.
 pub const SHIM_FAILED: &str = "flatpak-spawn: ";
-/// The app's PATH: GLib's search path when PATH is unset (`/bin:/usr/bin:.`, gspawn.c) without the cwd, then [`SHIM_DIR`]; every name found before keeps resolving as before.
-pub const APP_PATH: &str = "/bin:/usr/bin:/.atl-bin";
+/// Puts [`SHIM_DIR`] on the spawn's PATH, after what it names (atld: init's, atl-android-paths `env::PATH`); a spawn with none gets GLib's search path for that case (`/bin:/usr/bin:.`, gspawn.c) without the cwd, so every name found before keeps resolving.
+pub(crate) fn add_shim_to_path(env: &mut Vec<(OsString, OsString)>) {
+    let mut path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map_or_else(|| OsString::from("/bin:/usr/bin"), |(_, v)| v.clone());
+    path.push(":");
+    path.push(SHIM_DIR);
+    env.push(("PATH".into(), path));
+}
 /// The file whose existence switches WebKit to the Flatpak route (wtf/glib Sandbox.cpp `isInsideFlatpak`); empty: nothing reads its content on this route.
 pub const FLATPAK_INFO: &str = "/.flatpak-info";
 /// Fds per request, in order: WebKit's socket for the child, the reply socket, stdout, stderr.

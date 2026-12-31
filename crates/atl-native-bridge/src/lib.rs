@@ -17,6 +17,8 @@ pub mod elf;
 #[allow(unsafe_code)]
 pub mod engine;
 #[allow(unsafe_code)]
+mod environ;
+#[allow(unsafe_code)]
 mod exports;
 #[allow(unsafe_code)]
 mod loader;

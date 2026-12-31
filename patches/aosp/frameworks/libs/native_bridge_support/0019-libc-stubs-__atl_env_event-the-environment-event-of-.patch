@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 04:08:08 +0800
+Subject: [PATCH] libc stubs: __atl_env_event, the environment event of the
+ host
+
+Upstream-Status: Inappropriate [ATL native bridge seam]
+Patch-Reason: the guest libc reaches the host only through an interceptable stub defined in the NBS libc
+---
+SPDX-License-Identifier: Apache-2.0
+ android_api/libc/stubs_arm.cpp     | 6 ++++++
+ android_api/libc/stubs_arm64.cpp   | 6 ++++++
+ android_api/libc/stubs_riscv64.cpp | 6 ++++++
+ android_api/libc/stubs_x86_64.cpp  | 6 ++++++
+ 4 files changed, 24 insertions(+)
+
+diff --git a/android_api/libc/stubs_arm.cpp b/android_api/libc/stubs_arm.cpp
+index 74f510152ac3fbf64b28bb852b2975e186b63510..117d570419095ecaea81f37bd7d0dfcdfc8a2ed6 100644
+--- a/android_api/libc/stubs_arm.cpp
++++ b/android_api/libc/stubs_arm.cpp
+@@ -17,6 +17,7 @@
+ // clang-format off
+ #include "native_bridge_support/vdso/interceptable_functions.h"
+ 
++DEFINE_INTERCEPTABLE_STUB_FUNCTION(__atl_env_event);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__clone_for_fork);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_thread_stack_top);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(android_crash_detail_register);
+@@ -57,7 +58,11 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_setspecific);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_sigqueue);
+ DEFINE_INTERCEPTABLE_STUB_VARIABLE(environ);
+ 
++// set once __atl_env_event is bound: bionic getenv.c / setenv.c call it only then
++extern "C" int __atl_env_ready = 0;
++
+ static void __attribute__((constructor(0))) init_stub_library() {
++  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __atl_env_event);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __clone_for_fork);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_thread_stack_top);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", android_crash_detail_register);
+@@ -97,5 +102,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_setspecific);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_sigqueue);
+   INIT_INTERCEPTABLE_STUB_VARIABLE("libc.so", environ);
++  __atl_env_ready = 1;
+ }
+ // clang-format on
+diff --git a/android_api/libc/stubs_arm64.cpp b/android_api/libc/stubs_arm64.cpp
+index 21bfe78df1be62741060d96ecfef6b7c5aead541..7132529cd1984a33e45f394ce1929e0873e67160 100644
+--- a/android_api/libc/stubs_arm64.cpp
++++ b/android_api/libc/stubs_arm64.cpp
+@@ -17,6 +17,7 @@
+ // clang-format off
+ #include "native_bridge_support/vdso/interceptable_functions.h"
+ 
++DEFINE_INTERCEPTABLE_STUB_FUNCTION(__atl_env_event);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__clone_for_fork);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_h_errno);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_thread_stack_top);
+@@ -93,7 +94,11 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(pthread_sigqueue);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(time);
+ DEFINE_INTERCEPTABLE_STUB_VARIABLE(environ);
+ 
++// set once __atl_env_event is bound: bionic getenv.c / setenv.c call it only then
++extern "C" int __atl_env_ready = 0;
++
+ static void __attribute__((constructor(0))) init_stub_library() {
++  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __atl_env_event);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __clone_for_fork);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_h_errno);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_thread_stack_top);
+@@ -169,5 +174,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", pthread_sigqueue);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", time);
+   INIT_INTERCEPTABLE_STUB_VARIABLE("libc.so", environ);
++  __atl_env_ready = 1;
+ }
+ // clang-format on
+diff --git a/android_api/libc/stubs_riscv64.cpp b/android_api/libc/stubs_riscv64.cpp
+index 177b8ae26a3f4a6d1fa462e47fd0da200ac16b1e..c7ab970f6e034fcf116fe09623e016302bfd6dd0 100644
+--- a/android_api/libc/stubs_riscv64.cpp
++++ b/android_api/libc/stubs_riscv64.cpp
+@@ -17,6 +17,7 @@
+ // clang-format off
+ #include "native_bridge_support/vdso/interceptable_functions.h"
+ 
++DEFINE_INTERCEPTABLE_STUB_FUNCTION(__atl_env_event);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__clone_for_fork);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_thread_stack_top);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__pthread_cleanup_pop);
+@@ -118,7 +119,11 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(sigsetjmp);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(time);
+ DEFINE_INTERCEPTABLE_STUB_VARIABLE(environ);
+ 
++// set once __atl_env_event is bound: bionic getenv.c / setenv.c call it only then
++extern "C" int __atl_env_ready = 0;
++
+ static void __attribute__((constructor(0))) init_stub_library() {
++  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __atl_env_event);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __clone_for_fork);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_thread_stack_top);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __pthread_cleanup_pop);
+@@ -219,5 +224,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", sigsetjmp);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", time);
+   INIT_INTERCEPTABLE_STUB_VARIABLE("libc.so", environ);
++  __atl_env_ready = 1;
+ }
+ // clang-format on
+diff --git a/android_api/libc/stubs_x86_64.cpp b/android_api/libc/stubs_x86_64.cpp
+index 27908716c2b9a132240813ec67c57f3ef92eedf2..2314ff1ceab6733623249e4a387fc0746312b8d5 100644
+--- a/android_api/libc/stubs_x86_64.cpp
++++ b/android_api/libc/stubs_x86_64.cpp
+@@ -21,6 +21,7 @@
+ // clang-format off
+ #include "native_bridge_support/vdso/interceptable_functions.h"
+ 
++DEFINE_INTERCEPTABLE_STUB_FUNCTION(__atl_env_event);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__clone_for_fork);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_h_errno);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(__get_thread_stack_top);
+@@ -99,7 +100,11 @@ DEFINE_INTERCEPTABLE_STUB_FUNCTION(sigaction64);
+ DEFINE_INTERCEPTABLE_STUB_FUNCTION(time);
+ DEFINE_INTERCEPTABLE_STUB_VARIABLE(environ);
+ 
++// set once __atl_env_event is bound: bionic getenv.c / setenv.c call it only then
++extern "C" int __atl_env_ready = 0;
++
+ static void __attribute__((constructor(0))) init_stub_library() {
++  INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __atl_env_event);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __clone_for_fork);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_h_errno);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", __get_thread_stack_top);
+@@ -177,5 +182,6 @@ static void __attribute__((constructor(0))) init_stub_library() {
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", sigaction64);
+   INIT_INTERCEPTABLE_STUB_FUNCTION("libc.so", time);
+   INIT_INTERCEPTABLE_STUB_VARIABLE("libc.so", environ);
++  __atl_env_ready = 1;
+ }
+ // clang-format on

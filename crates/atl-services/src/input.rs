@@ -4,6 +4,7 @@
 use atl_aidl::aidl::android::hardware::input::IInputManager::{
     BnInputManager, EnforcePermission, IInputManager,
 };
+use atl_parcelables::android::content::res::Configuration;
 use atl_parcelables::android::view::{InputDevice, PointerIcon};
 use atl_parcelables::codecs::android::view::InputDevice::set_key_character_map;
 use binder::{BinderFeatures, ExceptionCode, Interface, SpIBinder, Status, ThreadState};
@@ -13,16 +14,14 @@ use crate::packages::Permissions;
 use crate::tasks::Tasks;
 use crate::ui_agents::{AppProcess, UiAgents};
 use atl_services_types::input_devices::{
-    KEYBOARD, POINTER, SOURCE_KEYBOARD, SOURCE_MOUSE, SOURCE_TOUCHPAD, SOURCE_TOUCHSCREEN,
-    TOUCHPAD, TOUCHSCREEN, VIRTUAL_KEYBOARD,
+    DEVICES, KEYBOARD, KEYBOARD_TYPE_ALPHABETIC, POINTER, SOURCE_TOUCHSCREEN, TOUCHPAD,
+    TOUCHSCREEN, VIRTUAL_KEYBOARD,
 };
 use atl_services_wire::ui_agent::IUiAgent;
 use std::sync::Arc;
 
 /// The interface name counters use.
 const INTERFACE: &str = "IInputManager";
-/// InputDevice.KEYBOARD_TYPE_ALPHABETIC; pointer devices have no keyboard type (KEYBOARD_TYPE_NONE = 0).
-const KEYBOARD_TYPE_ALPHABETIC: i32 = 2;
 /// Display.INVALID_DISPLAY: the Builder default, a device not tied to a display.
 const INVALID_DISPLAY: i32 = -1;
 /// PointerIcon.TYPE_ARROW (TYPE_DEFAULT): what a custom icon shows until the image cursor lands.
@@ -86,55 +85,56 @@ fn keyboard_keys(layout: &atl_libinput::KeyLayoutMap) -> BTreeSet<i32> {
 
 /// The desktop's devices with their key maps (see the module doc and [`KeyMaps::of`]).
 fn devices(maps: &KeyMaps) -> Vec<InputDevice> {
-    let base = InputDevice {
-        key_character_map: maps.virtual_map.clone(),
-        generation: 1,
-        usi_version_major: -1,
-        usi_version_minor: -1,
-        associated_display_id: INVALID_DISPLAY,
-        enabled: true,
-        ..InputDevice::default()
+    DEVICES
+        .iter()
+        .map(|d| InputDevice {
+            id: d.id,
+            name: Some(d.name.into()),
+            descriptor: Some(d.descriptor.into()),
+            sources: d.sources,
+            keyboard_type: d.keyboard_type,
+            // only the physical keyboard has its own map ([`KeyMaps::of`])
+            key_character_map: maps.of(d.id).unwrap_or(&maps.virtual_map).to_vec(),
+            generation: 1,
+            usi_version_major: -1,
+            usi_version_minor: -1,
+            associated_display_id: INVALID_DISPLAY,
+            enabled: true,
+            ..InputDevice::default()
+        })
+        .collect()
+}
+
+/// Configuration.TOUCHSCREEN_NOTOUCH / _FINGER, KEYBOARD_NOKEYS / _QWERTY, NAVIGATION_NONAV, KEYBOARDHIDDEN_NO / HARDKEYBOARDHIDDEN_NO, NAVIGATIONHIDDEN_YES.
+const TOUCHSCREEN_NOTOUCH: i32 = 1;
+const TOUCHSCREEN_FINGER: i32 = 3;
+const KEYBOARD_NOKEYS: i32 = 1;
+const KEYBOARD_QWERTY: i32 = 2;
+const NAVIGATION_NONAV: i32 = 1;
+const KEYBOARDHIDDEN_NO: i32 = 1;
+const HARDKEYBOARDHIDDEN_NO: i32 = 1;
+const NAVIGATIONHIDDEN_YES: i32 = 2;
+
+/// The input fields of the global configuration (DisplayContent.computeScreenConfiguration, then PhoneWindowManager.adjustConfigurationLw) over [`DEVICES`]; `touchscreen`: the device declares FEATURE_TOUCHSCREEN (mIsTouchDevice).
+/// Every row is internal and no lid exists, so the keyboard is never hidden. No row has a d-pad or trackball source: NONAV, hence navigationHidden.
+pub(crate) fn set_input_configuration(config: &mut Configuration, touchscreen: bool) {
+    let physical = || DEVICES.iter().filter(|d| d.id >= 0);
+    let finger =
+        touchscreen && physical().any(|d| d.sources & SOURCE_TOUCHSCREEN == SOURCE_TOUCHSCREEN);
+    config.touchscreen = if finger {
+        TOUCHSCREEN_FINGER
+    } else {
+        TOUCHSCREEN_NOTOUCH
     };
-    vec![
-        InputDevice {
-            id: VIRTUAL_KEYBOARD,
-            name: Some("Virtual".into()),
-            descriptor: Some("atl:virtual-keyboard".into()),
-            sources: SOURCE_KEYBOARD,
-            keyboard_type: KEYBOARD_TYPE_ALPHABETIC,
-            ..base.clone()
-        },
-        InputDevice {
-            id: POINTER,
-            name: Some("ATL pointer".into()),
-            descriptor: Some("atl:pointer".into()),
-            sources: SOURCE_MOUSE,
-            ..base.clone()
-        },
-        InputDevice {
-            id: KEYBOARD,
-            name: Some("ATL keyboard".into()),
-            descriptor: Some("atl:keyboard".into()),
-            sources: SOURCE_KEYBOARD,
-            keyboard_type: KEYBOARD_TYPE_ALPHABETIC,
-            key_character_map: maps.keyboard_map.clone(),
-            ..base.clone()
-        },
-        InputDevice {
-            id: TOUCHSCREEN,
-            name: Some("ATL touchscreen".into()),
-            descriptor: Some("atl:touchscreen".into()),
-            sources: SOURCE_TOUCHSCREEN,
-            ..base.clone()
-        },
-        InputDevice {
-            id: TOUCHPAD,
-            name: Some("ATL touchpad".into()),
-            descriptor: Some("atl:touchpad".into()),
-            sources: SOURCE_MOUSE | SOURCE_TOUCHPAD,
-            ..base
-        },
-    ]
+    config.keyboard = if physical().any(|d| d.keyboard_type == KEYBOARD_TYPE_ALPHABETIC) {
+        KEYBOARD_QWERTY
+    } else {
+        KEYBOARD_NOKEYS
+    };
+    config.navigation = NAVIGATION_NONAV;
+    config.keyboard_hidden = KEYBOARDHIDDEN_NO;
+    config.hard_keyboard_hidden = HARDKEYBOARDHIDDEN_NO;
+    config.navigation_hidden = NAVIGATIONHIDDEN_YES;
 }
 
 impl IInputManager for InputManager {
@@ -305,6 +305,7 @@ mod tests {
     use super::*;
 
     use atl_services_types::display_model::DisplayModel;
+    use atl_services_types::input_devices::SOURCE_MOUSE;
 
     /// android/keycodes.h AKEYCODE_A, AKEYCODE_BUTTON_A; android/input.h AINPUT_SOURCE_ANY.
     const A: i32 = 29;

@@ -1104,7 +1104,12 @@ pub fn notify_resized(tasks: &Tasks<SpIBinder>, task: TaskId) -> usize {
         // global = the window's process configuration (WindowState.getProcessGlobalConfiguration); ViewRootImpl hands a differing one to the process
         let global = match tasks.window_pid(client) {
             Some(pid) => activity::process_configuration(tasks, pid),
-            None => activity::global_configuration(&display, tasks.locale(), tasks.night()),
+            None => activity::global_configuration(
+                &display,
+                tasks.locale(),
+                tasks.night(),
+                tasks.touchscreen(),
+            ),
         };
         let merged = MergedConfiguration {
             global,

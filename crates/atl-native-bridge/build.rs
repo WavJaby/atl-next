@@ -186,6 +186,8 @@ const SHIMS: &[&str] = &[
     "pthread_gettid_np",
     // intercepts.rs `clone_for_fork`: bionic `fork()`'s clone step (the one NBS leaves to the bridge): glibc `fork`, then the child's record carries its own tid and cached pid
     "__clone_for_fork",
+    // environ.rs: a guest getenv miss or environment change
+    "__atl_env_event",
     // intercepts.rs: ends the start routine's guest call (`Engine::end_call`)
     "pthread_exit",
     // intercepts.rs: the guest destructor wrapped for glibc's thread-exit list, as NBS cxa_trampolines.cc wraps it for the host's
@@ -1016,6 +1018,8 @@ const ILP32_SHIMS: &[&str] = &[
     "pthread_exit",
     // intercepts.rs: no argument, an int result; the child's record is written by the guest's own layout (thread.rs `abi`)
     "__clone_for_fork",
+    // environ.rs: an int and a string
+    "__atl_env_event",
     // intercepts.rs: a guest function and its argument, both lane values, kept as words; the dso handle unused
     "native_bridge___cxa_thread_atexit_impl",
     // intercepts.rs `BY_HANDLE`: the handle mapped, the rest lane values or pointers to ints, chars and `sched_param` (one int on both)
@@ -1143,6 +1147,8 @@ fn libc_interface(
         .collect();
     text.push_str(&cxa_thread_atexit_decl(up)?);
     text.push_str(&clone_for_fork_decl(up)?);
+    // patches/aosp/bionic getenv.c declares it; no header does
+    text.push_str("extern \"C\" void __atl_env_event(int, const char*);\n");
     let mut also = Vec::new();
     for h in LIBC_EXTRA_HEADERS {
         let path = up.aosp(h);
