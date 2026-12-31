@@ -89,8 +89,8 @@ reason = "intended: libsigchain leads the loader's DT_NEEDED for ART's fault han
 [[reverse]]
 to = "atl-app-launcher"
 max_bindings = 13
-symbols = ["sigaction", "signal", "bsd_signal", "sigset", "sysv_signal"]
-reason = "intended: the executable's sigaction interposer (atl-sigaction-hook) must bind every library's call so the native bridge wraps each new kernel action; forwards to libsigchain. 13 = zygote + app process logs together (measured 2026-12-04 in the window hwui stage, 2 runs identical; 11 before app processes became zygote forks)"
+symbols = ["sigaction", "signal", "bsd_signal", "sigset", "sysv_signal", "setenv", "unsetenv"]
+reason = "intended: the executable's sigaction interposer (atl-sigaction-hook) must bind every library's call so the native bridge wraps each new kernel action; forwards to libsigchain. setenv / unsetenv bind here too, so each host change reaches the guest libc. 13 = zygote + app process logs together (measured 2026-12-04 in the window hwui stage, 2 runs identical; 11 before app processes became zygote forks)"
 
 [[reverse]]
 to = "libatl_platform_ui_linux.so"
