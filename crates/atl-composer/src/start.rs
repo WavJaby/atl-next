@@ -151,8 +151,8 @@ pub struct UiStart {
 enum StartKind {
     Window {
         to_start: mpsc::Sender<Handoff>,
-        /// TASK_INFO: register before the window is up
-        certain: bool,
+        /// TASK_INFO answered certain: register before the window is up. The launch Task
+        certain: Option<i32>,
     },
     Dormant(Dormant),
 }
@@ -469,8 +469,9 @@ pub fn open_window(
         }));
     };
     // break `display-always-certain`: TASK_INFO's answer is ignored, so an app off atld's start monitor binds there and relaunches; break `always-wait-settled`: REGISTER always waits for the window
-    let certain = (spec.certain || cfg!(feature = "break-display-always-certain"))
-        && !cfg!(feature = "break-always-wait-settled");
+    let certain = ((spec.certain || cfg!(feature = "break-display-always-certain"))
+        && !cfg!(feature = "break-always-wait-settled"))
+    .then_some(spec.task);
     let thread_painted = Arc::clone(&painted);
     let (to_start, handoff) = mpsc::channel();
     std::thread::Builder::new()
@@ -535,6 +536,7 @@ pub(crate) fn open(
         spec.splash,
         started,
         painted,
+        spec.certain,
     )
 }
 
@@ -574,8 +576,8 @@ pub fn start(host: Arc<dyn VmHost>, window: Option<UiStart>) -> Result<Arc<Compo
     let composer = Arc::clone(&parts.composer);
     match window.map(|w| w.kind) {
         Some(StartKind::Window { to_start, certain }) => {
-            let handoff = if certain {
-                Handoff::Registered(register_starting(parts)?)
+            let handoff = if let Some(task) = certain {
+                Handoff::Registered(register_starting(parts, task)?)
             } else {
                 Handoff::Unregistered(parts)
             };
@@ -607,15 +609,18 @@ struct Starting {
     composer: Arc<Composer>,
     input: InputSender<Message>,
     ui: Arc<UiShared>,
+    /// the launch Task while no window of it is installed: the services hold its launch until a size, or none
+    unsized_task: Option<i32>,
 }
 
 impl Starting {
     /// Brings `window` up (None: it did not open) and publishes the result. The window's monitor report waits for its placement (task_reports.rs); nothing else waits for it.
-    fn complete(self, window: Option<OpenWindow>) -> Result<(), String> {
+    fn complete(mut self, window: Option<OpenWindow>) -> Result<(), String> {
         let Some(window) = window else {
             return Ok(());
         };
         let (process, _) = install_window(&*self.host, &self.composer, &self.input, window)?;
+        self.unsized_task = None;
         self.ui.publish_with(Some(process), Process::window_added);
         Ok(())
     }
@@ -624,11 +629,14 @@ impl Starting {
 impl Drop for Starting {
     fn drop(&mut self) {
         self.ui.publish_with(None, Process::window_added);
+        if let Some(task) = self.unsized_task {
+            crate::task_reports::send_first_size(task, None);
+        }
     }
 }
 
 /// UI mode and REGISTER on the main thread, the window still coming up.
-fn register_starting(parts: StartParts) -> Result<Starting, String> {
+fn register_starting(parts: StartParts, task: i32) -> Result<Starting, String> {
     let StartParts {
         host,
         composer,
@@ -643,6 +651,7 @@ fn register_starting(parts: StartParts) -> Result<Starting, String> {
         host,
         composer,
         input,
+        unsized_task: Some(task),
     };
     tracing::info!("atl-composer: ui: display certain: registering before the window");
     let ui_agent = ui_agent::new_binder(

@@ -253,10 +253,12 @@ fn initial_size(display: &DisplayModel, activity: &ActivityInput) -> TaskSize {
         bottom: display.height,
     };
     let bounds = initial_bounds(area, area, activity);
-    TaskSize {
+    let size = TaskSize {
         width: bounds.width(),
         height: bounds.height(),
-    }
+    };
+    // to whole dp, the size the window can be: an app bound before the window is up gets no second size (900 px at 1.6 is 562.5 logical, the window 563 = 901 px)
+    same_dp(size, display.dpi, display.dpi)
 }
 
 /// `size` (px at `old_dpi`) at `new_dpi`, the same dp size: what AOSP keeps of a window that moves to a display of another density (MultiDisplayDragMoveBoundsCalculator: widthDp / heightDp, then px of the new display).
@@ -1267,6 +1269,14 @@ mod tests {
         };
         assert_eq!(at(1366, 768), size(1024, 576));
         assert_eq!(at(2560, 1600), size(1920, 1200));
+        // by hand: 1200 x 0.75 = 900 px = 562.5 logical at 256 dpi -> 563 -> 900.8 -> 901
+        let fractional = DisplayModel {
+            width: 1920,
+            height: 1200,
+            dpi: 256,
+            ..DisplayModel::default()
+        };
+        assert_eq!(initial_size(&fractional, &app), size(1440, 901));
     }
 
     fn size(width: i32, height: i32) -> TaskSize {

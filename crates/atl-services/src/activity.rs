@@ -1636,6 +1636,16 @@ impl ActivityManager {
     /// ActivityTaskSupervisor.removeTask(killProcess=true), the desktop window's close (registry REMOVE_TASK): every activity of `task` finishes; its processes end once the shown top
     /// reported its destroy, at most [`KILL_TASK_PROCESSES_TIMEOUT`] later, or at once when the top was not shown. cleanUpServices is not separate: the kill ends the process's services
     /// (Q-B1: a foreground service does not keep it, M29).
+    /// See ActivityTasks::hold_launch.
+    pub(crate) fn hold_launch(&self, pid: i32, task: TaskId) {
+        self.inner.atm.hold_launch(pid, task);
+    }
+
+    /// See ActivityTasks::release_launch.
+    pub(crate) fn release_launch(&self, task: TaskId) {
+        self.inner.atm.release_launch(task);
+    }
+
     pub(crate) fn remove_task(&self, task: TaskId) {
         if !self.inner.atm.remove_task(task) {
             self.inner.kill_task_processes(task);

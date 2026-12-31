@@ -4,6 +4,7 @@
 //! as one ClientTransaction per command, under the machine lock (the sends are oneway, so none blocks). The accepted starts are checked by activity_start.
 //! activity.rs keeps the processes and forwards the client controller's acks here. Converter-gated: it speaks binder.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -219,6 +220,12 @@ pub(crate) struct WaitingStart {
     pub process: String,
     /// the record's activity class: the root of its Task when the Task has no process yet
     pub class: String,
+}
+
+/// One held attach ([`ActivityTasks::hold_launch`]): the Task whose window is awaited, and the attached process once it is.
+struct LaunchHold {
+    task: TaskId,
+    proc: Option<AttachedProc>,
 }
 
 /// A process that finished its attach (finishAttachApplication): what a start reads to run an activity in it.
@@ -462,6 +469,9 @@ pub struct ActivityTasks {
     usage: Arc<UsageLog>,
     /// The test-only `--hold-attach-launch`: the process name whose waiting records are never launched at its attach (the deliberate break of the app gate's cross-package sub-gate)
     held: Mutex<Option<String>>,
+    /// Processes registered before their window is up (TASK_INFO answered certain), by pid: their attach waits for the window's first size ([`Self::release_launch`]), so the first launch carries the
+    /// Task's configuration. bindApplication does not wait (AOSP: its own step before realStartActivityLocked). Taken only under the machine lock. No timeout: the release is an event.
+    launch_holds: Mutex<BTreeMap<i32, LaunchHold>>,
     /// The test-only `--no-intent-sender-start`: startActivityIntentSender answers START_SUCCESS and starts nothing (the deliberate break of the app gate's intent-sender row)
     drop_intent_sender: AtomicBool,
     /// told of every machine change, under the machine lock: what is in use may differ ([`Self::on_change`])
@@ -487,6 +497,7 @@ impl ActivityTasks {
             seen: Mutex::new(usage_log::Tracker::default()),
             usage: Arc::new(UsageLog::new(usage_log::wall_ms())),
             held: Mutex::new(None),
+            launch_holds: Mutex::default(),
             drop_intent_sender: AtomicBool::new(false),
             changed: OnceLock::new(),
         }
@@ -782,6 +793,51 @@ impl ActivityTasks {
     /// for its pid are launched (their Task advances, the launch still waits for a Pausing record of the Task).
     pub(crate) fn attached(&self, proc: AttachedProc) {
         let mut m = self.machine();
+        if let Some(hold) = self.holds().get_mut(&proc.pid) {
+            hold.proc = Some(proc);
+            return;
+        }
+        self.attach_proc(&mut m, proc);
+    }
+
+    fn holds(&self) -> MutexGuard<'_, BTreeMap<i32, LaunchHold>> {
+        self.launch_holds.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The process `pid` opens the window of `task` while it starts: its launches wait for that window's size. No effect once it has attached.
+    pub(crate) fn hold_launch(&self, pid: i32, task: TaskId) {
+        let _m = self.machine();
+        if !self.procs().iter().any(|p| p.pid == pid) {
+            self.holds().insert(pid, LaunchHold { task, proc: None });
+        }
+    }
+
+    /// The window of `task` has its size, will have none, or its Task goes: what waited for it launches now.
+    pub(crate) fn release_launch(&self, task: TaskId) {
+        let mut m = self.machine();
+        let released: Vec<AttachedProc> = {
+            let mut holds = self.holds();
+            let pids: Vec<i32> = holds
+                .iter()
+                .filter(|(_, h)| h.task == task)
+                .map(|(&pid, _)| pid)
+                .collect();
+            pids.iter()
+                .filter_map(|pid| holds.remove(pid)?.proc)
+                .collect()
+        };
+        for proc in released {
+            log(format_args!(
+                "activity launch released pid={} task {} at={}",
+                proc.pid,
+                task.raw(),
+                atl_diag::wall_stamp()
+            ));
+            self.attach_proc(&mut m, proc);
+        }
+    }
+
+    fn attach_proc(&self, m: &mut Lifecycle, proc: AttachedProc) {
         let (pid, thread) = (proc.pid, proc.thread.clone());
         let held = self.is_held(&proc.process);
         {
@@ -790,7 +846,7 @@ impl ActivityTasks {
             procs.push(proc);
         }
         if !held {
-            self.attach_waiting(&mut m, pid, &thread);
+            self.attach_waiting(m, pid, &thread);
         }
     }
 
@@ -1725,6 +1781,9 @@ impl ActivityTasks {
         let commands = m.remove_task(task);
         self.note_settle(&m);
         self.send(&m, commands);
+        drop(m);
+        // the Task's own records are finishing by now; any other the process was started for launches
+        self.release_launch(task);
         wait
     }
 
@@ -1750,7 +1809,14 @@ impl ActivityTasks {
 
     /// The process `pid` is being killed: no later start runs in it. Its records leave at its death ([`Self::process_died`]).
     pub(crate) fn detached(&self, pid: i32) {
+        self.drop_hold(pid);
         self.procs().retain(|p| p.pid != pid);
+    }
+
+    /// The process is gone: nothing of it is left to launch.
+    fn drop_hold(&self, pid: i32) {
+        let _m = self.machine();
+        self.holds().remove(&pid);
     }
 
     /// The process named `old` while its start waited has started as `new`: the records waiting for it follow.
@@ -1788,6 +1854,7 @@ impl ActivityTasks {
         let packages = self.packages.snapshot();
         let mut m = self.machine();
         self.procs().retain(|p| p.pid != pid);
+        self.holds().remove(&pid);
         let of = |o: &Owner| o.pid == pid;
         let kept = if restart {
             m.release_unlaunched(of, |o| {
@@ -2419,6 +2486,51 @@ pub(crate) mod tests {
             })
             .find(|i| i.component.as_ref().is_some_and(|c| c.class == class))
             .expect("a LaunchActivityItem for the class")
+    }
+
+    /// A held attach launches nothing until the window's size, its Task's removal, or never once the process is gone.
+    #[test]
+    fn a_held_launch_waits_for_its_release() {
+        let launches = |release: &dyn Fn(&ActivityTasks, TaskId)| {
+            let atm = filtered_atm(true, SDK_U);
+            let (thread, scheduled) = app_thread();
+            let task = atm.tasks.new_task(
+                UID,
+                PACKAGE,
+                Some(PID),
+                TaskSize {
+                    width: 480,
+                    height: 800,
+                },
+            );
+            atm.hold_launch(PID, task);
+            launch_launcher(&atm, &thread, task);
+            let before = scheduled.lock().expect("transactions lock").len();
+            assert_eq!(before, 0, "launched while held");
+            release(&atm, task);
+            let sent = scheduled.lock().expect("transactions lock");
+            sent.iter()
+                .flat_map(|t| t.items.iter().flatten())
+                .filter(|i| matches!(i, ClientTransactionItem::LaunchActivity(_)))
+                .count()
+        };
+        assert_eq!(launches(&|atm, task| atm.release_launch(task)), 1);
+        // the removed Task's record is finishing: nothing of it launches, and the hold is gone
+        assert_eq!(
+            launches(&|atm, task| {
+                atm.remove_task(task);
+                assert!(atm.holds().is_empty(), "hold kept after the removal");
+            }),
+            0
+        );
+        assert_eq!(
+            launches(&|atm, task| {
+                atm.process_died(PID, false);
+                assert!(atm.holds().is_empty(), "hold kept after the death");
+                atm.release_launch(task);
+            }),
+            0
+        );
     }
 
     /// ActivityTaskSupervisor.java:1001: the launch carries the activity's merged override = its freeform Task's. TaskFragment.computeConfigResourceOverrides: a freeform Task's bounds and

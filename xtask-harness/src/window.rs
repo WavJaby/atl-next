@@ -2846,6 +2846,7 @@ fn release_sub(app: &str, stage: Stage) -> Option<Result<String, String>> {
 }
 
 /// The platform's log line of the content origin (atl-platform-ui `GtkWindow::present`), read by [`content_origin`].
+const APP_PRESENT_LINE: &str = "atl-composer: ui: present n=1 ";
 const CONTENT_ORIGIN_LINE: &str = "atl-platform-ui: content origin ";
 
 /// Bound of [`await_presented`]: ACK_WAIT, as the drives' other probe-stop waits.
@@ -2853,7 +2854,8 @@ const PRESENTED_WAIT: Duration = ACK_WAIT;
 /// The declared wait's name: one need-ledger row for every drive.
 const PRESENTED: &str = "window-presented";
 
-/// Waits until the window is presented: the platform logs its content origin at the first present, ~36 ms after the app's onResume.
+/// Waits until the app is on screen: the platform logs the content origin at the window's first present (the starting window's: the app may not have drawn), the composer `present n=1` at a window's first
+/// present of the app's own frame. Input and configures before the latter meet the starting window.
 /// Every drive calls it before its first [`content_origin`] read. A late one ends the probe as `Miss::Late`, judged like `shown`.
 pub(crate) fn await_presented(app_log: &Path) -> Result<Instant, Miss> {
     presented_within(app_log, PRESENTED_WAIT)
@@ -2863,10 +2865,13 @@ pub(crate) fn await_presented(app_log: &Path) -> Result<Instant, Miss> {
 fn presented_within(app_log: &Path, bound: Duration) -> Result<Instant, Miss> {
     until(&Wait::logs(
         PRESENTED,
-        "the window never presented (no content origin line)",
+        "the app never presented (no content origin and first app present lines)",
         bound,
         POLL,
-        &|| atl_diag::logfiles::read(app_log).contains(CONTENT_ORIGIN_LINE),
+        &|| {
+            let log = atl_diag::logfiles::read(app_log);
+            log.contains(CONTENT_ORIGIN_LINE) && log.contains(APP_PRESENT_LINE)
+        },
     ))
 }
 
@@ -5015,9 +5020,16 @@ mod tests {
             matches!(late, Err(Miss::Late { .. })),
             "held without the origin line: {late:?}"
         );
+        let origin = format!("{before}atl-platform-ui: content origin x=14 y=51\n");
+        std::fs::write(&path, &origin).expect("test log written");
+        let splash_only = presented_within(&path, Duration::from_millis(150));
+        assert!(
+            matches!(splash_only, Err(Miss::Late { .. })),
+            "held before the app\x27s first present: {splash_only:?}"
+        );
         std::fs::write(
             &path,
-            format!("{before}atl-platform-ui: content origin x=14 y=51\n"),
+            format!("{origin}atl-composer: ui: present n=1 time_ns=1\n"),
         )
         .expect("test log written");
         let held = presented_within(&path, Duration::from_millis(150));

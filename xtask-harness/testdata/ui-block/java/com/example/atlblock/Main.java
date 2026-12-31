@@ -14,7 +14,7 @@ import android.widget.FrameLayout;
 
 /**
  * The fixture of `xtask test window --stage ui-block` and `--stage slow-display` (xtask-harness/src/window/{ui_block,slow_display}.rs). A SurfaceView whose own thread posts frames with lockCanvas as
- * fast as buffers come back. Once WARMUP frames are posted:
+ * fast as buffers come back. Once WARMUP frames are posted with the window focused (before it is on screen nothing paces the producer at the display's rate):
  * 1. steady phase: for STEADY_MS the UI thread is idle; the producer runs at the display's rate (slow-display: the harness slows the display, and the producer must be held to it, not have its frames
  *    replaced unseen);
  * 2. block: a 2 s sleep on the UI thread (ordinary app behaviour: a slow click handler): the producer must not stay blocked: after the composer's bound it latches every vsync.
@@ -35,6 +35,7 @@ public class Main extends Activity {
     private volatile long steadyStart = -1, steadyEnd = -1;
     private volatile long blockStart = -1, blockEnd = -1;
     private volatile boolean steadyPosted;
+    private volatile boolean focused;
     private Thread drawer;
 
     @Override
@@ -101,12 +102,18 @@ public class Main extends Activity {
         Log.i(TAG, "ub block end");
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focused |= hasFocus;
+    }
+
     private static boolean inside(long now, long start, long end) {
         return start >= 0 && now >= start && (end < 0 || now <= end);
     }
 
     private void draw(SurfaceHolder holder) {
-        int posted = 0, during = 0, steadyPosts = 0;
+        int posted = 0, warm = 0, during = 0, steadyPosts = 0;
         long last = -1, maxGap = 0;
         while (true) {
             Canvas canvas = holder.lockCanvas();
@@ -129,7 +136,7 @@ public class Main extends Activity {
                 }
             }
             last = now;
-            if (posted == WARMUP && !steadyPosted) {
+            if (focused && ++warm >= WARMUP && !steadyPosted) {
                 steadyPosted = true;
                 ui.post(new Runnable() {
                     @Override

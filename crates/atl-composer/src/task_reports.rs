@@ -237,6 +237,37 @@ impl TaskReports {
     }
 }
 
+/// The window's first size, or None when there will be no window, ahead of its [`TaskReports`]: the services hold the first launch for it (SET_BOUNDS). On its own thread: the caller is the display
+/// thread, or has no outbox yet. The size is at the opening scale, the certain display's.
+pub(crate) fn send_first_size(task: i32, size: Option<PhysSize>) {
+    let sent = std::thread::Builder::new()
+        .name("atl-ui-size".to_owned())
+        .spawn(move || match set_bounds(task, size) {
+            Ok(()) => tracing::info!("atl-composer: ui: task {task} first size {size:?} sent"),
+            Err(e) => tracing::warn!("atl-composer: ui: task {task} first size: {e}"),
+        });
+    if let Err(e) = sent {
+        tracing::warn!("atl-composer: ui: task {task} first size: {e}");
+    }
+}
+
+fn set_bounds(task: i32, size: Option<PhysSize>) -> Result<(), String> {
+    let (width, height) = size.map_or((0, 0), |s| (s.width, s.height));
+    let binder = registry()?;
+    let mut data = binder.prepare_transact().map_err(|e| e.to_string())?;
+    for value in [
+        task,
+        i32::try_from(width).map_err(|e| e.to_string())?,
+        i32::try_from(height).map_err(|e| e.to_string())?,
+    ] {
+        data.write(&value).map_err(|e| e.to_string())?;
+    }
+    binder
+        .submit_transact(SET_BOUNDS, data, 0)
+        .map_err(|e| format!("transaction {SET_BOUNDS}: {e}"))?;
+    Ok(())
+}
+
 /// The registry, looked up at each send (the services are up before any app starts). The binder is converted to the registry's interface first: libbinder_ndk's prepare_transact refuses a remote binder with no class (`AIBinder_associateClass`), and the conversion associates it, as REGISTER does (start.rs).
 fn registry() -> Result<SpIBinder, String> {
     let registry: Strong<dyn IRegistry> = binder::check_service(SERVICE)

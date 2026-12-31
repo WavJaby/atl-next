@@ -442,9 +442,14 @@ impl ICompositorRegistry for Registry {
             return Ok(None);
         };
         let (size, dpi) = self.tasks.size_and_dpi(task).ok_or(StatusCode::BAD_VALUE)?;
+        let certain = self.tasks.display_certain();
+        // the composer registers before its window is up: the first launch waits for the window's size
+        if certain {
+            self.activities.hold_launch(caller_pid, task);
+        }
         Ok(Some(TaskInfo {
             task,
-            certain: self.tasks.display_certain(),
+            certain,
             size,
             dpi,
             package: self.tasks.package(task).ok_or(StatusCode::BAD_VALUE)?,
@@ -461,6 +466,11 @@ impl ICompositorRegistry for Registry {
     ) -> Result<Option<TaskSize>, StatusCode> {
         // an app sizes its own Tasks only
         let task = self.owned_task(caller_uid, task)?;
+        // 0 x 0: no window will size the Task (compositor_registry.rs SET_BOUNDS)
+        if width == 0 && height == 0 {
+            self.activities.release_launch(task);
+            return Ok(self.tasks.kept_size(task));
+        }
         if width <= 0 || height <= 0 {
             atl_diag::set_cause(&format!("task {} size {width}x{height}", task.raw()));
             return Err(StatusCode::BAD_VALUE);
@@ -473,6 +483,8 @@ impl ICompositorRegistry for Registry {
             );
             self.activities.task_changed(task);
         }
+        // after the size is the Task's, so the launch carries it
+        self.activities.release_launch(task);
         Ok(self.tasks.kept_size(task))
     }
 

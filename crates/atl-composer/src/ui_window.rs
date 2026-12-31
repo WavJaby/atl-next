@@ -560,11 +560,21 @@ pub(crate) fn open(
     splash: Option<Splash>,
     started: Instant,
     painted: Arc<PaintedFlag>,
+    first_size: bool,
 ) -> Result<Option<OpenWindow>, String> {
     let invoker = ui.invoker();
     let failed = Arc::clone(&painted);
     match atl_platform_ui::call(&invoker, move || {
-        open_on_display(ui, task, showing, &attributes, splash, started, painted)
+        open_on_display(
+            ui,
+            task,
+            showing,
+            &attributes,
+            splash,
+            started,
+            painted,
+            first_size,
+        )
     }) {
         Some(Ok(opened)) => {
             if opened.is_none() {
@@ -624,6 +634,7 @@ fn open_on_display(
     splash: Option<Splash>,
     started: Instant,
     painted: Arc<PaintedFlag>,
+    first_size: bool,
 ) -> Result<Option<OpenWindow>, String> {
     if raise_existing(task) || closed_before_open(task) {
         painted.set();
@@ -647,6 +658,12 @@ fn open_on_display(
         window.raise();
     }
     let splash = splash.map(|s| Rc::new(StartingWindow::from(s)));
+    // the window's first layout, ahead of its first paint (seconds on a slow driver): the services hold the first launch for it; `wire` replaces this
+    let report_size = move |size: PhysSize| {
+        if first_size {
+            crate::task_reports::send_first_size(task, Some(size));
+        }
+    };
     match &splash {
         Some(splash) => {
             window
@@ -655,6 +672,7 @@ fn open_on_display(
             // the desktop may grant another size or scale, now or before the compositor exists; `wire` replaces this
             let (shown, repainted) = (Rc::downgrade(&window), Rc::clone(splash));
             window.on_resize(move |size| {
+                report_size(size);
                 if let Some(window) = shown.upgrade() {
                     repaint(&window, &repainted, size);
                 }
@@ -672,6 +690,7 @@ fn open_on_display(
             atl_diag::count("splash", "none", Some("no spec"));
             tracing::info!("splash: none (no spec)");
             painted.set();
+            window.on_resize(report_size);
         }
     }
     OPENED.with_borrow_mut(|opened| {
