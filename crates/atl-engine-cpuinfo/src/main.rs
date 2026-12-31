@@ -74,6 +74,7 @@ fn run(isa: &str) -> Result<Infallible, String> {
         trap_ex: Some(no_trap_ex),
         fault_report: Some(no_fault_report),
         entry: Some(no_entry),
+        flags: 0,
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: host and probe live for the call (the ABI); engine is an out parameter. The probe's exit_group ends the process inside this call.

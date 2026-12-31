@@ -13,7 +13,10 @@
 #include <stdint.h>
 
 #define ATL_ENGINE_ABI_MAJOR 7
-#define ATL_ENGINE_ABI_MINOR 0
+#define ATL_ENGINE_ABI_MINOR 1
+
+/* atl_host.flags: a guest 16-byte cmpxchg takes a hashed lock instead of stopping the other threads, where the host CPU has no such instruction (riscv64); no effect elsewhere. */
+#define ATL_HOST_CAS16_LOCK 0x1u
 
 /* Bytes between two of the guest's V registers as an entry sees them (atl_entry_fn): the low 64 bits of v<i> are at byte i * ATL_VREG_STRIDE. */
 #define ATL_VREG_STRIDE 16
@@ -80,6 +83,8 @@ typedef struct atl_host {
     void (*fault_report)(void *ctx, int sig, void *info, void *ucontext);
     /* 7: asked while a binding thunk `id` is translated, on the translating thread. 0 with *out filled: the thunk calls out->fn(x, v, out->target) with no trap_ex, and the answer holds for the life of the process. Nonzero: the trap stays. */
     int (*entry)(void *ctx, uint32_t id, atl_entry *out);
+    /* 7.1: ATL_HOST_* switches, fixed for the engine's life. Read only when size covers it, else 0. */
+    uint32_t flags;
 } atl_host;
 
 typedef struct atl_engine {
