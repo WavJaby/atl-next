@@ -70,6 +70,8 @@ mod imp {
         pub opening: Cell<Option<atl_platform_ui_api::Scale>>,
         /// The last allocation reported to `on_allocate`, logical pixels: the same size is not reported twice.
         pub allocated: Cell<(i32, i32)>,
+        /// An opening whose window frame is not measured yet ([`super::SceneView::framed`]): a layout may still lack the header bar's share, so none is reported.
+        pub unframed: Cell<bool>,
         /// Receives the content's size in physical pixels when a layout gives it a new one ([`super::SceneView::connect_allocation`]).
         pub on_allocate: RefCell<Option<AllocateFn>>,
         /// Time the last snapshot took (ns), until the window's paint counter takes it.
@@ -102,6 +104,15 @@ mod imp {
         }
     }
 
+    impl SceneView {
+        pub fn report(&self, width: i32, height: i32) {
+            let physical = self.obj().physical_size(width, height);
+            if let Some(on_allocate) = self.on_allocate.borrow_mut().as_mut() {
+                on_allocate(physical);
+            }
+        }
+    }
+
     impl WidgetImpl for SceneView {
         fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             let (width, height) = self.wanted.get();
@@ -119,9 +130,8 @@ mod imp {
                 return;
             }
             self.allocated.set((width, height));
-            let physical = self.obj().physical_size(width, height);
-            if let Some(on_allocate) = self.on_allocate.borrow_mut().as_mut() {
-                on_allocate(physical);
+            if !self.unframed.get() {
+                self.report(width, height);
             }
         }
 
@@ -499,6 +509,20 @@ impl SceneView {
     /// Until [`SceneView::grant_opening`] the view is at `scale`, whatever the output's: the scale the opening size was computed at. An output's own cannot be known before the first commit (a compositor may send the preferred fractional scale only once the window is mapped, and GDK guesses an integer until then), and on some compositors the first commit's size is final.
     pub fn open_at(&self, scale: atl_platform_ui_api::Scale) {
         self.imp().opening.set(Some(scale));
+        self.imp().unframed.set(true);
+    }
+
+    /// The window's frame is measured: layouts are reported from here. `settled`: this one has its final size and is reported now; else another layout follows.
+    pub fn framed(&self, settled: bool) {
+        if !self.imp().unframed.replace(false) {
+            return;
+        }
+        let (width, height) = self.imp().allocated.get();
+        if !settled {
+            self.imp().allocated.set((0, 0));
+            return;
+        }
+        self.imp().report(width, height);
     }
 
     /// The scale of an opening not yet granted.

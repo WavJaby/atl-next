@@ -667,7 +667,10 @@ fn follow_opening_bounds(
             shadow: (width - window.width(), height - window.height()),
         }));
         let wanted = view.wanted();
-        if view.width() < wanted.0 || view.height() < wanted.1 {
+        let short = view.width() < wanted.0 || view.height() < wanted.1;
+        view.framed(!short);
+        if short {
+            view.queue_resize();
             surface.request_layout();
         }
     });
