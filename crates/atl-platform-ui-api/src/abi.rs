@@ -1151,6 +1151,8 @@ pub struct UiVtable {
     pub window_text_input: unsafe extern "C" fn(window: *mut WindowHandle) -> *mut TextInputHandle,
     /// `Window::set_size`.
     pub window_set_size: unsafe extern "C" fn(window: *mut WindowHandle, size: PhysSize),
+    /// `Window::set_app_size`; 0x0 is None.
+    pub window_set_app_size: unsafe extern "C" fn(window: *mut WindowHandle, size: PhysSize),
     /// `Window::set_title`.
     pub window_set_title: unsafe extern "C" fn(window: *mut WindowHandle, title: Str),
     /// `Window::set_cursor`.

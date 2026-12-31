@@ -33,9 +33,9 @@ use binder::{
 };
 
 use crate::activity::{
-    ActivityManager, configuration_change_item, global_configuration, illegal_argument,
-    launch_item, log, process_configuration, resume_item, security, sent_task_override,
-    task_configuration,
+    ActivityManager, configuration_change_item, configuration_of_task, global_configuration,
+    illegal_argument, launch_item, log, process_configuration, resume_item, security,
+    sent_task_override,
 };
 use crate::pending_intent::{self, ActivityFill, ActivityTake};
 use atl_aidl::aidl::android::content::IIntentSender::IIntentSender;
@@ -854,6 +854,7 @@ impl ActivityTasks {
         let thread = None;
         let token = token::new();
         self.tasks.bind_token(token.clone(), task);
+        crate::size_compat::apply(&self.tasks, task, decl, packages.by_name(package));
         let intent = Intent {
             action: Some(ACTION_MAIN.into()),
             categories: vec![Some(category.into())],
@@ -1208,6 +1209,7 @@ impl ActivityTasks {
                 });
                 // the Task is the target's and is shown by the process of its root activity, as a window of its own; one not running yet is set when it is started (bind_waiting_start)
                 let task = self.tasks.new_task(target_uid, target_package, None, size);
+                crate::size_compat::apply(&self.tasks, task, decl, package);
                 if let Some(p) = &proc {
                     self.tasks.set_host(task, p.pid, false, None);
                 }
@@ -1588,10 +1590,10 @@ impl ActivityTasks {
     /// what the record's `reported` starts from. A Task without a size gets no launch (item refuses it): the global one then.
     fn launch_config(&self, task: TaskId) -> Config {
         match self.tasks.size(task) {
-            Some(size) => Config::from(&task_configuration(
+            Some(size) => Config::from(&configuration_of_task(
+                &self.tasks,
                 &self.tasks.display(),
-                self.tasks.locale(),
-                self.tasks.night(),
+                task,
                 size,
             )),
             None => Config::from(&self.global_configuration()),
@@ -1906,12 +1908,7 @@ impl ActivityTasks {
                 label: top.task_label.clone(),
                 ..Default::default()
             }),
-            configuration: task_configuration(
-                &self.tasks.display(),
-                self.tasks.locale(),
-                self.tasks.night(),
-                size,
-            ),
+            configuration: configuration_of_task(&self.tasks, &self.tasks.display(), id, size),
             token: Some(token),
             is_visible: visible,
             is_visible_requested: visible,

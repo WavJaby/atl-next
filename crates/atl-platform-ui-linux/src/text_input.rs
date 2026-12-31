@@ -144,6 +144,7 @@ impl TextInput for GtkTextInput {
 
     fn set_cursor_rect(&self, rect: PhysRect) {
         let scale = self.view.scale();
+        let rect = self.view.fit().rect_to_content(rect);
         let (x, y) = (scale.to_logical(rect.x), scale.to_logical(rect.y));
         // outward rounding: the logical rect covers the physical one
         let (right, bottom) = (

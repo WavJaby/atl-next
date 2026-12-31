@@ -1531,6 +1531,8 @@ pub mod fixture {
         ActivityInfo {
             component: component(package, class),
             task_affinity: Some(package.to_owned()),
+            // the parser's unset orientation (SCREEN_ORIENTATION_UNSPECIFIED); 0 is landscape, a fixed shape
+            screen_orientation: -1,
             ..Default::default()
         }
     }

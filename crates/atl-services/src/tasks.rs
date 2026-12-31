@@ -52,7 +52,7 @@ pub enum WindowHandle {
     Known(Option<String>),
 }
 
-/// What the services keep per Task: the uid of the app it belongs to (checked by the registry), the package of the launch that made it (the window's app id, TASK_INFO), and its size: the initial bounds at creation, then each SET_BOUNDS.
+/// What the services keep per Task: the uid of the app it belongs to (checked by the registry), the package of the launch that made it (the window's app id, TASK_INFO), and its size: the initial bounds at creation, then each SET_BOUNDS (a size-compat Task keeps it, size_compat.rs).
 struct TaskRecord<C> {
     owner: u32,
     package: String,
@@ -64,6 +64,8 @@ struct TaskRecord<C> {
     handle: Option<WindowHandle>,
     container_token: Option<C>,
     size: TaskSize,
+    /// Some: a size-compat Task, whose size and this dpi stay while its window and monitor change ([`Tasks::freeze`]).
+    kept_dpi: Option<i32>,
     /// The seq of the override this size makes (config_seq).
     config_seq: i32,
     /// The requested orientation of the top activity at the last orientation check (replace_top_orientation); None before the first.
@@ -153,6 +155,7 @@ pub struct Shown<C> {
 pub type WindowSink<C> = Box<dyn Fn(TaskId, Vec<Shown<C>>) + Send + Sync>;
 
 struct State<C> {
+    game_size_compat: bool,
     /// the declared display (atld `--declare-display`); None: the display is the monitor
     declared: Option<Declaration>,
     /// `DisplayModel::of(monitor, declared)` turned by `rotation`, of the last monitor (atld's at start, then each window's report: set_monitor); the monitor itself is not kept, nothing reads it
@@ -187,6 +190,7 @@ impl<C> State<C> {
         State {
             declared,
             display,
+            game_size_compat: false,
             display_enabled: false,
             rotation: ROTATION_0,
             tasks: BTreeMap::new(),
@@ -307,6 +311,50 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .unwrap_or_else(|| initial_size(&st.display, activity))
     }
 
+    /// `--game-size-compat`: the games' desktop adaptation of size compat (size_compat::keeps_size); off unless set.
+    pub fn with_game_size_compat(self, on: bool) -> Self {
+        self.lock().game_size_compat = on;
+        self
+    }
+
+    pub fn game_size_compat(&self) -> bool {
+        self.lock().game_size_compat
+    }
+
+    /// Makes `task` a size-compat one at its size and the display's dpi now. Never on a declared display (the Task is the display).
+    pub fn freeze(&self, task: TaskId) {
+        let mut st = self.lock();
+        if st.full_display().is_some() {
+            return;
+        }
+        let dpi = st.display.dpi;
+        let Some(record) = st.tasks.get_mut(&task).filter(|r| r.kept_dpi.is_none()) else {
+            return;
+        };
+        record.kept_dpi = Some(dpi);
+        let _ = writeln!(
+            std::io::stderr(),
+            "services: size compat: task {} keeps {}x{}",
+            task.raw(),
+            record.size.width,
+            record.size.height
+        );
+    }
+
+    /// The dpi a size-compat Task keeps; None: the Task follows its window and the display.
+    pub fn kept_dpi(&self, task: TaskId) -> Option<i32> {
+        self.lock().tasks.get(&task).and_then(|t| t.kept_dpi)
+    }
+
+    /// The size a size-compat Task keeps; None: it follows its window.
+    pub fn kept_size(&self, task: TaskId) -> Option<TaskSize> {
+        let st = self.lock();
+        st.tasks
+            .get(&task)
+            .filter(|t| t.kept_dpi.is_some())
+            .map(|t| t.size)
+    }
+
     /// The display's touch mode now: the one owner, read by addToDisplayAsUser (ADD_FLAG_IN_TOUCH_MODE) and isInTouchMode, written by setInTouchMode.
     pub fn in_touch_mode(&self) -> bool {
         self.lock().in_touch_mode
@@ -395,6 +443,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
                 handle: None,
                 container_token: None,
                 size,
+                kept_dpi: None,
                 config_seq: 0,
                 top_orientation: None,
                 starting_window,
@@ -621,11 +670,18 @@ impl<C: Clone + PartialEq> Tasks<C> {
     /// The size of `task` with the display's dpi it is expressed in, under one lock: a monitor change rescales both. None for no Task.
     pub fn size_and_dpi(&self, task: TaskId) -> Option<(TaskSize, i32)> {
         let st = self.lock();
-        st.tasks.get(&task).map(|t| (t.size, st.display.dpi))
+        st.tasks
+            .get(&task)
+            .map(|t| (t.size, t.kept_dpi.unwrap_or(st.display.dpi)))
     }
 
-    /// Sets `task`'s size; true when it changed, so its windows need `resized`. False for the size it already has and for no Task (the registry checks the owner first).
+    /// The window's size as `task`'s; true when it changed, so its windows need `resized`. False for the size it already has, for a size-compat Task and for no Task (the registry checks the owner first).
     pub fn set_size(&self, task: TaskId, size: TaskSize) -> bool {
+        self.kept_dpi(task).is_none() && self.replace_size(task, size)
+    }
+
+    /// Sets `task`'s size, kept or not (an orientation reshape turns a size-compat Task itself); true when it changed.
+    pub fn replace_size(&self, task: TaskId, size: TaskSize) -> bool {
         let mut st = self.lock();
         let Some(record) = st.tasks.get_mut(&task) else {
             return false;
@@ -665,7 +721,9 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .tasks
             .iter_mut()
             .map(|(id, record)| {
-                record.size = same_dp(record.size, old.dpi, display.dpi);
+                if record.kept_dpi.is_none() {
+                    record.size = same_dp(record.size, old.dpi, display.dpi);
+                }
                 record.config_seq = next_config_seq(record.config_seq);
                 *id
             })
@@ -1164,6 +1222,26 @@ mod tests {
     }
 
     /// Setting the size a Task already has is no change; each change replaces the size, so the last one set is the one kept. Back to the initial size is a change: the entry is kept, not dropped.
+    #[test]
+    fn a_kept_task_ignores_its_window_and_keeps_its_dpi() {
+        let t = tasks();
+        let task = t.new_task(7, "com.example.app", HOST, size(750, 900));
+        t.freeze(task);
+        assert!(!t.set_size(task, size(1440, 900)));
+        assert_eq!(t.kept_size(task), Some(size(750, 900)));
+        // a monitor of twice the density rescales a following Task, not a kept one
+        let dpi = t.display().dpi;
+        let monitor = DisplayModel {
+            dpi: 2 * dpi,
+            ..t.display()
+        };
+        t.set_monitor(monitor).expect("an undeclared display");
+        assert_eq!(t.size_and_dpi(task), Some((size(750, 900), dpi)));
+        // an orientation reshape turns it
+        assert!(t.replace_size(task, size(900, 750)));
+        assert_eq!(t.kept_size(task), Some(size(900, 750)));
+    }
+
     #[test]
     fn set_size_reports_changes_and_keeps_the_last() {
         let t = tasks();

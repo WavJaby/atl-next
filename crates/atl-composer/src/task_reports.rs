@@ -225,11 +225,12 @@ impl TaskReports {
     /// One report sent, a size in the composer's display's pixels at the send; a monitor's answer becomes the composer's display.
     fn deliver(&self, report: &Report) {
         match send(report, &self.composer.display()) {
-            Ok(Some(answer)) => {
+            Ok(Answer::Display(answer)) => {
                 // the services pushed a change to this composer before replying (UI agent DISPLAY); the reply still counts for an unchanged report from a process that registered after a change
                 crate::ui_agent::adopt(&self.composer, answer);
             }
-            Ok(None) => {}
+            Ok(Answer::AppSize(task, size)) => crate::ui_window::set_app_size(task, size),
+            Ok(Answer::None) => {}
             Err(e) => tracing::warn!("atl-composer: task reports: {e}"),
         }
     }
@@ -244,8 +245,17 @@ fn registry() -> Result<SpIBinder, String> {
     Ok(registry.as_binder())
 }
 
-/// One transaction: REPORT_MONITOR with the monitor, whose reply is the display the services answer with (`Some`); SET_BOUNDS with the Task's number, then the size in `display`'s pixels; or REMOVE_TASK.
-fn send(report: &Report, display: &DisplayModel) -> Result<Option<DisplayModel>, String> {
+/// What a report's reply says.
+enum Answer {
+    /// REPORT_MONITOR: the display the services answer with
+    Display(DisplayModel),
+    /// SET_BOUNDS: the size Task `.0` keeps, None when it follows its window
+    AppSize(i32, Option<PhysSize>),
+    None,
+}
+
+/// One transaction: REPORT_MONITOR with the monitor; SET_BOUNDS with the Task's number, then the size in `display`'s pixels; or REMOVE_TASK.
+fn send(report: &Report, display: &DisplayModel) -> Result<Answer, String> {
     let binder = registry()?;
     let mut data = binder.prepare_transact().map_err(|e| e.to_string())?;
     let code = match report {
@@ -277,8 +287,23 @@ fn send(report: &Report, display: &DisplayModel) -> Result<Option<DisplayModel>,
         "atl-composer: task reports: sent {code} thread={}",
         thread.name().unwrap_or("?")
     );
-    let Report::Monitor(monitor) = report else {
-        return Ok(None);
+    let monitor = match report {
+        Report::Monitor(monitor) => monitor,
+        Report::Size(task, _) => {
+            let side = || {
+                reply
+                    .read::<i32>()
+                    .map_err(|e| format!("transaction {code} reply: {e}"))
+            };
+            let (width, height) = (side()?, side()?);
+            let kept = u32::try_from(width)
+                .ok()
+                .zip(u32::try_from(height).ok())
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(width, height)| PhysSize { width, height });
+            return Ok(Answer::AppSize(*task, kept));
+        }
+        Report::RemoveTask(_) => return Ok(Answer::None),
     };
     let text: String = reply
         .read()
@@ -286,7 +311,7 @@ fn send(report: &Report, display: &DisplayModel) -> Result<Option<DisplayModel>,
     let answered =
         DisplayModel::parse_arg(&text).map_err(|e| format!("transaction {code} reply: {e}"))?;
     // break `declared-adopt`: the composer keeps the monitor it reported, so its SurfaceFlinger display is not the services' DisplayInfo
-    Ok(Some(if cfg!(feature = "break-declared-adopt") {
+    Ok(Answer::Display(if cfg!(feature = "break-declared-adopt") {
         *monitor
     } else {
         answered

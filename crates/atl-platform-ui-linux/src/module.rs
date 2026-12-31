@@ -36,6 +36,7 @@ static VTABLE: UiVtable = UiVtable {
     window_drop,
     window_text_input,
     window_set_size,
+    window_set_app_size,
     window_set_title,
     window_set_cursor,
     window_minimize,
@@ -233,6 +234,12 @@ unsafe extern "C" fn window_text_input(w: *mut WindowHandle) -> *mut TextInputHa
 unsafe extern "C" fn window_set_size(w: *mut WindowHandle, size: PhysSize) {
     // SAFETY: a live window.
     unsafe { win(w) }.set_size(size)
+}
+
+unsafe extern "C" fn window_set_app_size(w: *mut WindowHandle, size: PhysSize) {
+    let size = (size.width > 0 && size.height > 0).then_some(size);
+    // SAFETY: a live window.
+    unsafe { win(w) }.set_app_size(size)
 }
 
 unsafe extern "C" fn window_set_title(w: *mut WindowHandle, title: Str) {
