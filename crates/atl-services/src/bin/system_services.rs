@@ -66,6 +66,9 @@ struct Args {
     /// The monitor the services start on (`WxH@hz,dpi,rotation`, display_model.rs), until a window reports its own. Omitted: the model's default.
     #[arg(long, value_parser = DisplayModel::parse_arg)]
     monitor: Option<DisplayModel>,
+    /// One monitor of the desktop, the same form, once per monitor (atld: its list at start, followed through control `MonitorsChange`). None given: the display is held not certain until a list arrives.
+    #[arg(long = "desktop-monitor", value_parser = DisplayModel::parse_arg)]
+    desktop_monitors: Vec<DisplayModel>,
     /// The display declared in dp (`WxH`, display_model.rs `Declaration`): the apps see this size on the monitor's density. Omitted: the monitor is the display.
     #[arg(long, value_parser = Declaration::parse_arg)]
     declare_display: Option<Declaration>,
@@ -500,7 +503,8 @@ fn main() -> Result<()> {
                     dark: scheme == "dark",
                 },
                 None => atl_services::night::Night::No,
-            }),
+            })
+            .with_monitors(a.desktop_monitors.clone()),
     );
     // the display listeners of the apps (IDisplayManager.registerCallback): the display service takes them, the registry tells them of a change
     let display_callbacks = Arc::new(atl_services::display::DisplayCallbacks::default());
@@ -556,6 +560,47 @@ fn main() -> Result<()> {
                 }
             })
             .context("night-watch thread")?;
+    }
+    // the desktop's monitors while the run lasts (control `MonitorsChange`, its own lane): an agreed change with no window open reaches the display and the apps as a window's report does
+    {
+        let host_control = Arc::clone(&network_control);
+        let (activity, tasks) = (activity.clone(), Arc::clone(&tasks));
+        let mut seen: Vec<String> = a.desktop_monitors.iter().map(|m| m.to_arg()).collect();
+        std::thread::Builder::new()
+            .name("monitor-watch".into())
+            .spawn(move || {
+                loop {
+                    let monitors = host_control.monitors_change(&seen).and_then(|now| {
+                        seen = now;
+                        seen.iter()
+                            .map(|m| DisplayModel::parse_arg(m).map_err(std::io::Error::other))
+                            .collect::<std::io::Result<Vec<_>>>()
+                    });
+                    match monitors {
+                        Ok(monitors) => {
+                            let adopted = tasks.set_monitors(monitors);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "services: desktop monitors {}: {}",
+                                seen.join(" "),
+                                match &adopted {
+                                    Some((_, display)) => format!("display {}", display.to_arg()),
+                                    None => "not adopted".to_owned(),
+                                }
+                            );
+                            if let Some((change, _)) = adopted {
+                                activity.display_changed(change);
+                            }
+                        }
+                        Err(e) => {
+                            let _ =
+                                writeln!(std::io::stderr(), "services: monitor watch ends: {e}");
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("monitor-watch thread")?;
     }
     // the boot's sessions: one batch, published once (Installer::publish); the permissions and the table are the ones the services already hold
     let installer = Arc::new(install::Installer::new(

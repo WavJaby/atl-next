@@ -115,6 +115,18 @@ impl ControlSocket {
         }
     }
 
+    /// Blocks until the desktop's monitors are not `seen`, then returns them ([`Request::MonitorsChange`]).
+    /// Holds one lane thread of atld's serving side, so the caller keeps this one call in flight; an error ends the watch.
+    pub fn monitors_change(&self, seen: &[String]) -> io::Result<Vec<String>> {
+        match self.call(&Request::MonitorsChange {
+            seen: seen.to_vec(),
+        })? {
+            Response::Monitors { monitors } => Ok(monitors),
+            Response::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("monitors answered {other:?}"))),
+        }
+    }
+
     /// Compiles staged session `session`'s code ahead ([`Request::Dexopt`]); a compile that failed is atld's log line, not an error.
     pub fn dexopt(
         &self,
@@ -457,6 +469,7 @@ mod tests {
                 answer,
                 |_| panic!("night lane"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });
@@ -540,6 +553,7 @@ mod tests {
                 move |r| fake_atld(&fake, r),
                 |_| panic!("no night request here"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });

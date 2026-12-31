@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Value types both platform halves share: the app side (atl-platform-ui-api: a window's monitor) and the host side (atl-platform-host-api: the desktop's monitors for atld). One definition, so the two sides cannot disagree on a monitor.
 //! The desktop identity of an app (`app_id`, `atl.<package>`) is shared the same way: the window's application id and the desktop file ID must be one string.
-//! Sizes are physical pixels with an explicit [`Scale`]; [`Monitor::from_desktop`] is the one conversion from a desktop's report (logical size, milli-Hz, scale factor, panel mm), used by every `-<os>` implementation.
+//! Sizes are physical pixels with an explicit [`Scale`]; [`Monitor::from_desktop`] converts a toolkit's report (logical size, milli-Hz, scale factor, panel mm); a source that reads the mode itself fills [`Monitor`] directly.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -62,6 +62,18 @@ pub enum Rotation {
 }
 
 impl Rotation {
+    /// `wl_output.transform`'s value (0..=7, the flipped ones from 4) as the drawn image's clockwise rotation; a flip keeps its rotation part, any other value is unrotated.
+    /// wayland.xml: transform 90 = "90 degrees counter-clockwise", the turn the compositor applies to content; a counter-clockwise quarter turn of the image is Android's ROTATION_270.
+    /// Checked against GNOME: mutter `meta_orientation_to_transform` maps iio-sensor-proxy right-up (device turned counter-clockwise) to transform 270, and Display.getRotation's docs map a counter-clockwise device turn to ROTATION_90.
+    pub fn from_wl_transform(transform: u32) -> Rotation {
+        match transform {
+            1 | 5 => Rotation::Deg270,
+            2 | 6 => Rotation::Deg180,
+            3 | 7 => Rotation::Deg90,
+            _ => Rotation::Deg0,
+        }
+    }
+
     /// Clockwise quarter turns, 0..=3: the value of `Surface.ROTATION_*`.
     pub fn quarter_turns(self) -> u8 {
         match self {
@@ -173,6 +185,15 @@ mod tests {
         assert_eq!(s.to_logical(300.0), 200.0);
         assert_eq!(s.to_physical(200.0), 300.0);
         assert_eq!(Scale::ONE.to_logical(7.0), 7.0);
+    }
+
+    /// wayland.xml's counter-clockwise transforms (0 normal, 1 90, 2 180, 3 270, +4 flipped) -> Android's clockwise rotations; flips keep the turn.
+    #[test]
+    fn transforms_map_to_surface_rotations() {
+        let q = |t| Rotation::from_wl_transform(t).quarter_turns();
+        assert_eq!([0, 1, 2, 3].map(q), [0, 3, 2, 1]);
+        assert_eq!([4, 5, 6, 7].map(q), [0, 3, 2, 1]);
+        assert_eq!(q(8), 0);
     }
 
     fn mode(m: Option<Monitor>) -> Option<(u32, u32)> {

@@ -489,38 +489,66 @@ fn log(msg: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "atld: {msg}");
 }
 
-/// The monitor without `--monitor`: the desktop's first monitor (atl-platform-host) as [`DisplayModel::from_monitor`]. No desktop or no monitor: the default, and atld says why.
-/// A start value only: the window's own monitor (size, scale, rotation) replaces it at the window's first entry (registry REPORT_MONITOR).
-fn host_monitor() -> DisplayModel {
-    match atl_platform_host::first_monitor() {
-        Ok(Some(m)) => {
-            let model = DisplayModel::from_monitor(
-                m.size.width,
-                m.size.height,
-                m.refresh_hz,
-                m.scale.get(),
-                m.rotation.quarter_turns(),
-                m.physical_mm.map(|mm| (mm.width, mm.height)),
-            );
-            if m.physical_mm.is_none() {
-                log(format_args!(
-                    "display: the monitor reports no panel size: physical dpi = density"
-                ));
-            }
-            log(format_args!("display: monitor {m:?} -> {}", model.to_arg()));
-            model
-        }
-        Ok(None) => {
-            log(format_args!(
-                "display: the desktop lists no monitor, the default display"
-            ));
-            DisplayModel::default()
-        }
-        Err(e) => {
-            log(format_args!("display: {e}, the default display"));
-            DisplayModel::default()
-        }
+/// A desktop monitor as [`DisplayModel::from_monitor`].
+fn monitor_model(m: &atl_platform_host::Monitor) -> DisplayModel {
+    DisplayModel::from_monitor(
+        m.size.width,
+        m.size.height,
+        m.refresh_hz,
+        m.scale.get(),
+        m.rotation.quarter_turns(),
+        m.physical_mm.map(|mm| (mm.width, mm.height)),
+    )
+}
+
+/// The desktop's monitors in DisplayModel's argument form, logged.
+fn monitor_args(monitors: &[atl_platform_host::Monitor]) -> Vec<String> {
+    let args: Vec<String> = monitors.iter().map(|m| monitor_model(m).to_arg()).collect();
+    log(format_args!(
+        "display: desktop monitors [{}]",
+        args.join(" ")
+    ));
+    if monitors.iter().any(|m| m.physical_mm.is_none()) {
+        log(format_args!(
+            "display: a monitor reports no panel size: physical dpi = density"
+        ));
     }
+    args
+}
+
+/// The desktop's monitors now and followed for the run (atl-platform-host). No desktop: none listed, never changing, and atld says why.
+fn host_monitors(
+    source: &impl atl_platform_host::MonitorSource,
+) -> std::io::Result<Arc<FollowedMonitors>> {
+    let (changes_tx, changes) = channel();
+    let first = source.follow(changes_tx).unwrap_or_else(|e| {
+        log(format_args!("display: {e}; no monitor listed"));
+        Vec::new()
+    });
+    let monitors = Arc::new(FollowedMonitors::new(monitor_args(&first)));
+    let pump = Arc::clone(&monitors);
+    std::thread::Builder::new()
+        .name("monitors-pump".into())
+        .spawn(move || {
+            for now in changes {
+                pump.set(monitor_args(&now));
+            }
+        })?;
+    Ok(monitors)
+}
+
+/// The monitor the services start on without `--monitor`: the first listed (Wayland has no primary), else the default.
+/// A start value only: a window's own monitor replaces it (registry REPORT_MONITOR), as does a change every monitor agrees on with no window open.
+fn start_monitor(listed: &[String]) -> DisplayModel {
+    let model = listed
+        .first()
+        .and_then(|m| DisplayModel::parse_arg(m).ok())
+        .unwrap_or_else(|| {
+            log(format_args!("display: the default display"));
+            DisplayModel::default()
+        });
+    log(format_args!("display: start {}", model.to_arg()));
+    model
 }
 
 /// A host value the services follow: the value now and the wait for its next change (one blocked lane thread per waiting services call).
@@ -539,6 +567,8 @@ struct FollowedState<T> {
 type DesktopNight = Followed<bool>;
 /// The host's default network ([`Request::Network`], [`Request::NetworkChange`]).
 type FollowedNetwork = Followed<Option<atl_platform_host::DefaultNetwork>>;
+/// The desktop's monitors, each in DisplayModel's argument form ([`Request::MonitorsChange`]).
+type FollowedMonitors = Followed<Vec<String>>;
 
 impl<T: Clone + PartialEq> Followed<T> {
     fn new(value: T) -> Self {
@@ -2572,6 +2602,8 @@ struct Host {
     night: Option<Arc<DesktopNight>>,
     /// the host's default network, followed for the run
     network: Arc<FollowedNetwork>,
+    /// the desktop's monitors, followed for the run
+    monitors: Arc<FollowedMonitors>,
     /// atl-am (`--am`): what the control command `start` runs
     am: Option<PathBuf>,
     /// atl-screencap (`--screencap`): what the control command `capture` runs
@@ -3565,10 +3597,11 @@ impl Host {
     }
 }
 
-/// The control connection's server: installer requests (installd's file work) run on the installer lane, the night and the network wait on a lane each, every other request on this thread, in arrival order.
+/// The control connection's server: installer requests (installd's file work) run on the installer lane, the night, the network and the monitors wait on a lane each, every other request on this thread, in arrival order.
 fn serve_control(host: Arc<Host>, fd: std::os::fd::OwnedFd) {
     let result = control::serve_lanes(
         fd,
+        answerer(Arc::clone(&host)),
         answerer(Arc::clone(&host)),
         answerer(Arc::clone(&host)),
         answerer(Arc::clone(&host)),
@@ -3683,6 +3716,13 @@ fn answerer(host: Arc<Host>) -> impl FnMut(Request) -> Response + Send + 'static
                 None => Err(anyhow::anyhow!(
                     "the desktop's colour scheme is not followed"
                 )),
+            },
+            Request::MonitorsChange { seen } => match host.monitors.wait_change(seen) {
+                Some(monitors) => Ok(Response::Monitors { monitors }),
+                // the run is ending: not a failure to log
+                None => Ok(Response::Error {
+                    message: "the run is ending".into(),
+                }),
             },
             Request::DiskSpace => app_sizes::disk_space(&host.root.data_root)
                 .map(|(total, free)| Response::DiskSpace { total, free }),
@@ -4457,7 +4497,12 @@ fn run(a: &Args) -> Result<ExitCode> {
             })?;
     }
     // the monitor the services start on; they apply the declaration themselves (DisplayModel::of) and own the display from then on, so app processes ask them for it (registry GET_DISPLAY)
-    let monitor = a.monitor.unwrap_or_else(host_monitor);
+    let monitors =
+        host_monitors(&atl_platform_host::PlatformMonitors).context("monitors thread")?;
+    let desktop_monitors = monitors.get();
+    let monitor = a
+        .monitor
+        .unwrap_or_else(|| start_monitor(&desktop_monitors));
     // its density, as a device's vendor build.prop states its panel's (DisplayMetrics DENSITY_DEVICE); into the services' and the apps' areas below. A declaration keeps the monitor's dpi (DisplayModel::of)
     defaults.push(atl_property_service::lcd_density(monitor.dpi));
     // the desktop's UI language (LC_MESSAGES, atl_platform_host::ui_locale): the apps' persist.sys.locale and the services' --locale; none: AOSP's en-US
@@ -5015,6 +5060,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         ending: AtomicBool::new(false),
         night,
         network: host_network(atl_platform_host::PlatformNetwork).context("host-network thread")?,
+        monitors,
         am: a.am.clone(),
         screencap: a.screencap.clone(),
         wayland,
@@ -5127,6 +5173,9 @@ fn run(a: &Args) -> Result<ExitCode> {
         services_args.extend(["--launch".into(), p.into()]);
     }
     services_args.extend(["--monitor".into(), monitor.to_arg().into()]);
+    for m in &desktop_monitors {
+        services_args.extend(["--desktop-monitor".into(), m.into()]);
+    }
     if let Some(declared) = a.declare_display {
         services_args.extend(["--declare-display".into(), declared.to_arg().into()]);
     }
@@ -5339,7 +5388,8 @@ fn run(a: &Args) -> Result<ExitCode> {
         host.ending.store(true, Ordering::Release);
         host.idle_dexopt.quit(&clock);
     }
-    // the services' night and network waits hold a control lane each: end them, else the teardown waits the whole grace for the connection
+    // the services' night, network and monitor waits hold a control lane each: end them, else the teardown waits the whole grace for the connection
+    host.monitors.close();
     if let Some(night) = &host.night {
         night.close();
     }

@@ -155,8 +155,12 @@ pub type WindowSink<C> = Box<dyn Fn(TaskId, Vec<Shown<C>>) + Send + Sync>;
 struct State<C> {
     /// the declared display (atld `--declare-display`); None: the display is the monitor
     declared: Option<Declaration>,
-    /// `DisplayModel::of(monitor, declared)` turned by `rotation`, of the last monitor (atld's at start, then each window's report: set_monitor); the monitor itself is not kept, nothing reads it
+    /// `DisplayModel::of(monitor, declared)` turned by `rotation`, of the last monitor taken (atld's at start, then each window's report: set_monitor, or the desktop's agreed one: set_monitors)
     display: DisplayModel,
+    /// every monitor of the desktop as atld last listed them; empty: not known
+    monitors: Vec<DisplayModel>,
+    /// a window's report has contradicted a certain display
+    contradicted: bool,
     /// WindowManagerService.mDisplayEnabled: false while the boot starts run, true from [`Tasks::enable_display`] on
     display_enabled: bool,
     /// the display's rotation under fixed-orientation requests (request_orientation): 0 at start, and only a declared display that obeys requests leaves it
@@ -187,6 +191,8 @@ impl<C> State<C> {
         State {
             declared,
             display,
+            monitors: Vec::new(),
+            contradicted: false,
             display_enabled: false,
             rotation: ROTATION_0,
             tasks: BTreeMap::new(),
@@ -199,6 +205,12 @@ impl<C> State<C> {
             in_touch_mode: DEFAULT_IN_TOUCH_MODE,
             night: Night::default(),
         }
+    }
+
+    /// [`Tasks::display_certain`] under the caller's lock.
+    fn certain(&self) -> bool {
+        !self.contradicted
+            && display_certain(&self.monitors, self.declared, self.rotation, &self.display)
     }
 
     /// [`Tasks::full_display`] under the caller's lock.
@@ -259,6 +271,38 @@ fn same_dp(size: TaskSize, old_dpi: i32, new_dpi: i32) -> TaskSize {
         width: side(size.width),
         height: side(size.height),
     }
+}
+
+/// The display a monitor gives: [`DisplayModel::of`] with the declaration. A declared display keeps the turn its requests set; an undeclared one is the monitor as it is, its own rotation included.
+fn display_on(
+    monitor: DisplayModel,
+    declared: Option<Declaration>,
+    rotation: i32,
+) -> Result<DisplayModel, String> {
+    let display = DisplayModel::of(monitor, declared)?;
+    Ok(match declared {
+        Some(_) => display.turned(rotation),
+        None => display,
+    })
+}
+
+/// What of a display an app's configuration shows (AOSP's Configuration has no refresh rate).
+fn configuration(d: &DisplayModel) -> (i32, i32, i32, i32) {
+    (d.width, d.height, d.dpi, d.rotation)
+}
+
+/// Whether the display `held` is the one a window would report wherever the desktop put it: every monitor gives its configuration. No monitor known: not certain.
+pub fn display_certain(
+    monitors: &[DisplayModel],
+    declared: Option<Declaration>,
+    rotation: i32,
+    held: &DisplayModel,
+) -> bool {
+    !monitors.is_empty()
+        && monitors.iter().all(|&m| {
+            display_on(m, declared, rotation)
+                .is_ok_and(|d| configuration(&d) == configuration(held))
+        })
 }
 
 /// The config_seq after `seq`: positive, as a numbered override must be (0 = never changed).
@@ -330,6 +374,12 @@ impl<C: Clone + PartialEq> Tasks<C> {
     /// The tasks with `night` as their night state (the start value; atld's `--desktop-night`).
     pub fn with_night(self, night: Night) -> Self {
         self.lock().night = night;
+        self
+    }
+
+    /// The tasks with `monitors` as the desktop's (the start value; atld's `--desktop-monitor`), the display left as `--monitor` gave it.
+    pub fn with_monitors(self, monitors: Vec<DisplayModel>) -> Self {
+        self.lock().monitors = monitors;
         self
     }
 
@@ -646,18 +696,57 @@ impl<C: Clone + PartialEq> Tasks<C> {
         monitor: DisplayModel,
     ) -> Result<(DisplayChange, DisplayModel), String> {
         let mut st = self.lock();
-        let mut display = DisplayModel::of(monitor, st.declared)?;
-        // a declared display keeps the turn its requests set; an undeclared one is the monitor as it reports itself, its own rotation included
-        if st.declared.is_some() {
-            display = display.turned(st.rotation);
+        let was_certain = st.certain();
+        let (change, display) = self.apply_monitor(&mut st, monitor)?;
+        // the window is the truth: one of the two reads (the desktop's list, the window's report) is wrong
+        if was_certain && matches!(change, DisplayChange::Config(_)) {
+            st.contradicted = true;
+            let _ = writeln!(
+                std::io::stderr(),
+                "services: error: a window's monitor {} contradicts the display held as certain; not certain for the rest of the run",
+                monitor.to_arg()
+            );
         }
+        Ok((change, display))
+    }
+
+    /// The desktop's monitors changed (atld follows them). When all of them give one configuration and no window is open to report its own, the display takes it, as [`Tasks::set_monitor`] does:
+    /// a hotplug or a scale change reaches the display without a window. None: not adopted.
+    pub fn set_monitors(
+        &self,
+        monitors: Vec<DisplayModel>,
+    ) -> Option<(DisplayChange, DisplayModel)> {
+        let mut st = self.lock();
+        st.monitors = monitors;
+        if !st.windows.is_empty() {
+            return None;
+        }
+        let first = *st.monitors.first()?;
+        let held = display_on(first, st.declared, st.rotation).ok()?;
+        if !display_certain(&st.monitors, st.declared, st.rotation, &held) {
+            return None;
+        }
+        self.apply_monitor(&mut st, first).ok()
+    }
+
+    /// Whether a window opened now would be on the display held: [`display_certain`] of the desktop's monitors, unless a window's report has contradicted it this run.
+    pub fn display_certain(&self) -> bool {
+        self.lock().certain()
+    }
+
+    /// The display recomputed from `monitor` under the caller's lock.
+    fn apply_monitor(
+        &self,
+        st: &mut State<C>,
+        monitor: DisplayModel,
+    ) -> Result<(DisplayChange, DisplayModel), String> {
+        let display = display_on(monitor, st.declared, st.rotation)?;
         let old = std::mem::replace(&mut st.display, display);
         self.panel_half_turn
             .store(display.panel_half_turn, Ordering::Relaxed);
         if display == old {
             return Ok((DisplayChange::Unchanged, display));
         }
-        let configuration = |d: &DisplayModel| (d.width, d.height, d.dpi, d.rotation);
         if configuration(&display) == configuration(&old) {
             return Ok((DisplayChange::Refresh, display));
         }
@@ -1235,6 +1324,96 @@ mod tests {
         assert_eq!(t.set_monitor(faster), Ok((DisplayChange::Refresh, faster)));
         assert_eq!(t.display().refresh_hz, 120.0);
         assert_eq!((t.config_seq(sized), t.config_seq(fresh)), (2, 1));
+    }
+
+    /// A monitor of `px` physical pixels at `scale`, turned by `turns` quarters.
+    fn monitor(px: (u32, u32), scale: f64, turns: u8) -> DisplayModel {
+        DisplayModel::from_monitor(px.0, px.1, Some(60.0), scale, turns, None)
+    }
+
+    /// Gate (d): the certainty table. Held = what the first monitor gives; density 160 x scale (160, 200, 256, 320).
+    #[test]
+    fn the_display_is_certain_only_when_every_monitor_gives_it() {
+        let phone = Some(Declaration {
+            width_dp: 411,
+            height_dp: 914,
+        });
+        let certain = |monitors: &[DisplayModel], declared| {
+            let held = DisplayModel::of(monitors[0], declared).expect("in range");
+            display_certain(monitors, declared, 0, &held)
+        };
+        for scale in [1.0, 1.25, 1.6, 2.0] {
+            let one = monitor((2560, 1600), scale, 0);
+            assert!(certain(&[one], None), "{scale}");
+            assert!(certain(&[one, one], None), "{scale}");
+            // a later rate is a display event
+            let faster = DisplayModel {
+                refresh_hz: 144.0,
+                ..one
+            };
+            assert!(certain(&[one, faster], None), "{scale}");
+        }
+        let laptop = monitor((2560, 1600), 1.6, 0);
+        for other in [
+            monitor((1920, 1080), 1.6, 0),
+            monitor((2560, 1600), 1.25, 0),
+            monitor((1600, 2560), 1.6, 1),
+            // upside down against a quarter turn
+            monitor((2560, 1600), 1.6, 3),
+        ] {
+            assert!(!certain(&[laptop, other], None), "{other:?}");
+        }
+        // a declared display: size and turn of the monitor do not show, its density does
+        assert!(certain(&[laptop, monitor((1920, 1080), 1.6, 1)], phone));
+        assert!(!certain(&[laptop, monitor((2560, 1600), 2.0, 0)], phone));
+        // held differs from the one monitor (atld --monitor), and nothing listed
+        assert!(!display_certain(
+            &[laptop],
+            None,
+            0,
+            &DisplayModel::default()
+        ));
+        assert!(!display_certain(&[], None, 0, &laptop));
+        assert!(!display_certain(&[], phone, 0, &laptop));
+    }
+
+    /// A monitor change with no window open reaches the display and renumbers the Tasks; unlike monitors, or an open window, leave it alone.
+    #[test]
+    fn an_agreed_monitor_change_with_no_window_open_updates_the_display() {
+        let at_one = monitor((1920, 1080), 1.0, 0);
+        let at_two = monitor((1920, 1080), 2.0, 0);
+        let t = tasks().with_monitors(vec![DisplayModel::default()]);
+        assert!(t.display_certain());
+        let task = t.new_task(7, "com.example.app", HOST, three_quarters());
+        assert_eq!(
+            t.set_monitors(vec![at_two, at_two]),
+            Some((DisplayChange::Config(vec![task]), at_two))
+        );
+        assert_eq!(t.display(), at_two);
+        assert!(t.display_certain());
+        assert_eq!(t.set_monitors(vec![at_two, at_one]), None);
+        assert_eq!(t.display(), at_two);
+        assert!(!t.display_certain());
+        assert_eq!(t.set_monitors(Vec::new()), None);
+        assert!(!t.display_certain());
+        t.bind_token(100, task);
+        t.add_window(task, 1, None, 2, Placement::default(), 100);
+        assert_eq!(t.set_monitors(vec![at_one]), None);
+        assert_eq!(t.display(), at_two);
+        assert!(!t.display_certain());
+    }
+
+    /// A window that reports another configuration than the certain one wins, and the run trusts the list no more.
+    #[test]
+    fn a_contradicting_window_report_ends_certainty_for_the_run() {
+        let t = tasks().with_monitors(vec![DisplayModel::default()]);
+        let other = monitor((1920, 1080), 2.0, 0);
+        assert!(t.display_certain());
+        assert!(t.set_monitor(other).is_ok());
+        assert_eq!(t.display(), other);
+        assert!(!t.display_certain());
+        assert!(t.set_monitors(vec![other]).is_some());
+        assert!(!t.display_certain());
     }
 
     /// The laptop declared 411x914 dp shows 658x1462 px (see display_model.rs). A monitor at scale 5 (800 dpi) would need 4570 px on a side: refused, and the state stays.

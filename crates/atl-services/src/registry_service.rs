@@ -31,6 +31,8 @@ const INTERFACE: &str = "ICompositorRegistry";
 /// TASK_INFO's reply for a process with a Task: the Task, the window's opening size, the dpi it is expressed in and the Task's package.
 pub struct TaskInfo {
     pub task: TaskId,
+    /// the display is certain: a window will not report another configuration ([`Tasks::display_certain`])
+    pub certain: bool,
     pub size: TaskSize,
     pub dpi: i32,
     pub package: String,
@@ -178,8 +180,8 @@ fn dispatch(
         return reply.write(&display.to_arg());
     }
     if code == TASK_INFO {
-        // no Task: 0 x 0, dpi 0, an empty package and Task 0 (compositor_registry.rs TASK_INFO)
-        let (width, height, dpi, package, task, splash) =
+        // no Task: 0 x 0, dpi 0, an empty package, Task 0 and not certain (compositor_registry.rs TASK_INFO)
+        let (width, height, dpi, package, task, certain, splash) =
             match service.task_info(ThreadState::get_calling_pid())? {
                 Some(info) => (
                     info.size.width,
@@ -187,15 +189,17 @@ fn dispatch(
                     info.dpi,
                     info.package,
                     info.task.raw(),
+                    info.certain,
                     info.splash,
                 ),
-                None => (0, 0, 0, String::new(), 0, None),
+                None => (0, 0, 0, String::new(), 0, false, None),
             };
         reply.write(&width)?;
         reply.write(&height)?;
         reply.write(&dpi)?;
         reply.write(&package)?;
         reply.write(&task)?;
+        reply.write(&certain)?;
         reply.write(&splash.is_some())?;
         if let Some(splash) = splash {
             reply.write(&(splash.background as i32))?;
@@ -435,6 +439,7 @@ impl ICompositorRegistry for Registry {
         let (size, dpi) = self.tasks.size_and_dpi(task).ok_or(StatusCode::BAD_VALUE)?;
         Ok(Some(TaskInfo {
             task,
+            certain: self.tasks.display_certain(),
             size,
             dpi,
             package: self.tasks.package(task).ok_or(StatusCode::BAD_VALUE)?,

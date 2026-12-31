@@ -4592,11 +4592,11 @@ pub(crate) fn agent_stop_atld(pid: u32, run: &Run) -> Result<bool> {
 }
 
 /// Hidden `display-probe`: this host's first monitor as atld's `--monitor` value, on the line remote.rs `Target::display_model` reads. The monitor's own model (DisplayModel::from_monitor: size, rate,
-/// density 160 x scale), as atld takes it without `--monitor` (atld main.rs `host_display`) and as the app's window reports it on entry (atl-composer ui_window.rs `on_monitor`, registry REPORT_MONITOR).
+/// density 160 x scale), as atld takes it without `--monitor` (atld main.rs `start_monitor`) and as the app's window reports it on entry (atl-composer ui_window.rs `on_monitor`, registry REPORT_MONITOR).
 /// Never the gates' fixed display ([`run_display`]): the window opens on this monitor, so a fixed value would be the app's first configuration only until the window's report replaced it -- the first
 /// layout at the fixed density, then a relaunch at the monitor's (measured on a scale-1.6 laptop: label left=16, then 26). No desktop or no monitor: an error, no default.
 pub fn display_probe() -> Result<ExitCode> {
-    let m = atl_platform_host::first_monitor()
+    let m = crate::atld_run::first_monitor()
         .map_err(|e| anyhow::anyhow!("display-probe: {}", e.0))?
         .context("display-probe: the desktop lists no monitor")?;
     let model = DisplayModel::from_monitor(

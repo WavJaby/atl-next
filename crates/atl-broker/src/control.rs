@@ -213,6 +213,11 @@ pub enum Request {
     NightChange {
         seen_dark: bool,
     },
+    /// The desktop's monitors once they are not `seen`, each in DisplayModel's `WxH@hz,dpi,rotation` form (atld `--desktop-monitor` names them at the start): answered [`Response::Monitors`], at once when they already differ.
+    /// Blocks until then, on its own lane ([`Lane::Monitors`]); the services keep one call in flight. An error answer ends the watch: the run is ending, or the desktop's monitors are not followed.
+    MonitorsChange {
+        seen: Vec<String>,
+    },
     /// The data root filesystem size and free space (statvfs; StorageStatsManager getTotalBytes / getFreeBytes). Answered [`Response::DiskSpace`].
     DiskSpace,
     /// The run's CPU, RAM, VRAM and GPU use as the app of process `pid` sees it, for its debug overlay. Answered [`Response::Usage`].
@@ -283,12 +288,14 @@ pub enum Lane {
     Night,
     /// the network lane: the one request that blocks for as long as the host's default network stays as it was
     Network,
+    /// the monitors lane: the one request that blocks for as long as the desktop's monitors stay as they were
+    Monitors,
 }
 
 impl Request {
     /// Where atld answers this request. An installer op (installd's file work: staging, the installer run, renames, data dirs) goes to the installer lane, one at a time in arrival order.
     /// One lane is the bound: AOSP commits install sessions on one installer thread (PackageInstallerService.mInstallThread); boot scans are not measured for width (P7 decides).
-    /// [`Request::NightChange`] and [`Request::NetworkChange`] wait on a lane each, so that neither the other requests nor the installer queue wait for a desktop or network change.
+    /// [`Request::NightChange`], [`Request::NetworkChange`] and [`Request::MonitorsChange`] wait on a lane each, so that neither the other requests nor the installer queue wait for a desktop or network change.
     /// Exhaustive on purpose: a new request chooses its lane here.
     pub fn lane(&self) -> Lane {
         match self {
@@ -305,6 +312,7 @@ impl Request {
             | Request::Abandon { .. } => Lane::Installer,
             Request::NightChange { .. } => Lane::Night,
             Request::NetworkChange { .. } => Lane::Network,
+            Request::MonitorsChange { .. } => Lane::Monitors,
             Request::Start(_)
             | Request::Kill { .. }
             | Request::ProgramPid { .. }
@@ -415,6 +423,10 @@ pub enum Response {
     /// The desktop prefers dark now ([`Request::NightChange`]).
     Night {
         dark: bool,
+    },
+    /// The desktop's monitors now ([`Request::MonitorsChange`]).
+    Monitors {
+        monitors: Vec<String>,
     },
     /// Bytes of the data root filesystem: its size, and what an unprivileged writer can still use.
     DiskSpace {
@@ -650,7 +662,7 @@ fn route_replies(fd: &OwnedFd, waiting: &Mutex<Waiting>) {
     };
 }
 
-/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer`, [`Request::NightChange`] to `night` and [`Request::NetworkChange`] to `network`, each on one lane thread, one request at a time in arrival order;
+/// Answers the connection until the client ends it. A request goes by its [`Request::lane`]: an installer op to `installer`, [`Request::NightChange`] to `night`, [`Request::NetworkChange`] to `network` and [`Request::MonitorsChange`] to `monitors`, each on one lane thread, one request at a time in arrival order;
 /// every other request to `inline`, on this thread, in arrival order. Each answer carries its request's id, so answers may overtake one another.
 /// The connection ends with this function, on any exit (an error or a panic on either thread included), before the lanes are joined: every waiter fails at once, not after a lane's current item.
 /// A lane stops at its first failed reply, so its queue is dropped once the connection has ended: nobody reads those replies. Returns the first error: a lane's (a panic or a failed send), else the serving side's.
@@ -661,16 +673,19 @@ pub fn serve_lanes(
     installer: impl FnMut(Request) -> Response + Send,
     night: impl FnMut(Request) -> Response + Send,
     network: impl FnMut(Request) -> Response + Send,
+    monitors: impl FnMut(Request) -> Response + Send,
 ) -> io::Result<()> {
     let fd = Arc::new(fd);
     let (installer_tx, installer_rx) = mpsc::channel::<(u64, Request)>();
     let (night_tx, night_rx) = mpsc::channel::<(u64, Request)>();
     let (network_tx, network_rx) = mpsc::channel::<(u64, Request)>();
+    let (monitors_tx, monitors_rx) = mpsc::channel::<(u64, Request)>();
     // scoped: a lane borrows what its closure borrows, and the same closure may serve several lanes
     thread::scope(|s| {
         let installer_lane = lane_thread(s, "control-installer", &fd, installer_rx, installer)?;
         let night_lane = lane_thread(s, "control-night", &fd, night_rx, night)?;
         let network_lane = lane_thread(s, "control-network", &fd, network_rx, network)?;
+        let monitors_lane = lane_thread(s, "control-monitors", &fd, monitors_rx, monitors)?;
         let result = {
             let _end = EndConnection(Arc::clone(&fd));
             loop {
@@ -689,6 +704,7 @@ pub fn serve_lanes(
                     Lane::Installer => &installer_tx,
                     Lane::Night => &night_tx,
                     Lane::Network => &network_tx,
+                    Lane::Monitors => &monitors_tx,
                 };
                 if lane.send((id, request)).is_err() {
                     break Err(io::Error::other("a lane stopped"));
@@ -698,6 +714,7 @@ pub fn serve_lanes(
         drop(installer_tx);
         drop(night_tx);
         drop(network_tx);
+        drop(monitors_tx);
         let join = |lane: thread::ScopedJoinHandle<'_, io::Result<()>>| {
             lane.join()
                 .unwrap_or_else(|_| Err(io::Error::other("a lane panicked")))
@@ -705,7 +722,8 @@ pub fn serve_lanes(
         let installer = join(installer_lane);
         let night = join(night_lane);
         let network = join(network_lane);
-        installer.and(night).and(network).and(result)
+        let monitors = join(monitors_lane);
+        installer.and(night).and(network).and(monitors).and(result)
     })
 }
 
@@ -810,6 +828,7 @@ mod tests {
                 |_| Response::Noted,
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1036,6 +1055,7 @@ mod tests {
                 |_| panic!("installer bug"),
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1075,6 +1095,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1138,6 +1159,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1227,6 +1249,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1249,6 +1272,7 @@ mod tests {
                 |_| Response::Noted,
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1278,6 +1302,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1315,6 +1340,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));
@@ -1363,6 +1389,7 @@ mod tests {
                 },
                 |_| panic!("night bug"),
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
             .expect("serve_lanes");
         });
@@ -1422,6 +1449,7 @@ mod tests {
                     }
                 },
                 |_| panic!("no network wait here"),
+                |_| panic!("no monitor wait here"),
             )
         });
         let client = Arc::new(Client::new(client).expect("client"));

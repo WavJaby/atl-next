@@ -12,8 +12,6 @@ pub use atl_platform_host_linux::FdoLauncherEntries as PlatformLauncherEntries;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::FdoNotifications as PlatformNotifications;
 #[cfg(target_os = "linux")]
-pub use atl_platform_host_linux::GdkDesktop as PlatformDesktop;
-#[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::HostAlarmTimers as PlatformAlarmTimers;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::HostBitTube as PlatformBitTube;
@@ -25,6 +23,8 @@ pub use atl_platform_host_linux::HostNetwork as PlatformNetwork;
 pub use atl_platform_host_linux::IioSensors as PlatformSensors;
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::PortalColorScheme as PlatformColorScheme;
+#[cfg(target_os = "linux")]
+pub use atl_platform_host_linux::WaylandMonitors as PlatformMonitors;
 /// What an app process's UI side reads from the desktop, as host paths the broker shows read-only at their own place: `wayland_socket()` (the compositor's) and `fontconfig_paths()` (config file + font dirs).
 #[cfg(target_os = "linux")]
 pub use atl_platform_host_linux::app_access;
@@ -77,8 +77,8 @@ compile_error!("atl-platform-host has no implementation for this target OS");
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 fn implements_the_api() {
-    fn desktop<T: Desktop>() {}
-    desktop::<PlatformDesktop>();
+    fn monitors<T: MonitorSource + Default>() {}
+    monitors::<PlatformMonitors>();
     fn sensors<T: Sensors + Default>() {}
     sensors::<PlatformSensors>();
     fn fonts<T: FontSource>() {}
@@ -97,9 +97,4 @@ fn implements_the_api() {
     bit_tubes::<PlatformBitTube>();
     fn color_scheme<T: ColorSchemeSource>() {}
     color_scheme::<PlatformColorScheme>();
-}
-
-/// The first monitor, from a connection let go at once; `None` where the desktop lists none. `Err`: no desktop answers.
-pub fn first_monitor() -> Result<Option<Monitor>, HostError> {
-    Ok(PlatformDesktop::connect()?.monitor())
 }

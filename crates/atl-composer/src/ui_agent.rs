@@ -223,6 +223,8 @@ impl IUiAgent for UiAgent {
             task,
             size: atl_platform_ui::PhysSize { width, height },
             scale,
+            // a later window of a running process: nothing waits on it
+            certain: false,
             package: package.to_owned(),
             splash: None,
             parent: parent.map(str::to_owned),

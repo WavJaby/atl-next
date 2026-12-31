@@ -994,10 +994,18 @@ fn replaced(services_log: &str, pid: i32) -> bool {
         .any(|l| l.starts_with(&of_pid) && l.ends_with(" due to installPackageLI"))
 }
 
+/// The desktop's first monitor (atl-platform-host, the list atld reads); None where it lists none.
+pub fn first_monitor() -> Result<Option<atl_platform_host::Monitor>, atl_platform_host::HostError> {
+    use atl_platform_host::MonitorSource;
+    let (changes, _) = std::sync::mpsc::channel();
+    let all = atl_platform_host::PlatformMonitors.follow(changes)?;
+    Ok(all.into_iter().next())
+}
+
 /// The gates' display: the model's default size and density (fixed, so pictures and sizes are the same on every host, and small enough that WSLg keeps the display rate) at the monitor's refresh rate
-/// (GDK, atl-platform-host), which the cadence gates judge against. No desktop or no rate: the default rate, and a line says so.
+/// (atl-platform-host), which the cadence gates judge against. No desktop or no rate: the default rate, and a line says so.
 pub fn run_display() -> DisplayModel {
-    let hz = match atl_platform_host::first_monitor() {
+    let hz = match first_monitor() {
         Ok(m) => {
             println!("display: monitor {m:?}");
             m.and_then(|m| m.refresh_hz)

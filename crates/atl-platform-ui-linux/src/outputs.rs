@@ -21,18 +21,6 @@ const OUTPUT_DONE_SINCE: u32 = 2;
 /// `wl_output.release` exists from version 3.
 const OUTPUT_RELEASE_SINCE: u32 = 3;
 
-/// `wl_output` transform -> the drawn image's clockwise rotation (Android Surface.ROTATION_*). wayland.xml: transform 90 = "90 degrees counter-clockwise", the turn the compositor applies to content;
-/// a counter-clockwise quarter turn of the image is Android's ROTATION_270. Checked against GNOME: mutter `meta_orientation_to_transform` maps iio-sensor-proxy right-up (device turned
-/// counter-clockwise) to transform 270, and Display.getRotation's docs map a counter-clockwise device turn to ROTATION_90. Flipped transforms keep their rotation part.
-pub(crate) fn rotation_of(t: Transform) -> Rotation {
-    match t {
-        Transform::_90 | Transform::Flipped90 => Rotation::Deg270,
-        Transform::_180 | Transform::Flipped180 => Rotation::Deg180,
-        Transform::_270 | Transform::Flipped270 => Rotation::Deg90,
-        _ => Rotation::Deg0,
-    }
-}
-
 #[derive(Default)]
 struct Head {
     name: Option<String>,
@@ -220,27 +208,13 @@ pub(crate) fn rotation(connector: Option<&str>) -> Rotation {
             None
         });
         head.and_then(|h| h.transform)
-            .map_or(Rotation::Deg0, rotation_of)
+            .map_or(Rotation::Deg0, |t| Rotation::from_wl_transform(t.into()))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// wayland.xml's counter-clockwise transforms -> Android's clockwise rotations; flips keep the turn.
-    #[test]
-    fn transforms_map_to_surface_rotations() {
-        let q = |t| rotation_of(t).quarter_turns();
-        assert_eq!(q(Transform::Normal), 0);
-        assert_eq!(q(Transform::_90), 3);
-        assert_eq!(q(Transform::_180), 2);
-        assert_eq!(q(Transform::_270), 1);
-        assert_eq!(q(Transform::Flipped), 0);
-        assert_eq!(q(Transform::Flipped90), 3);
-        assert_eq!(q(Transform::Flipped180), 2);
-        assert_eq!(q(Transform::Flipped270), 1);
-    }
 
     /// Windows that open and close leave no listener behind: five listeners opened, then dropped, are back at the baseline. Without the drop the list keeps all five.
     #[test]

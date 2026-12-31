@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The platform layer's host side (atld, xtask, the system services) as traits: the desktop's monitors, read once at start: size, refresh rate, scale. Following the window to another monitor or scale is the app side's (the window knows its monitor; atld has no window).
-//! Shaped by the one implementation, GDK on Linux (atl-platform-host-linux): the connection is thread-affine, and a monitor that reports no refresh rate answers `None`.
+//! The platform layer's host side (atld, xtask, the system services) as traits: the desktop's monitors ([`MonitorSource`]): every one, with size, refresh rate, scale and transform, followed for the run. Which one a window is on is the app side's (the window knows its monitor; atld has no window).
+//! Shaped by the one implementation, Wayland on Linux (atl-platform-host-linux): a monitor that reports no refresh rate answers `None`.
 //! The machine's motion sensors ([`Sensors`]): shaped by the one implementation, Linux IIO. A stream per open, served by the kernel buffer where the environment enabled it and by sysfs reads otherwise ([`Tier`]); the caller paces its reads.
 //! The desktop's fonts ([`FontSource`]): which faces, in what order, for which language; read when atld starts.
 //! The host's network ([`NetworkSource`]): the link its default route leaves through, its resolver, and the system's own verdict on reaching the Internet; atld reads it, the services ask atld at start and on each watch report.
@@ -28,19 +28,19 @@ pub struct HostError(
 );
 
 /// The value types the app side shares (atld's monitor is the same type a window reports).
-pub use atl_platform_types::{Monitor, PhysSize, Scale};
+pub use atl_platform_types::{MmSize, Monitor, PhysSize, Rotation, Scale};
 
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A connection to the desktop. Connect where the monitors are read; `monitor` answers from that connection.
-pub trait Desktop: Sized {
-    /// Connects on the calling thread.
-    fn connect() -> Result<Self, HostError>;
-
-    /// The first monitor (Wayland has no primary); `None` where the desktop lists none.
-    fn monitor(&self) -> Option<Monitor>;
+/// The desktop's monitors, followed for the run.
+pub trait MonitorSource {
+    /// Every monitor now, in the order the desktop announced them (Wayland has no primary); each later set goes to `changes` until its receiver is dropped or the desktop is gone.
+    fn follow(
+        &self,
+        changes: std::sync::mpsc::Sender<Vec<Monitor>>,
+    ) -> Result<Vec<Monitor>, HostError>;
 }
 
 /// A sensor could not be read (the device went away, or answered something unparsable).

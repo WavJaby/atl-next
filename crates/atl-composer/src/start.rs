@@ -130,6 +130,8 @@ pub struct TaskSpec {
     /// the opening size, physical px at `scale`
     pub size: PhysSize,
     pub scale: Scale,
+    /// the services hold the display certain (TASK_INFO): no window can report another configuration
+    pub certain: bool,
     /// the Task's package: the window's app id and first title
     pub package: String,
     pub splash: Option<Splash>,
@@ -315,6 +317,9 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
         .read()
         .map_err(|e| format!("task info package: {e}"))?;
     let task: i32 = reply.read().map_err(|e| format!("task info task: {e}"))?;
+    let certain: bool = reply
+        .read()
+        .map_err(|e| format!("task info certain: {e}"))?;
     if package.is_empty() {
         return Ok(None);
     }
@@ -336,6 +341,7 @@ fn task_info() -> Result<Option<TaskSpec>, String> {
             task,
             size: PhysSize { width, height },
             scale,
+            certain,
             package,
             splash,
             parent: None,
