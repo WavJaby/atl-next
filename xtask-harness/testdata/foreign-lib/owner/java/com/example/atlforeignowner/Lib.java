@@ -53,7 +53,7 @@ public final class Lib {
         String names = getenv("PATH") == null ? "" : names();
         String hidden = "";
         for (String name : names.split(" ")) {
-            if (name.startsWith("ATL_") || name.startsWith("RUST_") || name.startsWith("LD_")) {
+            if (name.startsWith("ANDROID_SOCKET_atl_") || name.startsWith("ATL_") || name.startsWith("RUST_") || name.startsWith("LD_")) {
                 hidden += name + " ";
             }
         }

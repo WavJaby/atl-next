@@ -16,7 +16,7 @@ pub enum Export {
 pub const INIT_EXPORTS: &[(&str, &str, Export)] = &[
     ("ANDROID_BOOTLOGO", "1", Export::Same),
     ("ANDROID_ROOT", "/system", Export::Runtime),
-    ("ANDROID_ASSETS", "/system/app", Export::Same),
+    ("ANDROID_ASSETS", "/system/app", Export::Absent),
     ("ANDROID_DATA", "/data", Export::Runtime),
     ("ANDROID_STORAGE", "/storage", Export::Same),
     ("ANDROID_ART_ROOT", "/apex/com.android.art", Export::Runtime),
