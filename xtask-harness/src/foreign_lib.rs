@@ -144,7 +144,6 @@ fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
         "libnativehelper's invocation API answers as ART's".to_owned(),
         answer(log, "invocation: ") == Some(INVOCATION),
     ));
-    rows.extend(judge_environ(log));
     let loads = ["stored context".to_owned(), "extracted bare".to_owned()]
         .into_iter()
         .chain(
@@ -327,6 +326,7 @@ fn library_run(root: &Path, args: &Args, isa: &str) -> Result<ExitCode> {
     let exports = init_exports_row(root)?;
     drive(&rt, &run, CALLER, &format!("{isa} caller"), args, |log| {
         let mut rows = judge(log, &t.abi, &at);
+        rows.extend(judge_environ(log));
         rows.push(exports.clone());
         rows
     })

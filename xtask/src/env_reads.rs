@@ -27,6 +27,12 @@ enum Class {
 /// (file, variable name or the unresolved argument text, class, why).
 const ALLOWED: &[(&str, &str, Class, &str)] = &[
     (
+        "crates/atl-native-bridge/src/environ.rs",
+        "",
+        Class::Handoff,
+        "the whole environment atld built for the app, copied to the guest libc without the host-only names; no value is read by name",
+    ),
+    (
         "crates/atl-native-bridge/src/engine/qemu/mod.rs",
         "ATL_CAS16_LOCK",
         Class::Handoff,
