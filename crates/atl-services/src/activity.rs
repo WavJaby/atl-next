@@ -1525,9 +1525,9 @@ impl ActivityManager {
         }
     }
 
-    /// A display change (registry REPORT_MONITOR, or a launch's turn): see [`Inner::display_changed`]. Every attached process gets its configuration again (ActivityTaskManagerService.updateGlobalConfigurationLocked),
+    /// A display change (registry REPORT_MONITOR, the desktop's monitors, or a launch's turn): see [`Inner::display_changed`]. Every attached process gets its configuration again (ActivityTaskManagerService.updateGlobalConfigurationLocked),
     /// its Task's on the new display ([`process_configuration`]): a Task's override leaves density to the global configuration (task_override).
-    pub(crate) fn display_changed(&self, change: DisplayChange) {
+    pub fn display_changed(&self, change: DisplayChange) {
         self.inner.display_changed(change);
     }
 
