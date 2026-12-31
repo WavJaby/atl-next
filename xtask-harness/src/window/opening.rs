@@ -143,6 +143,15 @@ pub fn drive(
             app_log,
             &|t: &str| t.contains(CREATE_LINE),
         ))?;
+        // an app created before the window maps: the enter must have been held before it goes
+        let at_map = proxy.at_map();
+        until(&Wait::logs(
+            "enter held",
+            "the window got no enter to hold",
+            ACK_WAIT,
+            POLL,
+            &|| at_map.held_enters() > 0,
+        ))?;
         // a failed release leaves the enter held: the relaunch wait below names it
         let _ = proxy.release_enter();
     }
