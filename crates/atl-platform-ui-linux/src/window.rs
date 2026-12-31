@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use atl_gralloc_dmabuf::{SYNC_WRITE, export_sync_file};
 use atl_platform_ui_api::{
-    Capture, CursorShape, FrameClock, FrameTick, Imports, InputEvent, InputSource, Locks, Monitor,
-    OverlayRow, Painted, PhysSize, PointerPhase, PresentError, PresentTiming, QuadRelease, Scale,
-    Scene, TouchPhase, UiError, Window, WindowAttributes,
+    Capture, CursorShape, Fit, FrameClock, FrameTick, Imports, InputEvent, InputSource, Locks,
+    Monitor, OverlayRow, Painted, PhysSize, PointerPhase, PresentError, PresentTiming, QuadRelease,
+    Scale, Scene, TouchPhase, UiError, Window, WindowAttributes,
 };
 use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
@@ -90,6 +90,8 @@ struct Shared {
     swiping: Cell<bool>,
     /// Contact ids of the touch sequences down.
     touch_ids: RefCell<input::TouchIds>,
+    /// What the bars of a fitted picture have kept from Android.
+    bars: RefCell<input::Bars>,
     on_painted: Slot<dyn FnMut(Painted)>,
     on_presented: Slot<dyn FnMut(PresentTiming)>,
     /// The window's wp_presentation feedback, bound at realise; None before, or where there is none (said once at realise).
@@ -108,6 +110,18 @@ struct Shared {
 }
 
 impl Shared {
+    /// Hands Android what [`input::Bars::admit`] left of the toolkit event `of`, stamped `at`.
+    fn publish(&self, of: Option<gdk::Event>, at: i64, events: [Option<InputEvent>; 2]) {
+        if events.iter().all(Option::is_none) {
+            return;
+        }
+        sideband::publish(of, at, || {
+            for event in events.into_iter().flatten() {
+                self.on_event.call(|f| f(event));
+            }
+        });
+    }
+
     /// Learns the toolkit clock from a `kind` event of toolkit time `t` received now; then maps `samples` (that event's own time included) onto CLOCK_MONOTONIC ns, oldest first.
     fn monotonic(&self, kind: &str, t: u32, samples: impl IntoIterator<Item = u32>) -> Vec<i64> {
         let now = monotonic_ns();
@@ -355,9 +369,8 @@ impl GtkWindow {
                 shared.pointer_time.set(Some(time_ms));
             }
             let event = input::pointer(phase, x, y, scale_of(controller), monotonic_ns);
-            sideband::publish(controller.current_event(), monotonic_ns, || {
-                shared.on_event.call(|f| f(event))
-            });
+            let events = shared.bars.borrow_mut().admit(fit_of(controller), event);
+            shared.publish(controller.current_event(), monotonic_ns, events);
         }
         // Every pointer controller runs in the capture phase, so it publishes an event before a sideband widget's gate holds it (sideband.rs); a held event put back is Android's already and skipped.
         // raw wl_pointer buttons, not GestureClick: a click gesture interprets presses (gtk-dnd-drag-threshold -> "stopped", n_press counting), and a drag past it lost its release -> the mouse finger never lifted
@@ -452,7 +465,8 @@ impl GtkWindow {
             }
             let at = s.stamp("scroll", c.current_event_time());
             let event = input::scroll(unit, finger, dx, dy, s.pointer_at.get(), scale_of(c), at);
-            sideband::publish(c.current_event(), at, || s.on_event.call(|f| f(event)));
+            let events = s.bars.borrow_mut().admit(fit_of(c), event);
+            s.publish(c.current_event(), at, events);
             // a scroll over a sideband widget goes on to its gate
             if sideband::routes_to_gate(picked(c, s.pointer_at.get())) {
                 gtk4::glib::Propagation::Proceed
@@ -465,7 +479,10 @@ impl GtkWindow {
             if s.swiping.replace(false) {
                 let at = s.stamp("scroll end", c.current_event_time());
                 let event = input::swipe_end(s.pointer_at.get(), scale_of(c), at);
-                s.on_event.call(|f| f(event));
+                let events = s.bars.borrow_mut().admit(fit_of(c), event);
+                for event in events.into_iter().flatten() {
+                    s.on_event.call(|f| f(event));
+                }
             }
         });
         view.add_controller(scroll);
@@ -488,12 +505,18 @@ impl GtkWindow {
                 _ => return glib::Propagation::Proceed,
             };
             let sequence: *mut gdk::ffi::GdkEventSequence = event.event_sequence().to_glib_none().0;
-            let id = s.touch_ids.borrow_mut().id(sequence as usize, phase);
             let point = view_point(c, event);
+            // a touch that starts in a bar takes no contact id: the rest of it finds none
+            let barred = phase == TouchPhase::Down
+                && point.is_some_and(|p| !fit_of(c).contains(input::physical(p, scale_of(c))));
+            let id = (!barred)
+                .then(|| s.touch_ids.borrow_mut().id(sequence as usize, phase))
+                .flatten();
             if let (Some(id), Some((x, y))) = (id, point) {
                 let at = s.stamp("touch", c.current_event_time());
                 let event = input::touch(phase, id, x, y, scale_of(c), at);
-                sideband::publish(c.current_event(), at, || s.on_event.call(|f| f(event)));
+                let events = s.bars.borrow_mut().admit(fit_of(c), event);
+                s.publish(c.current_event(), at, events);
             }
             // a touch on a sideband widget goes on to its gate
             if point.is_some_and(|p| sideband::routes_to_gate(picked(c, p))) {
@@ -701,6 +724,14 @@ pub(crate) fn monotonic_ns() -> i64 {
     now.tv_sec * 1_000_000_000 + now.tv_nsec
 }
 
+/// The fit of the controller's `SceneView` (identity before it is attached).
+fn fit_of(controller: &impl IsA<gtk4::EventController>) -> Fit {
+    controller
+        .widget()
+        .and_then(|w| w.downcast::<SceneView>().ok())
+        .map_or_else(Fit::default, |v| v.fit())
+}
+
 /// The scale of the controller's `SceneView` (1 before it is attached).
 fn scale_of(controller: &impl IsA<gtk4::EventController>) -> Scale {
     controller
@@ -734,6 +765,7 @@ impl Window for GtkWindow {
             clock: RefCell::default(),
             swiping: Cell::new(false),
             touch_ids: RefCell::default(),
+            bars: RefCell::default(),
             on_monitor: Slot::new(),
             on_close_requested: Slot::new(),
             on_placed: Slot::new(),
@@ -883,6 +915,10 @@ impl Window for GtkWindow {
         fit_window(&self.window, &self.view);
     }
 
+    fn set_app_size(&self, size: Option<PhysSize>) {
+        self.view.set_app_size(size);
+    }
+
     fn set_title(&self, title: &str) {
         self.window.set_title(Some(title));
     }
@@ -977,7 +1013,7 @@ impl Window for GtkWindow {
             .flatten();
         if let Some((x, y)) = origin {
             self.origin_logged.set(true);
-            // with the scale: a content pixel p is the surface point origin + p / scale
+            // with the scale: a content pixel p is the surface point origin + p / scale (an app pixel goes through the logged fit first)
             tracing::info!(
                 "atl-platform-ui: content origin x={x} y={y} scale={}",
                 self.view.scale().get()
@@ -996,7 +1032,8 @@ impl Window for GtkWindow {
             .window
             .renderer()
             .ok_or_else(|| fail("the window has no renderer yet (not realised)"))?;
-        let size = self.size();
+        // app pixels, no bars
+        let size = self.view.app_size().unwrap_or_else(|| self.size());
         if size.width == 0 || size.height == 0 {
             return Err(fail("the window content has no area"));
         }

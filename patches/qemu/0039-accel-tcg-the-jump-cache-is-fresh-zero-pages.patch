@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 31 Dec 2026 06:22:46 +0800
+Subject: [PATCH] accel/tcg: the jump cache is fresh zero pages
+
+The cache is over 512 KiB per thread and was zeroed by hand when the
+thread was made, so every thread was charged all of it: measured by the
+embedder at +48 MB Pss for one game.  Map it with qemu_anon_ram_alloc and
+write nothing: an untouched page is not backed.
+
+A full flush (reset, TB flush) stores NULL only over a filled entry, so it
+does not back the pages a thread never used.  tb_jmp_cache_inval_tb can
+flush while the owner runs (CF_PCREL, system mode): a filled entry then
+follows the same CF_INVALID and barrier handshake as a single one.
+
+Upstream-Status: Pending
+Patch-Reason: the jump cache of each guest thread is resident whether used or not
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later
+ accel/tcg/cpu-exec.c      | 29 +++++++++++++++++++++--------
+ accel/tcg/translate-all.c |  9 ++++++++-
+ 2 files changed, 29 insertions(+), 9 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 1a22349d10fb3e1238b5f1ff763e117352ca01af..e8121edc040ea09df20ccb888b988b14ddd10456 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -35,7 +35,6 @@
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
+-#include "qemu/memalign.h"
+ #include "exec/log.h"
+ #include "qemu/main-loop.h"
+ #include "exec/icount.h"
+@@ -1138,6 +1137,16 @@ int cpu_exec(CPUState *cpu)
+     return excp;
+ }
+ 
++static size_t tb_jmp_cache_size(void)
++{
++    size_t size = sizeof(CPUJumpCache);
++
++#ifdef TCG_TARGET_RET_STACK
++    size += RET_STACK_ALLOC;
++#endif
++    return size;
++}
++
+ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ {
+     static bool tcg_target_initialized;
+@@ -1160,12 +1169,16 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     /* Pick up one-insn-per-tb and -d nochain from the command line. */
+     tcg_update_cflags(cpu);
+ 
+-    size_t jc_size = sizeof(CPUJumpCache);
+-#ifdef TCG_TARGET_RET_STACK
+-    jc_size += RET_STACK_ALLOC;
+-#endif
+-    cpu->tb_jmp_cache = qemu_memalign(TB_JMP_CACHE_ALIGN, jc_size);
+-    memset(cpu->tb_jmp_cache, 0, jc_size);
++    /*
++     * Fresh zero pages, not zeroed by hand: a thread is charged only for the
++     * pages its own code hashes to.  Page aligned, so TB_JMP_CACHE_ALIGN.
++     */
++    cpu->tb_jmp_cache = qemu_anon_ram_alloc(tb_jmp_cache_size(), NULL,
++                                            false, false);
++    if (!cpu->tb_jmp_cache) {
++        error_setg_errno(errp, errno, "cannot map the jump cache");
++        return false;
++    }
+ #ifdef TCG_TARGET_RET_STACK
+     cpu->neg.ret_stack_top = ret_stack_ring(cpu->tb_jmp_cache);
+     tcg_flush_ret_stack(cpu);
+@@ -1181,7 +1194,7 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ 
+ static void tb_jmp_cache_free(CPUJumpCache *jc)
+ {
+-    qemu_vfree(jc);
++    qemu_anon_ram_free(jc, tb_jmp_cache_size());
+ }
+ 
+ /* undo the initializations in reverse order */
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 584c68153eb297abf89fd03eeac79cacdfef1fe3..d33cc27516a9f3d52cc9f3b96ae83fb545f9265d 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -640,7 +640,14 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+ 
+     for (int i = 0; i < TB_JMP_CACHE_SETS; i++) {
+         for (int w = 0; w < TB_JMP_CACHE_WAYS; w++) {
+-            qatomic_set(&jc->set[i][w].tc, NULL);
++            /*
++             * Writing only what is filled leaves untouched pages unbacked.
++             * Against a concurrent insertion (CF_PCREL invalidation) this is
++             * the handshake of tb_jmp_cache_insert, as for one entry.
++             */
++            if (qatomic_read(&jc->set[i][w].tc)) {
++                qatomic_set(&jc->set[i][w].tc, NULL);
++            }
+         }
+     }
+     tcg_flush_ret_stack(cpu);

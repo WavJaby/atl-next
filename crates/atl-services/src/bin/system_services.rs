@@ -134,6 +134,9 @@ struct Args {
     /// Undeclared displays only: a declared display turns for the request (`--declare-display`, display_rotation.rs) and never reshapes.
     #[arg(long, value_parser = parse_orientation_reshape, default_value = "every")]
     orientation_reshape: OrientationReshape,
+    /// `on`: a game of fixed orientation or aspect that a resize would relaunch keeps the size it opened at, its picture scaled into the window (size compat). `off`: AOSP's rule alone (non-resizeable apps).
+    #[arg(long, value_parser = ["on", "off"], default_value = "on")]
+    game_size_compat: String,
     /// The headless empty grace, ms (atld `--empty-process-grace-ms`): a process nothing holds ends this long after its last holding change, once its uid is idle (uid_state settle period).
     #[arg(long, default_value_t = atl_services::uid_state::BACKGROUND_SETTLE_TIME_MS)]
     empty_process_grace_ms: u64,
@@ -498,6 +501,7 @@ fn main() -> Result<()> {
     let tasks = Arc::new(
         atl_services::tasks::Tasks::new(monitor, a.declare_display, a.locale)
             .map_err(anyhow::Error::msg)?
+            .with_game_size_compat(a.game_size_compat == "on")
             .with_night(match a.desktop_night.as_deref() {
                 Some(scheme) => atl_services::night::Night::Desktop {
                     dark: scheme == "dark",

@@ -50,7 +50,7 @@ uses = ["platform-host", "android-paths", "flock"]
 [atld]
 crates = ["atld"]
 exports = ["atld"]
-uses = ["nss-block", "binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-types", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root", "apk-sig", "atl"]
+uses = ["nss-block", "binder", "broker", "diag", "gralloc", "launch", "platform-host", "platform-types", "platform-ui", "property-service", "services", "services-types", "services-wire", "android-paths", "fonts", "fonts-table", "sepolicy", "data-root", "apk-sig", "atl", "engine-api"]
 
 # the user's launch surface (plan gpu-selection S2.5): `run --gpu`, the per-app GPU and launcher-entry preferences (the entries are written by atld through platform-host's `LauncherEntries`); it execs the ATL command (or switcherooctl); checks a package with the app's desktop id rule (`app_id`, platform-types), which atld's notifications, the app's window (composer) and its audio streams (launcher) carry;
 # its `google-apps` subcommands are the user-facing import (system-import); platform-host: `set-gpu` / `set-desktop-entry` re-render the launcher entries of a root's record (main.rs only)

@@ -10,7 +10,7 @@
 mod spike {
     use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Barrier, LazyLock, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -80,7 +80,9 @@ mod spike {
         pub const HC_NEST: usize = 58;
         pub const HC_SIG: usize = 59;
         pub const HC_COUNT: usize = 60;
-        pub const LEN: usize = 61;
+        pub const HC_BUSY: usize = 61;
+        pub const HC_SPIN: usize = 62;
+        pub const LEN: usize = 63;
     }
 
     /// What the host answers a CALL with during gate (a): any value the guest cannot produce itself.
@@ -237,6 +239,7 @@ mod spike {
         use std::ffi::{c_int, c_void};
         use std::sync::atomic::Ordering;
 
+        use super::{HELD, HOLD_PAGE};
         use super::{SPECIAL_SEEN, atl_managed_probe, atl_managed_probe_end, atl_npe_stub};
 
         /// The interrupted pc in a SIGSEGV's ucontext (SA_SIGINFO third argument): x86_64 REG_RIP, riscv64 `__gregs[REG_PC]`.
@@ -263,8 +266,19 @@ mod spike {
         }
 
         /// The ART FaultManager stand-in (art/runtime/fault_handler.cc registers the same way): claims a fault at a pc in the managed probe, by moving the pc to the NPE stub.
-        extern "C" fn art_special(_: c_int, _: *mut libc::siginfo_t, uc: *mut c_void) -> bool {
+        /// Gate (H): a load from `HOLD_PAGE` is kept here, inside its translated block, until the test says go; the page is then made readable and the load runs again.
+        extern "C" fn art_special(_: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) -> bool {
             SPECIAL_SEEN.fetch_add(1, Ordering::Relaxed);
+            let page = HOLD_PAGE.load(Ordering::SeqCst);
+            // SAFETY: the kernel's siginfo of this delivery; a SIGSEGV or SIGBUS carries si_addr.
+            if page != 0 && unsafe { (*info).si_addr() } as usize == page {
+                HELD.store(true, Ordering::SeqCst);
+                while HELD.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: the test's own page.
+                return unsafe { libc::mprotect(page as *mut c_void, 4096, libc::PROT_READ) } == 0;
+            }
             // SAFETY: the kernel's ucontext of this delivery (SA_SIGINFO third argument); the gregs writes resume the thread at the stub on sigreturn.
             let pc = uc_pc(unsafe { &mut *uc.cast::<libc::ucontext_t>() });
             let probe = atl_managed_probe as *const () as usize;
@@ -380,12 +394,24 @@ mod spike {
         std::process::exit(i32::from(!ok));
     }
 
+    /// Gate (H): the page whose load holds `fx_hc_busy` inside its block (0 = none), and whether a thread is held there (`chain::art_special`).
+    #[cfg_attr(
+        not(atl_qe_sigchain),
+        allow(dead_code, reason = "read by the sigchain stand-in only (mod chain)")
+    )]
+    static HOLD_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static HELD: AtomicBool = AtomicBool::new(false);
+
     /// What gate (H)'s guest asks of the host while it is inside a CALL.
     const HC_BLOCK: u64 = 1;
     const HC_NEST: u64 = 2;
     const HC_SIG: u64 = 3;
     /// `fx_hc_count`'s call, as its literal there.
     const HC_SHORT: u64 = 4;
+    /// The call of `fx_hc_busy` and `fx_hc_spin`: stays until the test has done what the round asks.
+    const HC_UNTIL: u64 = 5;
+    static HC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static HC_DONE: AtomicU64 = AtomicU64::new(0);
     const HC_ANSWER: u64 = 100;
     /// A step of gate (H) that waits for the other thread or for QEMU; a protection missing shows as this.
     const HC_DEADLINE: Duration = Duration::from_secs(20);
@@ -411,6 +437,13 @@ mod spike {
             HC_SHORT => {
                 // long enough in the host that an exclusive section often starts while the CPU is not running
                 spin(Duration::from_micros(2));
+                HC_ANSWER
+            }
+            HC_UNTIL => {
+                let round = HC_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+                while HC_DONE.load(Ordering::SeqCst) < round {
+                    std::thread::yield_now();
+                }
                 HC_ANSWER
             }
             other => panic!("gate (H): CALL {other}"),
@@ -512,6 +545,125 @@ mod spike {
         })
     }
 
+    /// `f(args)` on a thread and CPU of its own stores each round's number to `at`, then CALLs `HC_UNTIL`; `during(i)` runs on this thread from the store on, and the CALL returns only after it: the CALL's leave is all that can answer what `during` waits for.
+    fn hc_rounds(
+        booted: &Booted,
+        (f, args): (u64, &[u64]),
+        at: &AtomicU64,
+        rounds: u64,
+        step: &'static str,
+        mut during: impl FnMut(u64),
+    ) -> Result<(), String> {
+        HC_CALLS.store(0, Ordering::SeqCst);
+        HC_DONE.store(0, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            let t = s.spawn(move || {
+                GATE.with(|c| c.set('H'));
+                let cpu = booted.attach()?;
+                cpu.guest().call(f, args);
+                Ok::<_, String>(())
+            });
+            // once for all rounds: a thread spawned per round lets the guest reach its CALL before `during` starts
+            let done = hc_deadline(step);
+            for i in 1..=rounds {
+                while at.load(Ordering::SeqCst) < i && !t.is_finished() {
+                    std::hint::spin_loop();
+                }
+                during(i);
+                HC_DONE.store(i, Ordering::SeqCst);
+            }
+            drop(done);
+            t.join().unwrap_or_else(|_| Err("panicked".to_owned()))
+        })
+    }
+
+    /// Whether thread `tid` of this process (0 = not yet known) sleeps: state S in its stat line.
+    fn asleep(tid: u32) -> bool {
+        tid != 0
+            && std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('S')))
+    }
+
+    /// The leave behind a CALL answers an exclusive section that counted the CPU, and a grace period that has waited long enough to ask its readers to report.
+    fn hc_leaves(
+        booted: &Booted,
+        [start_exclusive, end_exclusive, synchronize_rcu]: [unsafe extern "C" fn(); 3],
+    ) -> Result<(), String> {
+        let at = AtomicU64::new(0);
+        let addr = at.as_ptr() as u64;
+        // SAFETY: a new private page.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            return Err("mmap of the hold page failed".to_owned());
+        }
+        HOLD_PAGE.store(page as usize, Ordering::SeqCst);
+        hc_rounds(
+            booted,
+            (w(t::HC_BUSY), &[addr, page as u64, 3]),
+            &at,
+            3,
+            "an exclusive section that counted a CPU before its CALL",
+            |_| {
+                while !HELD.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let tid = AtomicU32::new(0);
+                std::thread::scope(|s| {
+                    let tid = &tid;
+                    s.spawn(move || {
+                        // start_exclusive takes this thread's CPU, current from its first guest call on
+                        let cpu = booted.attach().expect("attach");
+                        cpu.guest().call(w(t::INNER), &[1]);
+                        // SAFETY: gettid has no preconditions; then QEMU's own calls, outside cpu_exec on a thread with a CPU.
+                        unsafe {
+                            tid.store(libc::gettid() as u32, Ordering::SeqCst);
+                            start_exclusive();
+                            end_exclusive();
+                        }
+                    });
+                    // asleep in start_exclusive = the section is announced and has counted the held CPU
+                    while !asleep(tid.load(Ordering::SeqCst)) {
+                        std::thread::yield_now();
+                    }
+                    HELD.store(false, Ordering::SeqCst);
+                });
+                // SAFETY: the test's own page; the guest is in its CALL until this round is done.
+                unsafe { libc::mprotect(page, 4096, libc::PROT_NONE) };
+            },
+        )?;
+        HOLD_PAGE.store(0, Ordering::SeqCst);
+        at.store(0, Ordering::SeqCst);
+        let go = AtomicU64::new(0);
+        hc_rounds(
+            booted,
+            (w(t::HC_SPIN), &[addr, go.as_ptr() as u64, 3]),
+            &at,
+            3,
+            "a grace period that began while the guest spun",
+            |i| {
+                std::thread::scope(|s| {
+                    let go = &go;
+                    s.spawn(move || {
+                        // synchronize_rcu polls for 50 ms before it asks a reader to report
+                        std::thread::sleep(Duration::from_millis(150));
+                        go.store(i, Ordering::SeqCst);
+                    });
+                    // SAFETY: as above.
+                    unsafe { synchronize_rcu() };
+                });
+            },
+        )
+    }
+
     /// Gate (H), a CALL made from inside its translated block (QEMU helper `atl_svc`), which the block goes on behind:
     /// while the host blocks in it, another thread can stop all CPUs and wait out an RCU grace period; code it rewrites or flushes meanwhile is not returned into; a guest fault behind the svc is still the guest's after a nested guest call; a signal raised in it is handled before the next guest insn.
     fn gate_hc(booted: &Booted) -> Result<(), String> {
@@ -554,6 +706,7 @@ mod spike {
             return Err(format!("blocked call answered {r}, expected {HC_ANSWER}"));
         }
         hc_exclusive(booted, [start_exclusive, end_exclusive, synchronize_rcu])?;
+        hc_leaves(booted, [start_exclusive, end_exclusive, synchronize_rcu])?;
 
         // `svc #CALL; mov x0, #1; ret` in a page the host writes
         const CODE: [u32; 3] = [0xd40f_4201, 0xd280_0020, 0xd65f_03c0];
@@ -1943,7 +2096,7 @@ mod engine_so {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-        AtlStack, AtlTrap, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
+        AtlStack, AtlTrap, HOST_CAS16_LOCK, PROT_READ, PROT_WRITE, TrapKind, check_engine_table,
     };
 
     /// The auxv pointer BOOT delivered (x0), written by the host trap on the boot helper.
@@ -2043,6 +2196,17 @@ mod engine_so {
 
     fn env(name: &str) -> Result<String, String> {
         std::env::var(name).map_err(|_| format!("{name} unset"))
+    }
+
+    /// `atl_host` `size` and `flags` by `ATL_SPIKE_CAS16` (xtask judges the engine line of each): unset = no switch, `lock` = `HOST_CAS16_LOCK`, `old` = a 7.0 host, whose `size` ends before `flags`, with every bit set behind it.
+    fn host_mode() -> Result<(u32, u32), String> {
+        let full = std::mem::size_of::<AtlHost>() as u32;
+        match std::env::var("ATL_SPIKE_CAS16").ok().as_deref() {
+            None => Ok((full, 0)),
+            Some("lock") => Ok((full, HOST_CAS16_LOCK)),
+            Some("old") => Ok((std::mem::offset_of!(AtlHost, flags) as u32, u32::MAX)),
+            Some(m) => Err(format!("ATL_SPIKE_CAS16 {m}: lock or old")),
+        }
     }
 
     fn dlsym_in(handle: *mut c_void, name: &CStr) -> Result<*mut c_void, String> {
@@ -2153,15 +2317,17 @@ mod engine_so {
             table,
             engine: AtomicPtr::new(std::ptr::null_mut()),
         }));
+        let (size, flags) = host_mode()?;
         let host = AtlHost {
             major: ABI_MAJOR,
             minor: ABI_MINOR,
-            size: std::mem::size_of::<AtlHost>() as u32,
+            size,
             ctx: std::ptr::from_ref(probe).cast_mut().cast(),
             trap: Some(trap),
             trap_ex: Some(trap_ex),
             fault_report: Some(fault_report),
             entry: Some(no_entry),
+            flags,
         };
         let create = table.create.ok_or("engine table has no create")?;
         // SAFETY: host, boot (NUL-terminated) and the handle out parameter (in the leaked probe) outlive the call; the ABI's create.

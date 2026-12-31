@@ -66,6 +66,9 @@ pub struct StartRequest {
     pub rights: Vec<crate::Right>,
     /// Started for no activity and no instrumentation: not the foreground app.
     pub background: bool,
+    /// The package's ApplicationInfo.category and .flags: whether it is a game (atld `--cas16 auto`).
+    pub category: i32,
+    pub flags: i32,
 }
 
 /// One message on the wire: a request or a reply, with the id of the call it belongs to. The body's fields sit beside `id`: `{"id":5,"op":"kill","pid":5}`.
@@ -792,6 +795,8 @@ mod tests {
             instruction_set: "x86_64".into(),
             rights: vec![crate::Right::Net],
             background: false,
+            category: -1,
+            flags: 0,
         }
     }
 

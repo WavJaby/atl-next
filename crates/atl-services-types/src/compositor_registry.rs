@@ -11,7 +11,7 @@ pub const SERVICE: &str = "atl.compositor_registry";
 pub const DESCRIPTOR: &str = "atl.ICompositorRegistry";
 /// `IBinder.FIRST_CALL_TRANSACTION`: the app's UI agent binder, then its compositor (`android.gui.ISurfaceComposer`); reply: a status only.
 pub const REGISTER: u32 = 1;
-/// The transaction a UI-mode app process sends when its window's content size changes: the Task's number (the one TASK_INFO answered), then width and height (i32, physical pixels). The caller's uid must own that Task (tasks.rs). Reply: a status only.
+/// The transaction a UI-mode app process sends when its window's content size changes: the Task's number (the one TASK_INFO answered), then width and height (i32, physical pixels). The caller's uid must own that Task (tasks.rs). Reply: the size the Task keeps whatever its window's (size compat: the app draws at it and the window scales it), width then height (i32), 0 x 0 for a Task that takes its window's.
 pub const SET_BOUNDS: u32 = 2;
 /// The transaction a UI-mode app process sends with the monitor its window is on: at its first entry and at each change (another monitor, or its scale or mode). The monitor is a String16 in the
 /// `WxH@hz,dpi,rotation` form (display_model.rs `DisplayModel::to_arg`). The caller's uid must own a Task (an app with a window). Reply: the display the services answer with, in the same form.

@@ -171,6 +171,15 @@ impl Window for PlatformWindow {
         unsafe { (self.vt.window_set_size)(self.h, size) }
     }
 
+    fn set_app_size(&self, size: Option<PhysSize>) {
+        let size = size.unwrap_or(PhysSize {
+            width: 0,
+            height: 0,
+        });
+        // SAFETY: a live window.
+        unsafe { (self.vt.window_set_app_size)(self.h, size) }
+    }
+
     fn set_title(&self, title: &str) {
         // SAFETY: a live window; the title borrowed for this call.
         unsafe { (self.vt.window_set_title)(self.h, Str::of(title)) }
