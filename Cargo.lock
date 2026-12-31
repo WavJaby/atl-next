@@ -1004,6 +1004,7 @@ dependencies = [
  "atl-broker",
  "atl-data-root",
  "atl-diag",
+ "atl-engine-api",
  "atl-fonts",
  "atl-fonts-table",
  "atl-gralloc",

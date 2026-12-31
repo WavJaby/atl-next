@@ -9,7 +9,8 @@
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
 
-    <application android:name="com.example.atlpeer.PeerApp" android:label="ATL xpkg peer" android:hardwareAccelerated="false">
+    <!-- a game, unlike the app under test: atld's cas16 default (auto) must give the two different modes (app.rs cas16_failures) -->
+    <application android:name="com.example.atlpeer.PeerApp" android:label="ATL xpkg peer" android:appCategory="game" android:hardwareAccelerated="false">
         <!-- no window (Theme.NoDisplay: windowIsTranslucent + windowNoDisplay, core/res themes.xml:703-710): sets RESULT_OK with data and finishes in onCreate -->
         <activity android:name="com.example.atlpeer.PeerResult" android:exported="true" android:theme="@android:style/Theme.NoDisplay" />
         <!-- a window: refused until a window of another process can join the caller's Task -->

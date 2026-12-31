@@ -3232,6 +3232,8 @@ impl Inner {
             process_name: process_name.to_owned(),
             package: p.name().to_owned(),
             background: !launch_activity && instr.is_none(),
+            category: p.app().category,
+            flags: p.app().flags,
             target_sdk: p.app().target_sdk_version,
             disabled_compat_changes: disabled_compat_changes.clone(),
             privileged: packages.uid_privileged(p.uid),
