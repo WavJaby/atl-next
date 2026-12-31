@@ -2845,8 +2845,9 @@ fn release_sub(app: &str, stage: Stage) -> Option<Result<String, String>> {
     }
 }
 
-/// The platform's log line of the content origin (atl-platform-ui `GtkWindow::present`), read by [`content_origin`].
+/// The composer's log line of a window's first present of the app's own frame.
 const APP_PRESENT_LINE: &str = "atl-composer: ui: present n=1 ";
+/// The platform's log line of the content origin (atl-platform-ui `GtkWindow::present`), read by [`content_origin`].
 const CONTENT_ORIGIN_LINE: &str = "atl-platform-ui: content origin ";
 
 /// Bound of [`await_presented`]: ACK_WAIT, as the drives' other probe-stop waits.
@@ -5025,7 +5026,7 @@ mod tests {
         let splash_only = presented_within(&path, Duration::from_millis(150));
         assert!(
             matches!(splash_only, Err(Miss::Late { .. })),
-            "held before the app\x27s first present: {splash_only:?}"
+            "held before the app's first present: {splash_only:?}"
         );
         std::fs::write(
             &path,

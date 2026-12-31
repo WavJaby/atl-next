@@ -5,7 +5,7 @@
 //! GTK objects live on the display thread only (the platform module's own thread, started when the toolkit attaches): the launcher's startup attaches the toolkit and [`open`]s the window, showing the Task's starting window. [`install`] keeps the Task's session in a thread-local map of the display thread and wires the window to the compositor. Both run their work there by `call`, so the caller holds only the Send [`OpenWindow`] token; no other thread touches GTK.
 //! The window is one Task's toplevel (freeform: the display is the services' answer to the monitor, not this window): one per process that has a Task (none for a provider, service or receiver process), opened at its Task's size and app id (registry TASK_INFO, start.rs) (the app's first traversal waits for a vsync, which this window's frame clock supplies). Its size changes go to the services as the Task's bounds and the monitor it is on as a report (task_reports.rs); the display the services answer (the monitor, or a declared display at the monitor's density) becomes this process's compositor display (Composer::set_display).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -659,9 +659,10 @@ fn open_on_display(
         window.raise();
     }
     let splash = splash.map(|s| Rc::new(StartingWindow::from(s)));
-    // the window's first layout, ahead of its first paint (seconds on a slow driver): the services hold the first launch for it; `wire` replaces this
+    // the window's first layout, ahead of its first paint (seconds on a slow driver): the services hold the first launch for it; `wire` replaces this. Once: each send has its own thread, so a second could overtake the first, and a later size is the TaskReports'
+    let first_size = Cell::new(first_size);
     let report_size = move |size: PhysSize| {
-        if first_size {
+        if first_size.take() {
             crate::task_reports::send_first_size(task, Some(size));
         }
     };
