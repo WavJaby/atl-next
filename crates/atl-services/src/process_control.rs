@@ -412,6 +412,8 @@ mod tests {
 
     fn request() -> StartRequest {
         StartRequest {
+            category: -1,
+            flags: 0,
             uid: 10_123,
             process_name: "p".into(),
             package: "p".into(),

@@ -23,6 +23,7 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use crate::git::git_raw;
 use crate::ndk::NdkTarget;
 use crate::qemu::{self, Build, GUEST_API};
+use crate::rv_qemu::CAS16_LOCK_LINE;
 use crate::sources;
 use crate::test_apks::sha256_hex;
 use crate::unit_use::{self, Echo, Units};
@@ -966,6 +967,15 @@ fn engine_so(
     if let Err(e) = boot_gate(root, b, &out, "plain", &so, &boot, entry) {
         fails.push(Failure::step("engine-so boot", format!("{e:#}")));
     }
+    let tier = cpu_tier(b)?;
+    let native = |mode: Option<&str>| {
+        let mut cmd = boot_probe_cmd(root, b, &out, &so, &boot, entry, Some(tier));
+        cmd.envs(mode.map(|m| (CAS16_MODE_ENV, m)));
+        cmd
+    };
+    if let Err(e) = cas16_gate(&out, cfg!(target_arch = "riscv64"), &native) {
+        fails.push(Failure::step("engine-so cas16", format!("{e:#}")));
+    }
     if no_breaks {
         return Ok(());
     }
@@ -1114,17 +1124,22 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
     }
     println!("qemu-spike: engine .so for {}: {}", c.host, so.display());
     match cross_test_bin(root, b, c, "spike") {
-        Ok(bin) => println!(
-            "qemu-spike: spike harness for {}: {}",
-            c.host,
-            bin.display()
-        ),
+        Ok(bin) => {
+            println!(
+                "qemu-spike: spike harness for {}: {}",
+                c.host,
+                bin.display()
+            );
+            if let Err(e) = cross_cas16_gate(root, b, c, &bin, &so, &out) {
+                fails.push(Failure::step("engine-so cas16", format!("{e:#}")));
+            }
+        }
         Err(e) => fails.push(Failure::step("spike harness build", format!("{e:#}"))),
     }
     fails.extend(refused_gates(root, b, c, &so, &out));
     let verdict = Verdict {
         cmd: "qemu-spike",
-        total: Some((4 + 1 + REFUSED_BREAKS.len(), "gates")),
+        total: Some((5 + 1 + REFUSED_BREAKS.len(), "gates")),
         skipped: Vec::new(),
         failures: fails,
     };
@@ -1134,6 +1149,64 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// qemu-user's `-E` argument for `k` = the path `v`.
+fn env_arg(k: &str, v: &Path) -> String {
+    format!("{k}={}", v.display())
+}
+
+/// qemu-user on the host row's baseline CPU with the cross sysroot, killed after the given seconds: the command up to the guest's own `-E` variables and binary.
+fn user_qemu(root: &Path, c: &qemu::Cross) -> Result<impl Fn(u32) -> Command + Sync + use<>> {
+    let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
+    let qemu = deps::binary(root, "qemu-user")?;
+    let cpu = xtask::user_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
+    let sysroot = lib.parent().context("sysroot lib dir")?.to_path_buf();
+    Ok(move |timeout_secs: u32| {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-s", "KILL", &timeout_secs.to_string()])
+            .arg(&qemu)
+            .args(["-cpu", &cpu])
+            .arg("-L")
+            .arg(&sysroot)
+            .args(["-E", &env_arg("LD_LIBRARY_PATH", &multiarch)]);
+        cmd
+    })
+}
+
+/// [`cas16_gate`] on the cross build: the spike harness under qemu-user, where a riscv64 engine has the mode.
+fn cross_cas16_gate(
+    root: &Path,
+    b: &Build,
+    c: &qemu::Cross,
+    bin: &Path,
+    so: &Path,
+    out: &Path,
+) -> Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let boot = qemu::boot_exe(root, b, out)?;
+    let entry = llvm_entry(&boot)?;
+    let tier = cpu_tier(b)?;
+    let user = user_qemu(root, c)?;
+    let run = |mode: Option<&str>| {
+        let mut cmd = user(REFUSED_TIMEOUT_SECS);
+        cmd.args(["-E", &env_arg("ATL_ENGINE_SO", so)])
+            .args(["-E", &env_arg("ATL_ENGINE_BOOT", &boot)])
+            .args(["-E", &format!("ATL_ENGINE_ENTRY={entry:#x}")])
+            .args(["-E", &format!("{CPU_TIER_ENV}={}", tier.name())]);
+        for (k, v) in QEMU_ENV_PROBE {
+            cmd.args(["-E", &format!("{k}={v}")]);
+        }
+        if let Some(m) = mode {
+            cmd.args(["-E", &format!("{CAS16_MODE_ENV}={m}")]);
+        }
+        cmd.arg(bin).arg("--engine-so");
+        cmd
+    };
+    let riscv = cross::cargo_target(root, &c.host)?
+        .triple
+        .starts_with("riscv64");
+    cas16_gate(out, riscv, &run)
 }
 
 /// tests/refused.rs under qemu-user on the host row's baseline CPU: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side), every gate on `so`, then each of [`REFUSED_BREAKS`]. The runs are independent processes and run side by side.
@@ -1157,21 +1230,11 @@ fn refused_gates(root: &Path, b: &Build, c: &qemu::Cross, so: &Path, out: &Path)
                 engines.insert(brk, engine_so_break(root, b, out, brk)?);
             }
         }
-        let [lib, multiarch] = cross::sysroot_lib_dirs(&c.sysroot, &c.clang);
-        let qemu = deps::binary(root, "qemu-user")?;
-        let cpu = xtask::user_qemu::baseline_cpu(&arches::isa_closure(&c.isa)?);
-        let sysroot = lib.parent().context("sysroot lib dir")?;
+        let user = user_qemu(root, c)?;
         let command = |so: &Path| {
-            let env = |k: &str, v: &Path| format!("{k}={}", v.display());
-            let mut cmd = Command::new("timeout");
-            cmd.args(["-s", "KILL", &REFUSED_TIMEOUT_SECS.to_string()])
-                .arg(&qemu)
-                .args(["-cpu", &cpu])
-                .arg("-L")
-                .arg(sysroot)
-                .args(["-E", &env("LD_LIBRARY_PATH", &multiarch)])
-                .args(["-E", &env("ATL_ENGINE_SO", so)])
-                .args(["-E", &env("ATL_REFUSED_FIXTURE", &guest)]);
+            let mut cmd = user(REFUSED_TIMEOUT_SECS);
+            cmd.args(["-E", &env_arg("ATL_ENGINE_SO", so)])
+                .args(["-E", &env_arg("ATL_REFUSED_FIXTURE", &guest)]);
             cmd
         };
         // the run's log text, and whether it exited 0
@@ -1624,27 +1687,7 @@ pub(super) fn boot_gate_of(
     gates: &[char],
     tier: Option<CpuTier>,
 ) -> Result<()> {
-    let o = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args([
-            "test",
-            "--locked",
-            "-p",
-            PACKAGE,
-            "--features",
-            "qemu",
-            "--test",
-            "spike",
-            "--target-dir",
-        ])
-        .arg(out.join("cargo"))
-        .args(["--", "--engine-so"])
-        .env("ATL_QEMU_BUILD", b.build_dir())
-        .env("ATL_ENGINE_SO", so)
-        .env("ATL_ENGINE_BOOT", boot)
-        .env("ATL_ENGINE_ENTRY", format!("{entry:#x}"))
-        .envs(QEMU_ENV_PROBE)
-        .envs(tier.map(|t| (CPU_TIER_ENV, t.name())))
-        .current_dir(root)
+    let o = boot_probe_cmd(root, b, out, so, boot, entry, tier)
         .output()
         .context("running cargo test --test spike --engine-so")?;
     let log = out.join(format!("boot-{tag}.log"));
@@ -1659,6 +1702,71 @@ pub(super) fn boot_gate_of(
         o.status,
         log.display()
     );
+    Ok(())
+}
+
+/// `cargo test --test spike -- --engine-so` on `so` for the build host.
+fn boot_probe_cmd(
+    root: &Path,
+    b: &Build,
+    out: &Path,
+    so: &Path,
+    boot: &Path,
+    entry: u64,
+    tier: Option<CpuTier>,
+) -> Command {
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cmd.args([
+        "test",
+        "--locked",
+        "-p",
+        PACKAGE,
+        "--features",
+        "qemu",
+        "--test",
+        "spike",
+        "--target-dir",
+    ])
+    .arg(out.join("cargo"))
+    .args(["--", "--engine-so"])
+    .env("ATL_QEMU_BUILD", b.build_dir())
+    .env("ATL_ENGINE_SO", so)
+    .env("ATL_ENGINE_BOOT", boot)
+    .env("ATL_ENGINE_ENTRY", format!("{entry:#x}"))
+    .envs(QEMU_ENV_PROBE)
+    .envs(tier.map(|t| (CPU_TIER_ENV, t.name())))
+    .current_dir(root);
+    cmd
+}
+
+/// The environment variable [`cas16_gate`] picks the probe's host with.
+const CAS16_MODE_ENV: &str = "ATL_SPIKE_CAS16";
+
+/// The `atl_host.flags` rows of the boot probe (spike.rs `host_mode`): the engine says [`CAS16_LOCK_LINE`] iff the host asked for the lock and `has_mode` (a riscv64 host; elsewhere never, by design). `run` gives the probe with the mode's variable set.
+fn cas16_gate(dir: &Path, has_mode: bool, run: &dyn Fn(Option<&str>) -> Command) -> Result<()> {
+    for mode in [None, Some("lock"), Some("old")] {
+        let name = mode.unwrap_or("plain");
+        let o = run(mode).output().context("running the cas16 probe")?;
+        let log = dir.join(format!("cas16-{name}.log"));
+        std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
+        let booted = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l == "spike: (q) ok");
+        let said = String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .any(|l| l == CAS16_LOCK_LINE);
+        let want = has_mode && mode == Some("lock");
+        let line = |p: bool| if p { "printed" } else { "absent" };
+        ensure!(
+            o.status.success() && booted && said == want,
+            "cas16 {name}: {}, engine line {} (expected {}), log {}",
+            o.status,
+            line(said),
+            line(want),
+            log.display()
+        );
+        println!("qemu-spike: cas16 {name}: engine line {}", line(said));
+    }
     Ok(())
 }
 

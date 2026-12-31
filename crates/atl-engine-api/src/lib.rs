@@ -8,7 +8,12 @@ use core::ffi::{c_char, c_int, c_void};
 /// Major version: a host refuses an engine with another major.
 pub const ABI_MAJOR: u32 = 7;
 /// Minor version: additions only, appended to a struct.
-pub const ABI_MINOR: u32 = 0;
+pub const ABI_MINOR: u32 = 1;
+
+/// `ATL_HOST_CAS16_LOCK` ([`AtlHost::flags`]): a guest 16-byte cmpxchg takes a hashed lock instead of stopping the other threads, where the host CPU has no such instruction (riscv64); no effect elsewhere.
+pub const HOST_CAS16_LOCK: u32 = 0x1;
+/// `1` in a process's environment asks its engine for [`HOST_CAS16_LOCK`]: how the parent that decided tells a child before its runtime starts.
+pub const CAS16_LOCK_ENV: &str = "ATL_CAS16_LOCK";
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 8;
@@ -126,6 +131,8 @@ pub struct AtlHost {
     pub fault_report: Option<FaultReportFn>,
     /// 7: the typed call of a binding thunk, asked at its translation.
     pub entry: Option<EntryQueryFn>,
+    /// 7.1: `HOST_*` switches, fixed for the engine's life; 0 when `size` does not cover it.
+    pub flags: u32,
 }
 
 /// The fault-report callback of [`AtlHost`]: `info` / `ucontext` are the kernel's `siginfo_t *` / `ucontext_t *`. Signal context, async-signal-safe, must return (header).

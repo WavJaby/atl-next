@@ -91,6 +91,7 @@ mod desktop;
 mod exit;
 mod idle_dexopt;
 use exit::{IdleClock, Usage};
+mod cas16;
 mod host_props;
 mod inherit;
 mod installed_code;
@@ -262,6 +263,9 @@ struct Args {
     /// A variable every app process gets (repeat): `KEY=VALUE`. The only way besides the desktop's forwarded names (atl-broker app_env::APP_ENV) a value reaches an app; e.g. a run's RUST_LOG or GDK_DEBUG. Not the allocator, the probes or the services.
     #[arg(long = "app-env", value_parser = app_env_var)]
     app_env: Vec<(OsString, OsString)>,
+    /// How a translated app's 16-byte cmpxchg runs on a host CPU without such an instruction (riscv64; no effect elsewhere): `auto` takes a hashed lock for games (ApplicationInfo's category), `lock` for every app, `stop` stops the other threads, the exact behaviour.
+    #[arg(long, value_enum, default_value_t = cas16::Cas16::Auto)]
+    cas16: cas16::Cas16,
     /// Test only: each render-path candidate (atl-broker gpu::RENDER_PATHS) is probed without its device nodes, the deliberate break of the render-path choice: the run must fall back to the baseline, naming the probe failure.
     #[arg(long)]
     break_render_path: bool,
@@ -2588,6 +2592,8 @@ struct Host {
     app_devices: Vec<PathBuf>,
     /// Variables only app processes get, after the runtime's own: the chosen render path's ([`choose_render_path`]), then `--app-env` (later wins). Never the allocator's or the services'.
     app_env: Vec<(OsString, OsString)>,
+    /// `--cas16`.
+    cas16: cas16::Cas16,
     /// The guest cpuinfo of each translated ISA (`--cpuinfo-probe`): bound over /proc/cpuinfo of that ISA's app processes ([`cpuinfo_mount`]).
     cpuinfo: BTreeMap<String, PathBuf>,
     /// installd's role: the sessions' files, the installer, what is staged and installed (an app process mounts its package's own directories, package_mounts).
@@ -3074,6 +3080,8 @@ impl Host {
             });
         }
         let (stdout, stderr) = self.bounded_log(name)?;
+        let (cas16_lock, cas16_why) = self.cas16.resolve(req.category, req.flags);
+        let cas16_mode = if cas16_lock.is_some() { "lock" } else { "stop" };
         let app = AppSpawn {
             uid: req.uid,
             nice_name: name.clone(),
@@ -3103,6 +3111,7 @@ impl Host {
                 .art_env()
                 .into_iter()
                 .filter(|(k, _)| *k != self.lib.0)
+                .chain(cas16_lock)
                 .chain(self.app_env.iter().cloned())
                 .collect(),
             app_id: Some(app_id),
@@ -3128,6 +3137,7 @@ impl Host {
             "started {} (package {}): uid {}, host pid {pid}",
             req.process_name, req.package, req.uid
         ));
+        log(format_args!("cas16 {cas16_mode} {name}: {cas16_why}"));
         Ok(pid)
     }
 
@@ -4989,6 +4999,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         cgroups,
         seapp: load_seapp(&placed)?,
         app_env,
+        cas16: a.cas16,
         app_devices,
         cpuinfo,
         broker,

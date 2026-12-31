@@ -106,6 +106,9 @@ mod abi_check {
     const _: () =
         assert!(offset_of!(AtlHost, fault_report) as u64 == l::ATL_OFFSET_HOST_FAULT_REPORT);
     const _: () = assert!(offset_of!(AtlHost, entry) as u64 == l::ATL_OFFSET_HOST_ENTRY);
+    const _: () = assert!(offset_of!(AtlHost, flags) as u64 == l::ATL_OFFSET_HOST_FLAGS);
+    const _: () =
+        assert!(atl_engine_api::HOST_CAS16_LOCK as u64 == l::ATL_VALUE_HOST_CAS16_LOCK as u64);
     const _: () = assert!(size_of::<AtlEntry>() as u64 == l::ATL_SIZEOF_ENTRY);
     const _: () = assert!(offset_of!(AtlEntry, function) as u64 == l::ATL_OFFSET_ENTRY_FN);
     const _: () = assert!(offset_of!(AtlEntry, target) as u64 == l::ATL_OFFSET_ENTRY_TARGET);
@@ -155,7 +158,8 @@ mod capi {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-        AtlStack, EntryQueryFn, PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn, TrapFn, TrapKind,
+        AtlStack, EntryQueryFn, HOST_CAS16_LOCK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn,
+        TrapFn, TrapKind,
     };
     use atl_engine_api::{AtlTrap, LANE_STACK};
 
@@ -237,20 +241,43 @@ mod capi {
         g.answer_trap(&lanes)
     }
 
+    /// The host's struct as this engine knows it, or None for a null pointer or a `size` below the 7.0 struct. No reference to `*host`: an older host's struct is shorter than [`AtlHost`]. Fields past its `size` are 0.
+    ///
+    /// # Safety
+    /// `host` is null or points at a struct of at least the `size` it states, and at least `major`, `minor`, `size`.
+    unsafe fn read_host(host: *const AtlHost) -> Option<AtlHost> {
+        const BASE: usize = core::mem::offset_of!(AtlHost, flags);
+        if host.is_null() {
+            return None;
+        }
+        // SAFETY: every version of the struct starts with major, minor, size (the caller's contract).
+        let size = unsafe { (&raw const (*host).size).read() } as usize;
+        if size < BASE {
+            return None;
+        }
+        // SAFETY: all-zero is an AtlHost: integers, a null pointer, None callbacks.
+        let mut h: AtlHost = unsafe { core::mem::zeroed() };
+        // SAFETY: size covers BASE bytes of the host's struct; h is at least as long and distinct.
+        unsafe {
+            std::ptr::copy_nonoverlapping(host.cast::<u8>(), (&raw mut h).cast::<u8>(), BASE);
+        }
+        if size >= BASE + size_of_val(&h.flags) {
+            // SAFETY: size covers flags.
+            h.flags = unsafe { (&raw const (*host).flags).read() };
+        }
+        Some(h)
+    }
+
     unsafe extern "C" fn create(
         host: *const AtlHost,
         boot_exe: *const c_char,
         out: *mut *mut AtlEngineHandle,
     ) -> c_int {
         // SAFETY: the host passes its struct for the duration of the call (the ABI).
-        let Some(h) = (unsafe { host.as_ref() }) else {
+        let Some(h) = (unsafe { read_host(host) }) else {
             return -libc::EINVAL;
         };
-        if h.major != ABI_MAJOR
-            || (h.size as usize) < core::mem::size_of::<AtlHost>()
-            || boot_exe.is_null()
-            || out.is_null()
-        {
+        if h.major != ABI_MAJOR || boot_exe.is_null() || out.is_null() {
             return -libc::EINVAL;
         }
         let (Some(trap), Some(trap_ex), Some(fault_report), Some(entry)) =
@@ -286,7 +313,7 @@ mod capi {
         }
         // SAFETY: out is non-null (checked); the handle is published before QEMU runs, so BOOT's callbacks reach the engine through it.
         unsafe { *out = (&raw const ENGINE).cast_mut().cast() };
-        match start_linked(exe, host_trap) {
+        match start_linked(exe, h.flags & HOST_CAS16_LOCK != 0, host_trap) {
             Ok(_) => 0,
             Err(e) => {
                 note(&e);

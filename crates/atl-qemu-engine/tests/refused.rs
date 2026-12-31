@@ -334,6 +334,7 @@ mod refused {
                 trap_ex: Some(trap_ex),
                 fault_report: Some(fault_report),
                 entry: Some(no_entry),
+                flags: 0,
             };
             let mut engine = std::ptr::null_mut();
             // SAFETY: host, exe and engine outlive the call.

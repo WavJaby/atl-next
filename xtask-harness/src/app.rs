@@ -5534,6 +5534,7 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
     // rows about what the app did need an app that got past onCreate's marker: without it they would fail first and hide the no-marker verdict and its log tails (an ART abort at start showed only as missing services)
     if passed {
         whys.extend(prop_block_failures(&atld_log));
+        whys.extend(cas16_failures(&atld_log));
         whys.extend(device_set_failures(&app));
         whys.extend(service_miss_failures(&read(&run.log("servicemanager"))));
     }
@@ -6200,6 +6201,18 @@ fn block_rows<'a>(atld_log: &'a str, prefix: &str) -> Vec<&'a str> {
         .filter_map(|l| l.strip_prefix(prefix))
         .filter(|r| !r.ends_with(" keys"))
         .collect()
+}
+
+/// atld's `--cas16 auto` routing: the peer fixture (appCategory game) starts with the lock, the app under test (no category) without. atld's line is its spawn's `ATL_CAS16_LOCK` entry; the engine line it causes exists on riscv64 hosts only (`qemu-spike`).
+fn cas16_failures(atld: &str) -> Vec<String> {
+    [
+        format!("cas16 lock {XPKG_PACKAGE}: category Game"),
+        format!("cas16 stop {FIXTURE_PACKAGE}: category undefined"),
+    ]
+    .into_iter()
+    .filter(|want| !atld.lines().any(|l| l.ends_with(want.as_str())))
+    .map(|want| format!("cas16: atld logged no {want:?}"))
+    .collect()
 }
 
 /// Plan diagnostics-misses S17: the prop block lists `prop:miss` [`PROP_FIXTURE`], and the API block holds no `prop:` row (a family's lower bounds never rank there).
