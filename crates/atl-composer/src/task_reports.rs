@@ -93,10 +93,11 @@ impl Pending {
         std::mem::take(&mut self.remove).then_some(Report::RemoveTask(self.task))
     }
 
-    /// Whether the pending monitor may go now. break `bind-before-placed` (with start.rs not waiting): it waits for the Task's first window add, so the app binds on the start monitor by
+    /// Whether the pending monitor may go now: after the first commit's answer, when the desktop has given the monitor's fractional scale (an integer guess first would change the density twice). break `bind-before-placed` (with start.rs not waiting): it waits for the Task's first window add, so the app binds on the start monitor by
     /// construction and the report relaunches it.
     fn monitor_sendable(&self) -> bool {
         self.monitor.is_some()
+            && self.placed
             && !(cfg!(feature = "break-bind-before-placed") && !self.window_added)
     }
 
@@ -378,6 +379,7 @@ mod tests {
         p.size = Some(size(800, 600));
         p.monitor = Some(first);
         p.monitor = Some(second);
+        p.placed = true;
         assert!(matches!(p.take(), Some(Report::Monitor(d)) if d == second));
         assert!(matches!(p.take(), Some(Report::Size(3, s)) if s == size(800, 600)));
         assert!(p.take().is_none());
@@ -411,11 +413,16 @@ mod tests {
         assert!(p.needs_flush(), "the flush ended: a new change posts again");
     }
 
-    /// A monitor posts a flush before any window is added (break `bind-before-placed` holds it until then).
+    /// A monitor waits for the first commit's answer, not for a window add (break `bind-before-placed` adds that wait).
     #[test]
-    fn a_monitor_posts_before_a_window_is_added() {
+    fn a_monitor_posts_at_the_placement_before_a_window_is_added() {
         let mut p = Pending::new(3);
         p.monitor = Some(DisplayModel::from_monitor(1920, 1080, None, 1.0, 0, None));
+        assert!(
+            !p.needs_flush(),
+            "not placed yet: the fractional scale may be to come"
+        );
+        p.placed = true;
         assert_eq!(p.needs_flush(), !cfg!(feature = "break-bind-before-placed"));
         p.window_added = true;
         p.flushing = false;

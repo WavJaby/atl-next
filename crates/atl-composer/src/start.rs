@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use atl_services_types::compositor_registry::{
@@ -149,7 +149,11 @@ pub struct UiStart {
 
 /// UI mode at the process's start: a launch window's bring-up thread takes the parts, or the process has no Task and UI mode waits for its first OPEN_TASK ([`Dormant`]).
 enum StartKind {
-    Window(mpsc::Sender<StartParts>),
+    Window {
+        to_start: mpsc::Sender<Handoff>,
+        /// TASK_INFO: register before the window is up
+        certain: bool,
+    },
     Dormant(Dormant),
 }
 
@@ -159,42 +163,104 @@ pub(crate) struct Dormant {
     buffer_device: Option<atl_platform_ui::DeviceNumber>,
 }
 
-/// The process's UI mode, served by its UI agent: headless (no UI mode, or the toolkit failed), waiting for its first window, or UI with the shared parts made.
-pub(crate) enum UiMode {
+/// The process's UI mode, served by its UI agent: headless (no UI mode, or the toolkit failed), waiting for its first window, the launch window still coming up (registered before it: the display
+/// is certain), or UI with the shared parts made.
+pub(crate) enum UiMode<P = Process> {
     Headless,
     Dormant(Dormant),
-    Ready(Arc<Process>),
+    /// the Tasks whose windows were added meanwhile, replayed into their reports at [`UiShared::publish_with`]
+    Starting(Vec<i32>),
+    Ready(Arc<P>),
 }
 
-impl UiMode {
-    /// The process's shared UI parts when they exist.
-    pub(crate) fn ready(ui: &Mutex<UiMode>) -> Option<Arc<Process>> {
-        match &*ui.lock().unwrap_or_else(|e| e.into_inner()) {
+/// [`UiMode`] as the UI agent's binder threads share it. `P`: [`Process`], or a test's stand-in.
+///
+/// atl-ui-start holds no lock of ours while it brings the window up: it may wait there for the dynamic loader's lock, held by an app thread.
+pub(crate) struct UiShared<P = Process> {
+    mode: Mutex<UiMode<P>>,
+    /// notified when [`UiMode::Starting`] ends
+    started: Condvar,
+}
+
+impl<P> UiShared<P> {
+    pub(crate) fn new(mode: UiMode<P>) -> Arc<Self> {
+        Arc::new(UiShared {
+            mode: Mutex::new(mode),
+            started: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, UiMode<P>> {
+        self.mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The mode once the launch window is up or has failed: a call on a window that is not installed yet would be lost.
+    fn lock_started(&self) -> MutexGuard<'_, UiMode<P>> {
+        // break `starting-answers-none`: a call during the bring-up finds no UI
+        if cfg!(feature = "break-starting-answers-none") {
+            return self.lock();
+        }
+        self.started
+            .wait_while(self.lock(), |m| matches!(m, UiMode::Starting(_)))
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The process's shared UI parts when they exist, waiting out [`UiMode::Starting`].
+    pub(crate) fn ready(&self) -> Option<Arc<P>> {
+        match &*self.lock_started() {
             UiMode::Ready(p) => Some(Arc::clone(p)),
             _ => None,
         }
     }
 
+    /// Ends [`UiMode::Starting`] with `parts` (None: the bring-up failed, headless), `added` hearing of each window added meanwhile. Any other mode stays.
+    fn publish_with(&self, parts: Option<Arc<P>>, added: impl Fn(&P, i32)) {
+        let mut mode = self.lock();
+        let UiMode::Starting(tasks) = &*mode else {
+            return;
+        };
+        *mode = match parts {
+            Some(p) => {
+                tasks.iter().for_each(|&task| added(&p, task));
+                UiMode::Ready(p)
+            }
+            None => UiMode::Headless,
+        };
+        self.started.notify_all();
+    }
+}
+
+impl UiShared {
+    /// A window of Task `task` was added: its reports hear of it, at once or when they exist. Never waits.
+    pub(crate) fn window_added(&self, task: i32) {
+        let process = match &mut *self.lock() {
+            UiMode::Starting(tasks) => return tasks.push(task),
+            UiMode::Ready(p) => Arc::clone(p),
+            _ => return,
+        };
+        process.window_added(task);
+    }
+
     /// A first window is coming: a dormant compositor switches to UI mode now (its ticks publish into mailboxes, [`Composer::enter_ui_mode`]), on the caller's thread. False: headless.
-    pub(crate) fn enter(ui: &Mutex<UiMode>, composer: &Composer) -> bool {
-        match &*ui.lock().unwrap_or_else(|e| e.into_inner()) {
+    pub(crate) fn enter(&self, composer: &Composer) -> bool {
+        match &*self.lock() {
             UiMode::Headless => false,
             UiMode::Dormant(_) => {
                 composer.enter_ui_mode();
                 true
             }
-            UiMode::Ready(_) => true,
+            UiMode::Starting(_) | UiMode::Ready(_) => true,
         }
     }
 
     /// The shared UI parts, made on first use (the toolkit attaches, the outbox and input method start); the calls of several windows wait on the one that makes them. A failed attach leaves the process headless.
     pub(crate) fn process(
-        ui: &Mutex<UiMode>,
+        &self,
         host: &dyn VmHost,
         composer: &Arc<Composer>,
         input: &InputSender<Message>,
     ) -> Result<Arc<Process>, String> {
-        let mut mode = ui.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mode = self.lock_started();
         match std::mem::replace(&mut *mode, UiMode::Headless) {
             UiMode::Ready(p) => {
                 *mode = UiMode::Ready(Arc::clone(&p));
@@ -209,7 +275,7 @@ impl UiMode {
                 *mode = UiMode::Ready(Arc::clone(&process));
                 Ok(process)
             }
-            UiMode::Headless => Err("headless: no UI mode".to_owned()),
+            UiMode::Headless | UiMode::Starting(_) => Err("headless: no UI mode".to_owned()),
         }
     }
 }
@@ -402,8 +468,11 @@ pub fn open_window(
             painted,
         }));
     };
+    // break `display-always-certain`: TASK_INFO's answer is ignored, so an app off atld's start monitor binds there and relaunches; break `always-wait-settled`: REGISTER always waits for the window
+    let certain = (spec.certain || cfg!(feature = "break-display-always-certain"))
+        && !cfg!(feature = "break-always-wait-settled");
     let thread_painted = Arc::clone(&painted);
-    let (parts, receive_parts) = mpsc::channel();
+    let (to_start, handoff) = mpsc::channel();
     std::thread::Builder::new()
         .name("atl-ui-start".to_owned())
         .spawn(move || {
@@ -420,10 +489,14 @@ pub fn open_window(
                     None
                 }
             };
-            let Ok(parts) = receive_parts.recv() else {
-                return;
+            let result = match handoff.recv() {
+                Ok(Handoff::Unregistered(parts)) => {
+                    finish(parts, opened.map_or(Start::Headless, Start::Window))
+                }
+                Ok(Handoff::Registered(starting)) => starting.complete(opened),
+                Err(_) => return,
             };
-            if let Err(error) = finish(parts, opened.map_or(Start::Headless, Start::Window)) {
+            if let Err(error) = result {
                 use std::io::Write;
                 let _ = writeln!(
                     std::io::stderr(),
@@ -433,7 +506,7 @@ pub fn open_window(
         })
         .map_err(|error| format!("spawning atl-ui-start: {error}"))?;
     Ok(Some(UiStart {
-        kind: StartKind::Window(parts),
+        kind: StartKind::Window { to_start, certain },
         painted,
     }))
 }
@@ -495,23 +568,106 @@ pub fn bring_up(process: &Arc<Process>, opened: OpenWindow) -> Result<Arc<TaskRe
     Ok(reports)
 }
 
-/// Hands the fast process parts to the UI bring-up thread, or finishes inline when there is no launch Task.
+/// Hands the fast process parts to the UI bring-up thread, or finishes inline when there is no launch Task. A certain display registers here first, so the app binds while the window comes up.
 pub fn start(host: Arc<dyn VmHost>, window: Option<UiStart>) -> Result<Arc<Composer>, String> {
     let parts = prepare_start(host)?;
     let composer = Arc::clone(&parts.composer);
     match window.map(|w| w.kind) {
-        Some(StartKind::Window(to_start)) => {
-            if let Err(error) = to_start.send(parts) {
+        Some(StartKind::Window { to_start, certain }) => {
+            let handoff = if certain {
+                Handoff::Registered(register_starting(parts)?)
+            } else {
+                Handoff::Unregistered(parts)
+            };
+            if let Err(error) = to_start.send(handoff) {
                 tracing::warn!(
                     "atl-composer: ui: bring-up thread ended before handoff; finishing without a window"
                 );
-                finish(error.0, Start::Headless)?;
+                match error.0 {
+                    Handoff::Unregistered(parts) => finish(parts, Start::Headless)?,
+                    Handoff::Registered(starting) => starting.complete(None)?,
+                }
             }
         }
         Some(StartKind::Dormant(dormant)) => finish(parts, Start::Dormant(dormant))?,
         None => finish(parts, Start::Headless)?,
     }
     Ok(composer)
+}
+
+/// What the main thread gives atl-ui-start: the parts to finish with, or (certain display) the registered process waiting for its window.
+enum Handoff {
+    Unregistered(StartParts),
+    Registered(Starting),
+}
+
+/// A process registered with its UI agent in [`UiMode::Starting`]. Dropped without [`Starting::complete`] succeeding, it ends headless: no caller waits for good.
+struct Starting {
+    host: Arc<dyn VmHost>,
+    composer: Arc<Composer>,
+    input: InputSender<Message>,
+    ui: Arc<UiShared>,
+}
+
+impl Starting {
+    /// Brings `window` up (None: it did not open) and publishes the result. The window's monitor report waits for its placement (task_reports.rs); nothing else waits for it.
+    fn complete(self, window: Option<OpenWindow>) -> Result<(), String> {
+        let Some(window) = window else {
+            return Ok(());
+        };
+        let (process, _) = install_window(&*self.host, &self.composer, &self.input, window)?;
+        self.ui.publish_with(Some(process), Process::window_added);
+        Ok(())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.ui.publish_with(None, Process::window_added);
+    }
+}
+
+/// UI mode and REGISTER on the main thread, the window still coming up.
+fn register_starting(parts: StartParts) -> Result<Starting, String> {
+    let StartParts {
+        host,
+        composer,
+        input,
+        registered_composer,
+    } = parts;
+    composer
+        .start(&*host, Presenter::Window)
+        .map_err(|e| format!("frame clock thread: {e}"))?;
+    let starting = Starting {
+        ui: UiShared::new(UiMode::Starting(Vec::new())),
+        host,
+        composer,
+        input,
+    };
+    tracing::info!("atl-composer: ui: display certain: registering before the window");
+    let ui_agent = ui_agent::new_binder(
+        Arc::clone(&starting.composer),
+        starting.input.clone(),
+        Arc::clone(&starting.ui),
+        Arc::clone(&starting.host),
+    );
+    register(&ui_agent, &registered_composer)?;
+    Ok(starting)
+}
+
+/// The shared parts around the launch window's toolkit, the window brought up in them.
+fn install_window(
+    host: &dyn VmHost,
+    composer: &Arc<Composer>,
+    input: &InputSender<Message>,
+    window: OpenWindow,
+) -> Result<(Arc<Process>, Arc<TaskReports>), String> {
+    let toolkit = window
+        .toolkit()
+        .ok_or_else(|| "ui window: already installed".to_owned())?;
+    let process = shared_parts(host, composer, input, toolkit)?;
+    let reports = bring_up(&process, window)?;
+    Ok((process, reports))
 }
 
 /// How [`finish`] starts the process's UI mode: with the launch window opened, waiting for the first window, or none.
@@ -613,14 +769,10 @@ fn finish(parts: StartParts, start: Start) -> Result<(), String> {
     } = parts;
     let threads: &dyn VmHost = &*host;
     let ui = if let Start::Window(window) = start {
-        let toolkit = window
-            .toolkit()
-            .ok_or_else(|| "ui window: already installed".to_owned())?;
         composer
             .start(threads, Presenter::Window)
             .map_err(|e| format!("frame clock thread: {e}"))?;
-        let process = shared_parts(threads, &composer, &input_tx, toolkit)?;
-        let reports = bring_up(&process, window)?;
+        let (process, reports) = install_window(threads, &composer, &input_tx, window)?;
         let waited = Instant::now();
         reports.wait_settled();
         tracing::info!(
@@ -647,7 +799,49 @@ fn finish(parts: StartParts, start: Start) -> Result<(), String> {
             _ => UiMode::Headless,
         }
     };
-    let ui_agent = ui_agent::new_binder(Arc::clone(&composer), input_tx, ui, Arc::clone(&host));
+    let ui_agent = ui_agent::new_binder(
+        Arc::clone(&composer),
+        input_tx,
+        UiShared::new(ui),
+        Arc::clone(&host),
+    );
     register(&ui_agent, &registered_composer)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gate S1b (c): a call that needs the parts, made while the window comes up, gets them; windows added meanwhile are heard before it goes on.
+    #[test]
+    fn a_call_during_the_bring_up_waits_for_the_parts() {
+        let ui: Arc<UiShared<u32>> = UiShared::new(UiMode::Starting(vec![3]));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let call = {
+            let (ui, heard) = (Arc::clone(&ui), Arc::clone(&heard));
+            std::thread::spawn(move || (ui.ready(), heard.lock().unwrap().clone()))
+        };
+        // long enough for the call to be answered when it does not wait
+        std::thread::sleep(Duration::from_millis(100));
+        ui.publish_with(Some(Arc::new(7)), |_, task| {
+            heard.lock().unwrap().push(task)
+        });
+        let (parts, heard) = call.join().unwrap();
+        assert_eq!(parts.as_deref(), Some(&7));
+        assert_eq!(heard, [3]);
+    }
+
+    /// A failed bring-up ends the wait with no parts.
+    #[test]
+    fn a_failed_bring_up_ends_the_wait() {
+        let ui: Arc<UiShared<u32>> = UiShared::new(UiMode::Starting(Vec::new()));
+        let call = {
+            let ui = Arc::clone(&ui);
+            std::thread::spawn(move || ui.ready())
+        };
+        ui.publish_with(None, |_, _| {});
+        assert_eq!(call.join().unwrap(), None);
+        assert!(matches!(*ui.lock(), UiMode::Headless));
+    }
 }

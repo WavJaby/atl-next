@@ -92,8 +92,9 @@ impl Row {
     fn name(&self) -> String {
         self.args
             .iter()
-            .filter(|a| !a.starts_with("--"))
-            .copied()
+            // `--hold-enter` is a row of its own beside its stage's
+            .filter(|a| !a.starts_with("--") || **a == "--hold-enter")
+            .map(|a| a.trim_start_matches('-'))
             .collect::<Vec<_>>()
             .join("-")
     }
@@ -239,6 +240,12 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "rgb565"], true, true),
     // a floating compositor that keeps the first commit's size for good: that commit must be the Task's dp size
     Row::new(&["window", "--stage", "opening"], true, true),
+    // one monitor, the window on none until onCreate: the display is certain, so the app is created without it, once
+    Row::new(
+        &["window", "--stage", "opening", "--hold-enter"],
+        true,
+        true,
+    ),
     Row::new(
         &[
             "window",

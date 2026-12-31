@@ -221,10 +221,18 @@ pub struct Args {
     /// `break-bind-before-placed`), so the app binds on the start monitor, relaunches, and the instances sub-gate must fail.
     #[arg(long, requires = "start_monitor_other")]
     break_bind_before_placed: bool,
-    /// Stage opening, with `--start-monitor-other` only: the proxy holds the window's `wl_surface.enter` until the app's `onCreate` (a window on no monitor at its first commit: a hidden workspace).
-    /// REGISTER must not wait for it: the app binds on atld's start display, then the enter changes the density once (one relaunch). Expected rows change to that (opening.rs `checks`).
-    #[arg(long, requires = "start_monitor_other")]
+    /// Stage opening only: the proxy holds the window's `wl_surface.enter` until the app's `onCreate` (a window on no monitor at its first commit: a hidden workspace).
+    /// REGISTER must not wait for it. On one monitor the display is certain: one instance. With `--start-monitor-other` the app binds on atld's start display, then the enter changes the density
+    /// once (one relaunch). Expected rows change to that (opening.rs `checks`).
+    #[arg(long)]
     hold_enter: bool,
+    /// Stage opening, with `--hold-enter` only: REGISTER waits for the window also when the display is certain (atl-composer feature `break-always-wait-settled`): the certain sub-gate must fail.
+    #[arg(long, requires = "hold_enter", conflicts_with = "start_monitor_other")]
+    break_always_wait_settled: bool,
+    /// Stage opening, with `--start-monitor-other` only: the composer takes every display as certain (atl-composer feature `break-display-always-certain`), so the app binds on the start monitor
+    /// and relaunches: the instances sub-gate must fail.
+    #[arg(long, requires = "start_monitor_other")]
+    break_display_always_certain: bool,
     /// Stage opening only: release the first `xdg_surface.configure` as soon as the services log the app attach.
     #[arg(long, conflicts_with = "hold_configure_slow")]
     hold_configure_until_attach: bool,
@@ -2945,7 +2953,7 @@ fn hold_report(app_log: &Path, marker: &str, secs: u64, atld_exited: bool) -> Ex
     }
 }
 
-/// The window run's key: its work dir `<out>/<key>` and the runtime's `<key>-art` / `<key>-fonts` (atld_run.rs `Runtime::new`). Named as its check row (`window-surface-view`, `window-webview-overlay-touch`; check_gates.rs `Row::name`), so side-by-side rows never share a dir. `--esc-back` is not in the name, as in `Row::name`; a hold adds `-hold`.
+/// The window run's key: its work dir `<out>/<key>` and the runtime's `<key>-art` / `<key>-fonts` (atld_run.rs `Runtime::new`). Named as its check row (`window-surface-view`, `window-webview-overlay-touch`; check_gates.rs `Row::name`), so side-by-side rows never share a dir. `--esc-back` is not in the name, as in `Row::name`; a hold adds `-hold`, `--hold-enter` adds `-hold-enter`.
 pub fn work_key(args: &Args) -> String {
     let stage =
         clap::ValueEnum::to_possible_value(&args.stage).expect("every stage has a CLI name");
@@ -2957,6 +2965,9 @@ pub fn work_key(args: &Args) -> String {
     }
     if let Some(declared) = args.declare_display {
         key = format!("{key}-{}", declared.to_arg());
+    }
+    if args.hold_enter {
+        key.push_str("-hold-enter");
     }
     if args.opener_stays {
         key.push_str("-stay");
@@ -3124,6 +3135,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                     (
                         args.break_bind_before_placed,
                         "atl-composer/break-bind-before-placed",
+                    ),
+                    (
+                        args.break_always_wait_settled,
+                        "atl-composer/break-always-wait-settled",
+                    ),
+                    (
+                        args.break_display_always_certain,
+                        "atl-composer/break-display-always-certain",
                     ),
                     (
                         args.break_size_at_measured_scale,
@@ -3573,6 +3592,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
     let tap_origin = args.tap_origin;
     let break_suspended = args.break_suspended;
     let hold_enter = args.hold_enter;
+    let enter_moves = args.hold_enter && args.start_monitor_other;
     let configure_release = match (args.hold_configure_until_attach, args.hold_configure_slow) {
         (true, false) => Some(opening::ConfigureRelease::AfterAttach),
         (false, true) => Some(opening::ConfigureRelease::AfterAttachStartTimeout),
@@ -3718,6 +3738,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                 &services_log,
                 &package_name,
                 hold_enter,
+                enter_moves,
                 configure_release,
             ),
             (Stage::Suspended, _, _) => suspended::drive(p, &log, break_suspended),

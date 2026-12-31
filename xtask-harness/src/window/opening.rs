@@ -5,8 +5,9 @@
 //! `--start-monitor-other`: atld's `--monitor` is the output at scale 1 ([`start_monitor`]), so the Task opens at that display's dp and the window's first monitor report changes the density. REGISTER waits
 //! until the desktop answered the window's first commit and the monitor it entered is adopted (task_reports.rs `wait_settled`), so the app binds on the window's display: one instance, no relaunch. Every run: the
 //! enter precedes `preferred_scale` (held to the map), and the services must still take one density only (no report at GDK's integer guess, 320) and the app see one change at most (S1 review F3: WeChat exits on a density change).
-//! `--hold-enter`: the proxy holds the window's enter until the app's onCreate (a window on no output at its first commit). The wait must not block on it: the app binds on the start display, then the enter
-//! changes the density once (two onCreate, one relaunch, densities start -> output, sizes in the start display's px then the output's).
+//! `--hold-enter`: the proxy holds the window's enter until the app's onCreate (a window on no output at its first commit). The wait must not block on it. On one monitor the display is certain and the
+//! launcher registers before the window (one instance). With `--start-monitor-other` the app binds on the start display, then the enter changes the density once (two onCreate, one relaunch,
+//! densities start -> output, sizes in the start display's px then the output's).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -54,6 +55,10 @@ pub enum ConfigureRelease {
     AfterAttachStartTimeout,
 }
 
+/// atl-composer start.rs `register_starting`'s log line
+const EARLY_REGISTER_LINE: &str =
+    "atl-composer: ui: display certain: registering before the window";
+
 const CONFIGURE_HOLD: Duration = Duration::from_millis(PROC_START_TIMEOUT_BASE_MS + 1_000);
 
 /// `--start-monitor-other`'s atld monitor: `output`'s mode and rate at scale 1, density [`DENSITY_DEFAULT`].
@@ -83,6 +88,7 @@ pub fn drive(
     services_log: &Path,
     package: &str,
     hold_enter: bool,
+    relaunches: bool,
     configure_release: Option<ConfigureRelease>,
 ) -> Result<Liveness, Miss> {
     if let Some(mode) = configure_release {
@@ -139,6 +145,8 @@ pub fn drive(
         ))?;
         // a failed release leaves the enter held: the relaunch wait below names it
         let _ = proxy.release_enter();
+    }
+    if relaunches {
         until(&Wait::log(
             "relaunch draw",
             "the app did not draw again after the released enter",
@@ -210,7 +218,10 @@ pub fn checks(
         (at(dp.0), at(dp.1))
     };
     let held_enters = record.at_map.held_enters();
-    let (want_creates, want_relaunches) = if hold_enter { (2, 1) } else { (1, 0) };
+    // only a window off atld's start monitor binds on a display the held enter then changes
+    let certain_hold = hold_enter && start.dpi == display.dpi;
+    let hold_enter_moves = hold_enter && !certain_hold;
+    let (want_creates, want_relaunches) = if hold_enter_moves { (2, 1) } else { (1, 0) };
     let (first, last) = (record.at_map.first(), record.at_map.last());
     let sized = first.is_some_and(|(w, h)| w == dp.0 && (dp.1..dp.1 + HEADER_MAX).contains(&h));
     let shown = format!("first {first:?}, last {last:?}, content wanted {dp:?} logical");
@@ -221,7 +232,7 @@ pub fn checks(
         .map(|l| word(l, "size").and_then(parse_wxh))
         .collect();
     let creates = app.matches(CREATE_LINE).count();
-    let laid_out = if hold_enter {
+    let laid_out = if hold_enter_moves {
         format!(
             "layouts {layouts:?}, {creates} onCreate, want {start_px:?} then {px:?} px, 2 onCreate"
         )
@@ -239,7 +250,7 @@ pub fn checks(
         .collect();
     let seen: Vec<i32> = densities(app).iter().map(|(config, _)| *config).collect();
     let changes = seen.windows(2).filter(|w| w[0] != w[1]).count();
-    let density = if hold_enter {
+    let density = if hold_enter_moves {
         format!(
             "services took dpi {taken:?}, want only {}; app densities {seen:?}, {changes} changes, want {} then {}, 1 change",
             display.dpi, start.dpi, display.dpi
@@ -250,15 +261,15 @@ pub fn checks(
             display.dpi
         )
     };
-    let seen_ok = if hold_enter {
+    let seen_ok = if hold_enter_moves {
         changes == 1 && seen.first() == Some(&start.dpi) && seen.last() == Some(&display.dpi)
     } else {
         changes <= 1
     };
     // a size is the start display's (before the enter, `--hold-enter` only) or the output's, and the last is the output's
-    let size_ok = |s: (i32, i32)| s == px || (hold_enter && s == start_px);
+    let size_ok = |s: (i32, i32)| s == px || (hold_enter_moves && s == start_px);
     let bounds_ok = bounds.iter().all(|b| size_ok(*b)) && bounds.last().is_none_or(|b| *b == px);
-    let bounds_text = if hold_enter {
+    let bounds_text = if hold_enter_moves {
         format!("bounds reported {bounds:?}, want {start_px:?} then {px:?}, the last {px:?}")
     } else {
         format!("bounds reported {bounds:?}, want none or {px:?}")
@@ -305,6 +316,11 @@ pub fn checks(
             ),
         ),
     ];
+    if certain_hold {
+        let early = app.contains(EARLY_REGISTER_LINE);
+        let text = format!("registered before the window: {early}, want true");
+        checks.push(("certain", judged(early, text)));
+    }
     if let Some((ok, text)) = ordering {
         checks.push(("attach-before-window", judged(ok, text)));
     }
