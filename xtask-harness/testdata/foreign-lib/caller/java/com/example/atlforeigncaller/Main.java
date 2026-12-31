@@ -43,6 +43,10 @@ public class Main extends Activity {
             String stored = found.substring(0, found.lastIndexOf('/'));
             run("stored context", context.getClassLoader(), "atlforeign-context");
             Log.i(TAG, "invocation: " + context.getClassLoader().loadClass(OWNER + ".Lib").getMethod("invocation").invoke(null));
+            String environment = (String) context.getClassLoader().loadClass(OWNER + ".Lib").getMethod("environment").invoke(null);
+            for (String line : environment.split("\n")) {
+                Log.i(TAG, "env " + line);
+            }
             loaders("stored", apk, stored);
             loaders("extracted", apk, extracted(apk, stored));
             run("stored compressed", new PathClassLoader(apk, stored, BOOT), deflated(found));

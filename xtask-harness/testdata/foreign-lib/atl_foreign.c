@@ -4,6 +4,10 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern char **environ;
 
 JNIEXPORT jint JNICALL Java_com_example_atlforeignowner_Lib_value(JNIEnv *env, jclass type)
 {
@@ -57,4 +61,45 @@ JNIEXPORT jstring JNICALL Java_com_example_atlforeignowner_Lib_invocation(JNIEnv
              rc, count, one[0] == own, one[1] == untouched, zero_rc, zero_count, zero[0] == untouched, second, outs_kept,
              old_version, defaults(&args));
     return (*env)->NewStringUTF(env, out);
+}
+
+// The environment as this library's libc has it (foreign_lib.rs judge_environ).
+JNIEXPORT jstring JNICALL Java_com_example_atlforeignowner_Lib_getenv(JNIEnv *env, jclass type, jstring name)
+{
+    (void)type;
+    const char *n = (*env)->GetStringUTFChars(env, name, NULL);
+    const char *value = getenv(n);
+    (*env)->ReleaseStringUTFChars(env, name, n);
+    return value ? (*env)->NewStringUTF(env, value) : NULL;
+}
+
+// null value: unsetenv
+JNIEXPORT void JNICALL Java_com_example_atlforeignowner_Lib_setenv(JNIEnv *env, jclass type, jstring name, jstring value)
+{
+    (void)type;
+    const char *n = (*env)->GetStringUTFChars(env, name, NULL);
+    if (value) {
+        const char *v = (*env)->GetStringUTFChars(env, value, NULL);
+        setenv(n, v, 1);
+        (*env)->ReleaseStringUTFChars(env, value, v);
+    } else {
+        unsetenv(n);
+    }
+    (*env)->ReleaseStringUTFChars(env, name, n);
+}
+
+// The names of `environ`, space separated.
+JNIEXPORT jstring JNICALL Java_com_example_atlforeignowner_Lib_names(JNIEnv *env, jclass type)
+{
+    (void)type;
+    char names[4096] = "";
+    size_t used = 0;
+    for (char **e = environ; e && *e; e++) {
+        int len = (int)strcspn(*e, "=");
+        int n = snprintf(names + used, sizeof names - used, "%.*s ", len, *e);
+        if (n < 0 || used + (size_t)n >= sizeof names)
+            break;
+        used += (size_t)n;
+    }
+    return (*env)->NewStringUTF(env, names);
 }

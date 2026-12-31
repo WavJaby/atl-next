@@ -23,6 +23,7 @@ use atl_layout::Layout;
 
 use crate::atld_run::{NativeLibs, Package, Run, Runtime};
 use crate::ndk::{NdkTarget, default_ndk};
+use crate::tree;
 use crate::wait::{LOOP_POLL, Miss, Wait, judge_checks, stopped_at, until_child};
 use crate::{arches, host_art, jni_fixture};
 
@@ -89,6 +90,50 @@ fn answer<'a>(log: &'a str, what: &str) -> Option<&'a str> {
 }
 
 /// The checks over the caller's log; `abi` = the APKs' ABI directory, `apk` = the owner's path.
+/// The owner library's view of the environment (Lib.environment): AOSP's exports, Java's values and later changes both ways, nothing of ATL's or the loader's.
+fn judge_environ(log: &str) -> Vec<(String, bool)> {
+    let mut rows: Vec<_> = [
+        ("EXTERNAL_STORAGE", atl_android_paths::SDCARD),
+        ("ANDROID_DATA", atl_android_paths::DATA),
+        ("ANDROID_ROOT", "Java's directory"),
+        ("TMPDIR", "Java's directory"),
+        ("java setenv", "1 null"),
+        ("native setenv", "2 null"),
+        ("hidden", "none"),
+    ]
+    .into_iter()
+    .map(|(name, want)| {
+        (
+            format!("environment, {name}: {want}"),
+            answer(log, &format!("env {name}: ")) == Some(want),
+        )
+    })
+    .collect();
+    rows.push((
+        "environment: a guest getenv miss is logged by name".to_owned(),
+        log.contains("diag: first getenv:miss FOREIGN_UNSET "),
+    ));
+    rows
+}
+
+/// atl-android-paths `env::INIT_EXPORTS` is init.environ.rc.in's exports at the pin.
+fn init_exports_row(root: &Path) -> Result<(String, bool)> {
+    let rc = tree::shared_tree(&Layout::of(root)?).join("system/core/rootdir/init.environ.rc.in");
+    let text = std::fs::read_to_string(&rc).with_context(|| format!("reading {}", rc.display()))?;
+    let theirs: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("export ")?.split_once(' '))
+        .collect();
+    let ours: Vec<(&str, &str)> = atl_android_paths::env::INIT_EXPORTS
+        .iter()
+        .map(|&(k, v, _)| (k, v))
+        .collect();
+    Ok((
+        "environment: the export table is init.environ.rc.in's".to_owned(),
+        theirs == ours,
+    ))
+}
+
 fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
     let mut rows = vec![(
         "the owner's library is found in its APK".to_owned(),
@@ -98,6 +143,7 @@ fn judge(log: &str, abi: &str, apk: &str) -> Vec<(String, bool)> {
         "libnativehelper's invocation API answers as ART's".to_owned(),
         answer(log, "invocation: ") == Some(INVOCATION),
     ));
+    rows.extend(judge_environ(log));
     let loads = ["stored context".to_owned(), "extracted bare".to_owned()]
         .into_iter()
         .chain(
@@ -277,8 +323,11 @@ fn library_run(root: &Path, args: &Args, isa: &str) -> Result<ExitCode> {
         shell: None,
         log_tags: "*:d".into(),
     };
+    let exports = init_exports_row(root)?;
     drive(&rt, &run, CALLER, &format!("{isa} caller"), args, |log| {
-        judge(log, &t.abi, &at)
+        let mut rows = judge(log, &t.abi, &at);
+        rows.push(exports.clone());
+        rows
     })
 }
 
