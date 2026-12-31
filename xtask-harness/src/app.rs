@@ -826,7 +826,7 @@ const NATIVE_LIBS: &str = "AtlTest: native-libs: ";
 const EXT_LIST_FILE: &str = "public.libraries-atltest.txt";
 /// The list's one soname. The fixture also declares `libatlabsent.atltest.so` (optional), which no list gives: SharedLibrariesImpl.java:1040-1042 skips an absent optional native library.
 const EXT_LIST_TEXT: &str = "libatlext.atltest.so\n";
-/// Main.features' line (platform-fidelity row 4): `landscape=<b> touchscreen=<b> aep=<b> gl-aep=<b> listed=<b> gles=<hex> config=<hex> wifi=<b> cameras=<n>` ([`features_why`]).
+/// Main.features' line (platform-fidelity row 4): `landscape=<b> touchscreen=<b> aep=<b> gl-aep=<b> listed=<b> gles=<hex> config=<hex> wifi=<b> cameras=<n> input=<..> req=<..>` ([`features_why`]).
 const FEATURES: &str = "AtlTest: features: ";
 /// Main.priority's line: `start=<n> lowest=<r>/<nice> background=<r>/<nice> restore=<r>/<nice> foreground=<r>/<nice>`, r = `ok` or the throwable's simple name ([`priority_why`]).
 const PRIORITY: &str = "AtlTest: priority: ";
@@ -2042,6 +2042,7 @@ const PRIORITY_ASKS: [(&str, Option<i32>); 4] = [
 /// - aep: atld's advertised feature, the host's: equal to `gl-aep` (the app's own ES 3 context; GL_EXTENSIONS has GL_ANDROID_extension_pack_es31a);
 /// - listed: getSystemAvailableFeatures holds landscape; `gles` (its GL ES entry) = `config` (ActivityManager.getDeviceConfigurationInfo().reqGlEsVersion), both ro.opengles.version, non-zero (the run probes GL);
 /// - wifi: FEATURE_WIFI = the run's `--network-as-wifi` (`wifi`).
+/// - input / req: the Configuration's and ConfigurationInfo's input fields (AOSP computeScreenConfiguration): NOTOUCH (no FEATURE_TOUCHSCREEN), QWERTY, NONAV, keyboards not hidden, navigation hidden; hard-keyboard feature.
 /// - cameras: Camera.getNumberOfCameras, 0 at once (`config.disable_cameraservice`); without that property the call never returns and there is no line.
 fn features_why(line: Option<&str>, wifi: bool) -> Option<String> {
     let Some(line) = line else {
@@ -2058,6 +2059,8 @@ fn features_why(line: Option<&str>, wifi: bool) -> Option<String> {
         ("listed", "true"),
         ("wifi", if wifi { "true" } else { "false" }),
         ("cameras", "0"),
+        ("input", "1/2/1/1/1/2"),
+        ("req", "1/2/1/1"),
     ] {
         if get(key) != Some(want) {
             return Some(format!("{key}: want {want}, got {:?}", get(key)));
@@ -6652,27 +6655,29 @@ mod tests {
     #[test]
     fn features_line_judges_presence_probe_and_gles() {
         // the host GL lists AEP and the device advertises it
-        let ok = "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=0";
+        let ok = "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1";
         assert_eq!(features_why(Some(ok), true), None);
-        let no_aep = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=true cameras=0";
+        let no_aep = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1";
         assert_eq!(features_why(Some(no_aep), true), None);
         // the switch-off run: no FEATURE_WIFI
-        let off = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=false cameras=0";
+        let off = "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30001 config=0x30001 wifi=false cameras=0 input=1/2/1/1/1/2 req=1/2/1/1";
         assert_eq!(features_why(Some(off), false), None);
         assert!(features_why(Some(off), true).is_some());
         assert!(features_why(Some(ok), false).is_some());
         for bad in [
             // --features-break: no static permission files
-            "landscape=false touchscreen=false aep=false gl-aep=false listed=false gles=0x30002 config=0x30002 wifi=true cameras=0",
-            "landscape=true touchscreen=true aep=false gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true cameras=0",
-            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x0 config=0x0 wifi=true cameras=0",
-            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30002 config=0x30001 wifi=true cameras=0",
+            "landscape=false touchscreen=false aep=false gl-aep=false listed=false gles=0x30002 config=0x30002 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
+            "landscape=true touchscreen=true aep=false gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
+            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x0 config=0x0 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
+            "landscape=true touchscreen=false aep=false gl-aep=false listed=true gles=0x30002 config=0x30001 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
             // the host GL lists AEP, the device does not advertise it
-            "landscape=true touchscreen=false aep=false gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=0",
+            "landscape=true touchscreen=false aep=false gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
             // advertised, the app's GL does not list it
-            "landscape=true touchscreen=false aep=true gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true cameras=0",
+            "landscape=true touchscreen=false aep=true gl-aep=false listed=true gles=0x30002 config=0x30002 wifi=true cameras=0 input=1/2/1/1/1/2 req=1/2/1/1",
             // a camera claimed by a device that has none
-            "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=1",
+            "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=1 input=1/2/1/1/1/2 req=1/2/1/1",
+            // input fields left undefined
+            "landscape=true touchscreen=false aep=true gl-aep=true listed=true gles=0x30002 config=0x30002 wifi=true cameras=0 input=0/0/0/0/0/0 req=0/0/0/0",
         ] {
             assert!(features_why(Some(bad), true).is_some(), "{bad}");
         }

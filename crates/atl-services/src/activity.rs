@@ -73,6 +73,7 @@ use crate::config_diff::{self, Config, Delivery};
 pub use crate::desktop_bounds::OrientationReshape;
 use crate::desktop_bounds::{self, ActivityInput, reshaped_size};
 use crate::display::DisplayCallbacks;
+use crate::input::set_input_configuration;
 use crate::memory_levels;
 use crate::night::Night;
 use crate::package;
@@ -167,15 +168,16 @@ const DENSITY_DEFAULT: f32 = 160.0;
 /// The global configuration a started app gets (ActivityTaskManagerService's `getGlobalConfiguration`), from the display model: font scale 1 (the `font_scale` setting's default), the locale (`locale`, the host's UI language tag; None: DEFAULT_LOCALE),
 /// the uiMode of `night` (uimode.rs, the one source the `uimode` service answers from too: UI_MODE_TYPE_NORMAL | the night bits), and the display's density and size. The size is DisplayContent.computeScreenAppConfiguration:2462-2468 for the one display: dp = px / (dpi / 160), rounded; portrait when width <= height.
 /// screenLayout: the AOSP rule from that dp, from the reset start (DisplayContent.java:2469-2471; screen_layout.rs), LAYOUTDIR of the locale (Configuration.setLayoutDirection:2419-2424; atl_fonts::is_right_to_left) and ROUND_NO (DisplayContent.java:2493-2496: no ATL display is round).
-/// The input fields stay undefined (0) until the platform layer supplies input. Shared with window.rs (the MergedConfiguration of a relayout).
+/// The input fields: input::set_input_configuration (`touchscreen`: the declared feature). Shared with window.rs (the MergedConfiguration of a relayout).
 pub(crate) fn global_configuration(
     display: &DisplayModel,
     locale: Option<&str>,
     night: Night,
+    touchscreen: bool,
 ) -> Configuration {
     let (width_dp, height_dp) = display_dp(display);
     let locale = locale.unwrap_or(DEFAULT_LOCALE);
-    Configuration {
+    let mut config = Configuration {
         font_scale: 1.0,
         locale_list: Some(locale.to_owned()),
         density_dpi: display.dpi,
@@ -203,7 +205,9 @@ pub(crate) fn global_configuration(
             ..Default::default()
         },
         ..Configuration::default()
-    }
+    };
+    set_input_configuration(&mut config, touchscreen);
+    config
 }
 
 /// The display's size in dp (DisplayContent.computeScreenAppConfiguration:2463-2464, one display): px / (dpi / 160), rounded. The global configuration's dp and the Tasks' parent's screenLayout come from it.
@@ -298,7 +302,13 @@ pub(crate) fn configuration_of_task<C: Clone + PartialEq>(
         dpi: kept.unwrap_or(display.dpi),
         ..*display
     };
-    let mut config = task_configuration(&display, tasks.locale(), tasks.night(), size);
+    let mut config = task_configuration(
+        &display,
+        tasks.locale(),
+        tasks.night(),
+        tasks.touchscreen(),
+        size,
+    );
     if kept.is_some() {
         config.window_configuration.max_bounds = config.window_configuration.bounds.clone();
     }
@@ -310,10 +320,11 @@ pub(crate) fn task_configuration(
     display: &DisplayModel,
     locale: Option<&str>,
     night: Night,
+    touchscreen: bool,
     size: TaskSize,
 ) -> Configuration {
     let over = task_override(display, size);
-    let mut config = global_configuration(display, locale, night);
+    let mut config = global_configuration(display, locale, night, touchscreen);
     config.screen_width_dp = over.screen_width_dp;
     config.screen_height_dp = over.screen_height_dp;
     config.smallest_screen_width_dp = over.smallest_screen_width_dp;
@@ -347,7 +358,7 @@ pub(crate) fn process_configuration<C: Clone + PartialEq>(
         .and_then(|t| Some((t, tasks.size(t)?)))
     {
         Some((task, size)) => configuration_of_task(tasks, &display, task, size),
-        None => global_configuration(&display, tasks.locale(), tasks.night()),
+        None => global_configuration(&display, tasks.locale(), tasks.night(), tasks.touchscreen()),
     }
 }
 
@@ -7610,9 +7621,9 @@ mod tests {
     #[test]
     fn global_configuration_locale_is_the_host_tag_or_the_default() {
         let display = DisplayModel::default();
-        let config = global_configuration(&display, Some("zh-TW"), Night::No);
+        let config = global_configuration(&display, Some("zh-TW"), Night::No, false);
         assert_eq!(config.locale_list.as_deref(), Some("zh-TW"));
-        let config = global_configuration(&display, None, Night::No);
+        let config = global_configuration(&display, None, Night::No, false);
         assert_eq!(config.locale_list.as_deref(), Some("en-US"));
     }
 
@@ -7627,7 +7638,7 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&phone, None, Night::No).screen_layout,
+            global_configuration(&phone, None, Night::No, false).screen_layout,
             0x1000_0162
         );
         let tablet = DisplayModel {
@@ -7637,7 +7648,7 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&tablet, None, Night::No).screen_layout,
+            global_configuration(&tablet, None, Night::No, false).screen_layout,
             0x1000_0154
         );
         let task = TaskSize {
@@ -7646,7 +7657,7 @@ mod tests {
         };
         assert_eq!(task_override(&phone, task).screen_layout, 0x11);
         assert_eq!(
-            task_configuration(&phone, None, Night::No, task).screen_layout,
+            task_configuration(&phone, None, Night::No, false, task).screen_layout,
             0x151
         );
     }
@@ -7683,12 +7694,12 @@ mod tests {
             ..DisplayModel::default()
         };
         assert_eq!(
-            global_configuration(&phone, Some("en-US"), Night::No).screen_layout,
+            global_configuration(&phone, Some("en-US"), Night::No, false).screen_layout,
             0x1000_0162
         );
         for tag in ["ar", "he", "fa"] {
             assert_eq!(
-                global_configuration(&phone, Some(tag), Night::No).screen_layout,
+                global_configuration(&phone, Some(tag), Night::No, false).screen_layout,
                 0x1000_01A2,
                 "{tag}"
             );
@@ -7698,7 +7709,7 @@ mod tests {
             height: 1000,
         };
         assert_eq!(
-            task_configuration(&phone, Some("ar"), Night::No, task).screen_layout,
+            task_configuration(&phone, Some("ar"), Night::No, false, task).screen_layout,
             0x191
         );
     }
@@ -7719,13 +7730,33 @@ mod tests {
             let display =
                 DisplayModel::of(monitor, Some(declared)).expect("411x914 dp is in bounds");
             assert_eq!((display.width, display.height), px);
-            let config = global_configuration(&display, None, Night::No);
+            let config = global_configuration(&display, None, Night::No, false);
             assert_eq!(config.density_dpi, dpi);
             assert_eq!(
                 (config.screen_width_dp, config.screen_height_dp),
                 (411, 914)
             );
             assert_eq!(config.smallest_screen_width_dp, 411);
+        }
+    }
+
+    /// The input fields (computeScreenConfiguration over the listed devices): the touchscreen follows the declared feature (`--mouse-touch`), the rest is the same: QWERTY (2), NONAV (1), keyboards not hidden (1), navigation hidden (2).
+    #[test]
+    fn global_configuration_input_fields_follow_the_devices() {
+        for (touchscreen, want) in [(true, 3), (false, 1)] {
+            let c = global_configuration(&DisplayModel::default(), None, Night::No, touchscreen);
+            assert_eq!(
+                (
+                    c.touchscreen,
+                    c.keyboard,
+                    c.navigation,
+                    c.keyboard_hidden,
+                    c.hard_keyboard_hidden,
+                    c.navigation_hidden
+                ),
+                (want, 2, 1, 1, 1, 2),
+                "touchscreen {touchscreen}"
+            );
         }
     }
 
@@ -7737,7 +7768,7 @@ mod tests {
             height: 900,
             ..DisplayModel::default()
         };
-        let w = global_configuration(&display, None, Night::No).window_configuration;
+        let w = global_configuration(&display, None, Night::No, false).window_configuration;
         let want = Rect {
             left: 0,
             top: 0,
@@ -7763,9 +7794,12 @@ mod tests {
             (Night::Desktop { dark: false }, 0x11),
             (Night::Desktop { dark: true }, 0x21),
         ] {
-            assert_eq!(global_configuration(&display, None, night).ui_mode, want);
             assert_eq!(
-                task_configuration(&display, None, night, size).ui_mode,
+                global_configuration(&display, None, night, false).ui_mode,
+                want
+            );
+            assert_eq!(
+                task_configuration(&display, None, night, false, size).ui_mode,
                 want,
                 "a Task's configuration keeps the global uiMode"
             );

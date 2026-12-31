@@ -92,6 +92,7 @@ impl ILocaleManager for LocaleService {
             &self.tasks.display(),
             self.tasks.locale(),
             self.tasks.night(),
+            self.tasks.touchscreen(),
         );
         Ok(Some(LocaleList {
             tags: config.locale_list.unwrap_or_default(),
