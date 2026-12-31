@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::os::fd::BorrowedFd;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -264,6 +265,8 @@ struct Events {
     key: std::cell::Cell<i32>,
     /// WebSettings.setSupportMultipleWindows: `create` parks a popup only while on.
     multiple_windows: std::cell::Cell<bool>,
+    /// [`WebSetting::CoversWindow`]: the page covers the app's window ([`report_covers`]).
+    covers: std::cell::Cell<bool>,
     /// A parked popup's hold ([`Park`]); None for every other view.
     park: RefCell<Option<Park>>,
     /// An adopted popup: its page's `window.close()` is reported (once, [`Self::closed`]).
@@ -297,6 +300,7 @@ impl Events {
             active: std::cell::Cell::new(true),
             key: std::cell::Cell::new(0),
             multiple_windows: std::cell::Cell::new(false),
+            covers: std::cell::Cell::new(false),
             park: RefCell::default(),
             popup: std::cell::Cell::new(false),
             closed: std::cell::Cell::new(false),
@@ -811,6 +815,8 @@ fn adopt(p: PendingPopup, destination: i32) {
     let ce = p.events;
     ce.sink.replace(sink);
     ce.multiple_windows.set(d.events.multiple_windows.get());
+    // the provider tells changes only: the verdict stays with the key
+    ce.covers.set(d.events.covers.get());
     ce.key.set(destination);
     ce.popup.set(true);
     // every setting command queued before this one has been applied to the destination's settings object; later ones reach it through the key
@@ -1103,7 +1109,39 @@ unsafe extern "C" fn view_drop(key: i32) {
             return tracing::warn!("webview[{key}]: drop for no view; ignored");
         };
         retire_view(v);
+        report_covers();
     });
+}
+
+/// Tells the broker when whether any view covers the app's window changes: all of them share one web process. No channel (no sandbox) = nothing to tell. On D.
+fn report_covers() {
+    thread_local! {
+        /// The last value the broker got; it starts at false.
+        static SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let covers = VIEWS.with_borrow(|m| m.values().any(|v| v.events.covers.get()));
+    let Some(channel) = webspawn_channel().filter(|_| covers != SENT.get()) else {
+        return;
+    };
+    match atl_broker::webspawn::report_covers(channel, covers) {
+        Ok(()) => {
+            SENT.set(covers);
+            tracing::info!("webview: a page covers the window: {covers}");
+        }
+        Err(e) => tracing::warn!("webview: covering {covers} not reported: {e}"),
+    }
+}
+
+/// The app's end of its web-process channel, an inherited fd ([`atl_broker::webspawn::FD_ENV`]).
+fn webspawn_channel() -> Option<BorrowedFd<'static>> {
+    let n: i32 = std::env::var(atl_broker::webspawn::FD_ENV)
+        .ok()?
+        .parse()
+        .ok()?;
+    // SAFETY: F_GETFD only reads the fd's flags; -1 = not open
+    let open = n >= 0 && unsafe { libc::fcntl(n, libc::F_GETFD) } >= 0;
+    // SAFETY: `n` is open (checked above), inherited by this process and never closed by it, so it stays valid for the process's life
+    open.then(|| unsafe { BorrowedFd::borrow_raw(n) })
 }
 
 /// Retires `v` on D: its sources go silent first, then the widget is detached (`shown(null)`) and the page closed, so nothing from `v` reaches the sink after the detach.
@@ -1241,6 +1279,10 @@ unsafe extern "C" fn view_set_bool(key: i32, which: WebSetting, on: bool) {
     on_view(key, "set_bool", move |web, ev| match which {
         // no engine setting: this module's own switch for `create`
         WebSetting::SupportMultipleWindows => ev.multiple_windows.set(on),
+        WebSetting::CoversWindow => {
+            ev.covers.set(on);
+            report_covers();
+        }
         _ => set_bool(&settings(web), which, on),
     });
 }

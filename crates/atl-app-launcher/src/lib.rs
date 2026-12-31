@@ -24,7 +24,7 @@
 //! 5c. `ZygoteInit.zygoteInit(targetSdk, no disabled changes, [class, args...], boot class loader)` and the Runnable it returns (RuntimeInit.applicationInit -> `class.main(args)`), as zygote runs it; an app's class is android.app.ActivityThread with `seq=<startSeq>`.
 //!
 //! Zygote mode (`--zygote`) is app_process's `--zygote` start (frameworks/base/cmds/app_process app_main.cpp, AndroidRuntime::start): steps 0-1 and 3 only, so no thread exists before the first fork (ART PreZygoteFork needs exactly one);
-//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0008), libandroid_runtime around it (5a), 5c' (the lazy-preload zygote skips ZygoteInit.preload),
+//! the VM made with `-Xzygote` and the native bridge options without an ISA (the bridge loads before fork, each child initialises it for its ISA: ZygoteHooks postForkChild, patches/aosp/art 0008), libandroid_runtime around it (5a), 5c' (the lazy-preload zygote skips ZygoteInit.preload), the window module mapped (`ro.atl.ui=gtk`; load only, no thread),
 //! then `ZygoteInit.main([class, args...])` as AndroidRuntime::start passes it. Each forked child runs the onZygoteInit hook (3') on ZygoteInit's child path, returns from main after its own, and ends as dalvikvm does.
 //!
 //! The library holds all of it, built as cdylib `libatl_app_runtime.so` with one C entry (`ffi::atl_app_main`); the executable (`src/main.rs`, feature `converter`) is its loader, `dlopen`ing it `RTLD_LOCAL`, so no AOSP object enters global scope and host objects loaded later
@@ -424,6 +424,20 @@ fn load_runtime() -> Result<ffi::Runtime> {
     Ok(rt)
 }
 
+/// A failure is reported and left to each child, which loads it again and says why it has no UI mode.
+fn preload_window_module() {
+    use std::io::Write;
+    let started = std::time::Instant::now();
+    let line = match atl_platform_ui::preload_module() {
+        Ok(path) => format!(
+            "window module preloaded in {} ms: {path}",
+            started.elapsed().as_millis()
+        ),
+        Err(e) => format!("window module not preloaded: {e}"),
+    };
+    let _ = writeln!(std::io::stderr(), "atl-app-launcher: {line}");
+}
+
 /// Zygote mode (module doc).
 fn run_zygote(launch: &args::Launch, rt: ffi::Runtime) -> Result<i32> {
     // the zygote's own /proc (prefork plan S3 zygote profile): its pid namespace's, other apps' entries hidden; mounted here, not by the launcher, so /proc/sys is writable where each child's specialization writes
@@ -464,6 +478,10 @@ fn run_zygote(launch: &args::Launch, rt: ffi::Runtime) -> Result<i32> {
     let android = attach_runtime(launch, &vm)?;
     // the lazy-preload zygote's share of ZygoteInit.preload (5c'), inherited by every child as on AOSP
     vm.install_keystore_provider().map_err(|e| anyhow!(e))?;
+    // preloadSharedLibraries / maybePreloadGraphicsDriver (ZygoteInit.java): map the window module before the first fork, as an app has its libraries from AOSP's preload
+    if !launch.break_no_preload && rt.property(c"ro.atl.ui").as_deref() == Some("gtk") {
+        preload_window_module();
+    }
     ZYGOTE.get_or_init(|| ZygoteProcess {
         rt,
         vm: vm.handle(),

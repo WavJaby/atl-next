@@ -2,6 +2,7 @@
 //! `xtask test qemu`: the pinned QEMU's `qemu-<target>` (qemu.rs) against ground truth (QEMU bridge plan Q1).
 //!
 //! Hello: `xtask-harness/testdata/qemu/hello.c`, static bionic for the arch, built by the NDK clang; runs under the executable and must print `hello_expected`, which its C source computes. The version check (qemu::execute) runs ahead of it.
+//! atomics (aarch64): `xtask-harness/testdata/qemu/atomics.c`: 4- and 8-byte atomics of several threads lose no update; misaligned compare-and-swap with and without FEAT_LSE2.
 //! tbinval (aarch64): `xtask-harness/testdata/qemu/tbinval.c` against the same executable; translated code must follow mprotect/munmap/remap/rewrites of its pages (chained jumps and the lookup patch rely on it).
 //! madvise (aarch64): `xtask-harness/testdata/qemu/madvise.c` at `-B 0`: advice on a mapping QEMU did not make is accepted (patch `madvise identity`).
 //! procmaps (aarch64): `xtask-harness/testdata/qemu/procmaps.c` at `-B 0`: /proc/self/maps lists guest pages with the permissions the guest asked for, on procfs (patch `proc/self/maps identity`); bionic's `PR_SET_VMA` reaches the kernel (patch `prctl PR_SET_VMA`).
@@ -31,6 +32,8 @@ const HELLO_SRC: &str = "xtask-harness/testdata/qemu/hello.c";
 /// The translation-cache fixture (aarch64): mprotect, munmap, remap and rewrite of code pages.
 pub(crate) const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
 pub(crate) const TBINVAL_OK: &str = "tbinval: ok\n";
+pub(crate) const ATOMICS_SRC: &str = "xtask-harness/testdata/qemu/atomics.c";
+pub(crate) const ATOMICS_OK: &str = "atomics: ok\n";
 /// madvise on a host mapping under identity mapping.
 const MADVISE_SRC: &str = "xtask-harness/testdata/qemu/madvise.c";
 const MADVISE_OK: &str = "madvise: ok\n";
@@ -153,7 +156,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let mut fails = Vec::new();
     // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen, a64int and rvc where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 4 + 8 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 4 + 9 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -171,7 +174,23 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             Ok(line) => println!("rvc: {line}"),
             Err(e) => fails.push(Failure::step("rvc", format!("{e:#}"))),
         }
-        match qemu_a64int::run(root, &b, &exe, &gate) {
+        // LSE2 and, on a CPU without it, the alignment fault
+        for cpu in ["max", "neoverse-n1"] {
+            let args = ["-cpu", cpu];
+            if let Err(e) = guest_program(
+                root,
+                &b,
+                &exe,
+                &args,
+                &gate,
+                ATOMICS_SRC,
+                "atomics",
+                ATOMICS_OK,
+            ) {
+                fails.push(Failure::step("atomics", format!("-cpu {cpu}: {e:#}")));
+            }
+        }
+        match qemu_a64int::run(root, &b, &|| Command::new(&exe), &gate) {
             Ok(line) => println!("a64int: {line}"),
             Err(e) => fails.push(Failure::step("a64int", format!("{e:#}"))),
         }
@@ -220,7 +239,21 @@ fn hello(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
 
 /// Guest page-permission and code-change checks (`TBINVAL_SRC`): cached translations must follow mprotect, munmap, remap and rewrites; the guest prints `TBINVAL_OK` itself.
 fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
-    guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)
+    guest_program(root, b, exe, &[], gate, TBINVAL_SRC, "tbinval", TBINVAL_OK)?;
+    // once more with a code buffer of 4 MiB: full flushes with the jump cache in use. An engine that keeps an entry over one can hang
+    let mut small = small_pids();
+    small
+        .args(["timeout", "--signal=KILL", "120"])
+        .arg(exe)
+        .args(["-tb-size", "4"])
+        .arg(gate.join("tbinval"))
+        .arg("lookup-full");
+    let got = stdout_of(&mut small)?;
+    ensure!(
+        got == TBINVAL_OK,
+        "-tb-size 4: stdout {got:?}, expected {TBINVAL_OK:?}"
+    );
+    Ok(())
 }
 
 /// [`VLEN_MODELS`] print their line, and a model left with only longer streaming lengths (`sme128=off`) is refused.

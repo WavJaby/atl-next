@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Picture;
 import android.graphics.Rect;
@@ -19,8 +20,13 @@ import android.print.PrintDocumentAdapter;
 import android.view.DragEvent;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewGroup.LayoutParams;
+import android.view.ViewParent;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
@@ -64,6 +70,10 @@ final class WebViewProviderImpl implements WebViewProvider, WebViewProvider.View
     private WebViewClient mWebViewClient = new WebViewClient();
     private WebChromeClient mWebChromeClient;
     private DownloadListener mDownloadListener;
+    // the last verdict told to the native (the page covers the app's window), and what it reads
+    private boolean mCovering;
+    private int mBackground = Color.WHITE;
+    private final Rect mVisible = new Rect();
 
     // called by the native createWebView, which made the view
     private WebViewProviderImpl(long nativeView, WebView webView, WebView.PrivateAccess privateAccess) {
@@ -261,11 +271,21 @@ final class WebViewProviderImpl implements WebViewProvider, WebViewProvider.View
     @Override public void onDraw(Canvas canvas) {}
     // the View-side events that decide whether the carrier is on screen, logged per view by the natives; window visibility is forwarded to the carrier (transients get no visibility dispatch)
     @Override public void onAttachedToWindow() { viewEvent("attached", 0); mWebView.getViewTreeObserver().addOnPreDrawListener(this); }
-    @Override public void onDetachedFromWindow() { viewEvent("detached", 0); mWebView.getViewTreeObserver().removeOnPreDrawListener(this); }
+    // detach and a hidden window report outright: the attach info is still set inside the callback
+    @Override public void onDetachedFromWindow() { viewEvent("detached", 0); mWebView.getViewTreeObserver().removeOnPreDrawListener(this); updateCover(false); }
     // each frame: the natives place the carrier when a software layer keeps RenderThread from it (AB2's account panel); never cancels the draw
-    @Override public native boolean onPreDraw();
+    @Override public boolean onPreDraw() {
+        placeCarrier();
+        updateCover(covers());
+        return true;
+    }
+    private native void placeCarrier();
     @Override public void onVisibilityChanged(View changedView, int visibility) { viewEvent("visibility", visibility); }
-    @Override public native void onWindowVisibilityChanged(int visibility);
+    @Override public void onWindowVisibilityChanged(int visibility) {
+        windowVisibility(visibility);
+        updateCover(visibility == View.VISIBLE && covers());
+    }
+    private native void windowVisibility(int visibility);
     private native void viewEvent(String what, int value);
     @Override public void onScrollChanged(int l, int t, int oldl, int oldt) {}
     // Chromium's answer (WebViewChromium.shouldDelayChildPressedState)
@@ -312,7 +332,61 @@ final class WebViewProviderImpl implements WebViewProvider, WebViewProvider.View
     @Override public void onFinishTemporaryDetach() {}
     @Override public void setLayerType(int layerType, Paint paint) { viewEvent("layer type", layerType); }
     @Override public void onConfigurationChanged(Configuration newConfig) { Unimplemented.accept("WebViewProvider.ViewDelegate.onConfigurationChanged"); }
-    @Override public native void setBackgroundColor(int color);
+    @Override public void setBackgroundColor(int color) {
+        backgroundColor(color);
+        mBackground = color;
+        updateCover(covers());
+    }
+    private native void backgroundColor(int color);
+
+    // ---- web process priority: the app's web processes run at the normal nice while a page covers its window, else in the background (the engine tells the broker) ----
+    private void updateCover(boolean covers) {
+        if (covers == mCovering) return;
+        mCovering = covers;
+        coversWindow(covers);
+    }
+    private native void coversWindow(boolean covers);
+
+    /**
+     * Shown, and its visible rect at least 2/3 of the app's window (the Task's size, not a popup's); once covering, at least 1/2, so a page that breathes between them does not flip.
+     * Both sit between the banners (a 300x250 one is a third of a phone's window) and a web-page UI under toolbars (about 4/5). A see-through page sharing its window with something does not count.
+     */
+    private boolean covers() {
+        View view = mWebView;
+        if (!view.isAttachedToWindow() || view.getWindowVisibility() != View.VISIBLE || !view.isShown()) return false;
+        float alpha = view.getAlpha();
+        for (ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) alpha *= ((View) p).getAlpha();
+        if (alpha <= 0 || !view.getGlobalVisibleRect(mVisible)) return false;
+        android.content.res.Resources res = view.getRootView().getResources();
+        Configuration config = res.getConfiguration();
+        float density = res.getDisplayMetrics().density;
+        float window = config.screenWidthDp * density * config.screenHeightDp * density;
+        float area = (float) mVisible.width() * mVisible.height();
+        if (mCovering ? area * 2 < window : area * 3 < window * 2) return false;
+        boolean seeThrough = Color.alpha(mBackground) < 255 || alpha < 1;
+        return !seeThrough || !sharesItsWindow();
+    }
+
+    /** Whether something is under the page: its window is a dialog's or popup's (the activity runs beneath), or shows a game or video surface. */
+    private boolean sharesItsWindow() {
+        View root = mWebView.getRootView();
+        LayoutParams params = root.getLayoutParams();
+        if (!(params instanceof WindowManager.LayoutParams) || ((WindowManager.LayoutParams) params).type != WindowManager.LayoutParams.TYPE_BASE_APPLICATION) return true;
+        return holdsSurface(root);
+    }
+
+    // getChildAt skips transient views, so the pages' own carrier SurfaceViews
+    private static boolean holdsSurface(View view) {
+        if (view.getVisibility() != View.VISIBLE) return false;
+        if (view instanceof SurfaceView || view instanceof TextureView) return true;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (holdsSurface(group.getChildAt(i))) return true;
+            }
+        }
+        return false;
+    }
     @Override public boolean requestChildRectangleOnScreen(View child, Rect rect, boolean immediate) { Unimplemented.accept("WebViewProvider.ViewDelegate.requestChildRectangleOnScreen"); return false; }
     @Override public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) { Unimplemented.accept("WebViewProvider.ViewDelegate.onKeyMultiple"); return false; }
     @Override public boolean onKeyDown(int keyCode, KeyEvent event) { Unimplemented.accept("WebViewProvider.ViewDelegate.onKeyDown"); return false; }

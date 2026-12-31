@@ -265,6 +265,9 @@ struct Args {
     /// Test only: each render-path candidate (atl-broker gpu::RENDER_PATHS) is probed without its device nodes, the deliberate break of the render-path choice: the run must fall back to the baseline, naming the probe failure.
     #[arg(long)]
     break_render_path: bool,
+    /// Test only: the host features are written without reading the web engine probe (no FEATURE_WEBVIEW): the deliberate break of the probe's join.
+    #[arg(long)]
+    break_no_join_webview: bool,
     /// Test only: passed to the services (`--no-ime-death-link`), the deliberate break of the ime gate's death sub-gate.
     #[arg(long)]
     no_ime_death_link: bool,
@@ -3786,6 +3789,420 @@ fn tilt_config(
         probe_unfocused: a.tilt_probe_unfocused,
     }))
 }
+/// The planned GPU node: (node, how chosen, the display's modifier lists, the display probe's renderer or why it named no node).
+type Planned = (String, NodeSource, Vec<(u32, Vec<u64>)>, String);
+
+/// The render path's app environment and whether the apps' GPUs import a gralloc buffer.
+type RenderPath = (Vec<(OsString, OsString)>, Option<node::Imports>);
+
+/// A system process's spawn description (name, program, args, context manager, stdin).
+type SystemSpawn<'a> = dyn Fn(&str, &Path, Vec<OsString>, bool, Option<std::os::fd::OwnedFd>) -> Result<Spawn>
+    + Sync
+    + 'a;
+
+/// A probe thread's result; its panic goes on in this thread.
+fn joined<T>(probe: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    probe
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// The guest cpuinfo of each translated ISA ([`staged_engines`]), in a file of the run's root.
+fn probe_cpuinfo(
+    a: &Args,
+    r: &Root,
+    broker: &Broker,
+    system_spawn: &SystemSpawn<'_>,
+    placed: &[(PathBuf, PathBuf)],
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut cpuinfo = BTreeMap::new();
+    if let Some(probe) = &a.cpuinfo_probe {
+        for isa in staged_engines(&a.abis, placed) {
+            let name = format!("cpuinfo-probe-{isa}");
+            let cached = r.root.join(format!("cpuinfo.{isa}"));
+            let mut spawn = system_spawn(&name, probe, vec![isa.clone().into()], false, None)?;
+            spawn.mounts.push(Mount {
+                host: r.system(),
+                at: SYSTEM.into(),
+                writable: false,
+            });
+            spawn.stdout = std::fs::File::create(&cached)?.into();
+            let status = broker
+                .spawn(spawn)
+                .with_context(|| format!("starting {}", probe.display()))?
+                .child
+                .wait()?;
+            let len = std::fs::metadata(&cached)?.len();
+            ensure!(
+                status.success() && len > 0,
+                "{} {isa} exited {status} after {len} bytes:\n{}",
+                probe.display(),
+                std::fs::read_to_string(r.log(&name))?.trim()
+            );
+            log(format_args!("cpuinfo-probe: {isa} {len} bytes"));
+            cpuinfo.insert(isa, cached);
+        }
+    }
+    Ok(cpuinfo)
+}
+
+/// The run's GPU node (None without `--gralloc`) and the display probe's GL renderer (None: no display probe ran; the apps' GTK renderer follows it, gsk_tier).
+fn probe_gpu_node(
+    a: &Args,
+    r: &Root,
+    broker: &Broker,
+    system_spawn: &SystemSpawn<'_>,
+) -> Result<(Option<Planned>, Option<String>)> {
+    let mut planned: Option<Planned> = None;
+    let mut display_renderer: Option<String> = None;
+    if a.gralloc.is_some() {
+        let Some(probe) = &a.gpu_probe else {
+            bail!("--gralloc needs --gpu-probe (atl-egl-probe)");
+        };
+        let display_node = match (&a.ui, &a.gpu_probe) {
+            (None, _) => Err("headless run".to_owned()),
+            (Some(_), None) => bail!("--gralloc with --ui needs --gpu-probe (atl-egl-probe)"),
+            (Some(_), Some(probe)) => {
+                let mut spawn = system_spawn(
+                    "gpu-probe",
+                    probe,
+                    vec!["--display-node".into()],
+                    false,
+                    None,
+                )?;
+                spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+                // every GPU's class: the probe asks which one the display picks, and NVIDIA's EGL opens its nodes even to decline
+                spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
+                log(format_args!("gpu-probe: devices {:?}", spawn.devices));
+                spawn.mounts.extend(desktop_mounts(true)?);
+                let mut p = broker
+                    .spawn(spawn)
+                    .with_context(|| format!("starting {}", probe.display()))?;
+                let status = p.child.wait()?;
+                let text = std::fs::read_to_string(r.log("gpu-probe"))?;
+                let (node, renderer) = node::parse_display_line(&text)
+                    .filter(|_| status.success())
+                    .with_context(|| {
+                        format!(
+                            "{} --display-node exited {status}:\n{}",
+                            probe.display(),
+                            text.trim()
+                        )
+                    })?;
+                let modifiers = node::parse_modifiers_lines(&text);
+                display_renderer = Some(renderer.clone());
+                node.map(|n| (n, renderer.clone(), modifiers))
+                    .ok_or(format!("renderer {renderer}"))
+            }
+        };
+        planned = Some(match display_node {
+            Ok((n, renderer, modifiers)) => (n, NodeSource::Display, modifiers, renderer),
+            Err(why) => {
+                // gralloc's own trial (atl_gralloc_service Backend::start), in the probe, with the grant the trial needs: every GPU
+                let mut spawn =
+                    system_spawn("gpu-trial", probe, vec!["--trial-node".into()], false, None)?;
+                spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+                spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
+                let mut p = broker
+                    .spawn(spawn)
+                    .with_context(|| format!("starting {}", probe.display()))?;
+                let status = p.child.wait()?;
+                let text = std::fs::read_to_string(r.log("gpu-trial"))?;
+                let n = node::parse_trial_line(&text)
+                    .filter(|_| status.success())
+                    .with_context(|| {
+                        format!(
+                            "{} --trial-node exited {status}:\n{}",
+                            probe.display(),
+                            text.trim()
+                        )
+                    })?;
+                (n, NodeSource::Trial, vec![], why)
+            }
+        });
+    }
+    Ok((planned, display_renderer))
+}
+
+/// The run's GPU's Vulkan drivers (node::VkIcds) with the probe that named them: AOSP's device has one Vulkan driver, its GPU's; every manifest is tried in its own child, so an ICD that aborts without its GPU is excluded and named.
+fn probe_vk_icds(
+    a: &Args,
+    r: &Root,
+    broker: &Broker,
+    system_spawn: &SystemSpawn<'_>,
+    gpu: Option<(String, NodeSource)>,
+) -> Result<Option<(PathBuf, node::VkIcds)>> {
+    match (gpu, &a.vk_probe) {
+        (None, _) => Ok(None),
+        (Some(_), None) => bail!("--gralloc needs --vk-probe (atl-vulkan-driver-probe)"),
+        (Some((n, source)), Some(probe)) => {
+            let mut spawn = system_spawn(
+                "vk-icds",
+                probe,
+                vec![
+                    "--icds".into(),
+                    "--node".into(),
+                    n.into(),
+                    "--node-source".into(),
+                    source.name().into(),
+                ],
+                false,
+                None,
+            )?;
+            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+            spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
+            let mut p = broker
+                .spawn(spawn)
+                .with_context(|| format!("starting {}", probe.display()))?;
+            let status = p.child.wait()?;
+            let text = std::fs::read_to_string(r.log("vk-icds"))?;
+            let icds = node::parse_vk_icds_line(&text)
+                .filter(|_| status.success())
+                .with_context(|| {
+                    format!(
+                        "{} --icds exited {status}:\n{}",
+                        probe.display(),
+                        text.trim()
+                    )
+                })?;
+            Ok(Some((probe.clone(), icds)))
+        }
+    }
+}
+
+/// The render path of the run's GPU and what its GL reports: adds the path's device nodes to `app_devices`, the GLES features and version to `host_features` and `defaults`; returns the path's app environment and whether
+/// the apps' GPUs import a gralloc buffer (node::IMPORT_LINE).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one probe: what it reads and the three lists it adds to"
+)]
+fn probe_render_path(
+    a: &Args,
+    r: &Root,
+    broker: &Broker,
+    system_spawn: &SystemSpawn<'_>,
+    planned: Option<&Planned>,
+    udmabuf: &std::result::Result<(), String>,
+    app_devices: &mut Vec<PathBuf>,
+    host_features: &mut Vec<(&str, i32)>,
+    defaults: &mut Vec<Property>,
+) -> Result<RenderPath> {
+    let mut app_env = Vec::new();
+    // whether the apps' GPUs import a gralloc buffer, as the probe of the path that runs reports it (node::IMPORT_LINE): gralloc's allocator tier
+    let mut imports = None;
+    if let (Some((n, ..)), Some(probe)) = (planned, &a.gpu_probe) {
+        let probe_renderer = |name: &str,
+                              devices: Vec<PathBuf>,
+                              env: Vec<(OsString, OsString)>|
+         -> Result<
+            std::result::Result<(atl_gralloc::node::Renderer, Option<node::Imports>), String>,
+        > {
+            let mut spawn = system_spawn(
+                name,
+                probe,
+                vec!["--renderer".into(), "--render".into(), n.into()],
+                false,
+                None,
+            )?;
+            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+            spawn.devices = devices;
+            if udmabuf.is_ok() {
+                spawn.devices.push(PathBuf::from(UDMABUF_DEVICE));
+            }
+            // as arguments, not the probe's environment: it allocates its import buffer before setting them, as the allocator (without them) does
+            for (k, v) in env {
+                let mut kv = k;
+                kv.push("=");
+                kv.push(v);
+                spawn.args.push("--render-env".into());
+                spawn.args.push(kv);
+            }
+            spawn.mounts.extend(desktop_mounts(a.ui.is_some())?);
+            let mut p = broker
+                .spawn(spawn)
+                .with_context(|| format!("starting {}", probe.display()))?;
+            let status = p.child.wait()?;
+            let text = std::fs::read_to_string(r.log(name))?;
+            Ok(atl_gralloc::node::parse_renderer_line(&text)
+                .filter(|_| status.success())
+                .map(|rend| (rend, node::parse_import_lines(&text)))
+                .ok_or_else(|| format!("probe exited {status}: {}", text.trim())))
+        };
+        let candidates = gpu::render_paths();
+        // probed even without candidates: its GL_VERSION is what the apps get on the baseline (ro.opengles.version)
+        let baseline = probe_renderer("gpu-render-baseline", app_devices.clone(), vec![])?;
+        let chosen = if candidates.is_empty() {
+            Err("no kernel render path offered".to_owned())
+        } else {
+            let mut chosen = Err(format!("baseline {baseline:?}"));
+            for path in candidates {
+                let mut devices = app_devices.clone();
+                if !a.break_render_path {
+                    devices.extend(path.nodes.iter().map(PathBuf::from));
+                }
+                let env: Vec<(OsString, OsString)> = path
+                    .env
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), (*v).into()))
+                    .collect();
+                let name = format!("gpu-render-{}", path.module);
+                match (probe_renderer(&name, devices, env.clone())?, &baseline) {
+                    (Ok(rend), Ok(base)) if rend.0.renderer != base.0.renderer => {
+                        chosen = Ok((path, rend, env));
+                        break;
+                    }
+                    (Ok(rend), _) => {
+                        chosen = Err(format!(
+                            "{}: renders on the baseline's {}",
+                            path.module, rend.0.renderer
+                        ))
+                    }
+                    (Err(e), _) => chosen = Err(format!("{}: {e}", path.module)),
+                }
+            }
+            chosen
+        };
+        // what the GL of the path that runs reports; None when no probe answered
+        let ran = match chosen {
+            Ok((path, (rend, imp), env)) => {
+                log(format_args!(
+                    "gpu-render: path {} (renderer {}, {})",
+                    path.module, rend.renderer, rend.version
+                ));
+                app_devices.extend(path.nodes.iter().map(PathBuf::from));
+                app_env = env;
+                imports = imp;
+                Some(rend)
+            }
+            Err(why) => {
+                log(format_args!("gpu-render: path baseline ({why})"));
+                baseline.ok().map(|(rend, imp)| {
+                    imports = imp;
+                    rend
+                })
+            }
+        };
+        // the extension pack (a device with it declares the feature, CDD 7.1.4.1, as its vendor permission file does) and the GLES version of the path that runs (the vendor build.prop's, on Android); unset when no probe answered or the string is not GLES's; both via device_gl
+        let advertised = ran.as_ref().map(|r| (r, device_gl(&r.version, r.aep)));
+        match advertised {
+            Some((r, (aep, gles))) => {
+                if aep {
+                    host_features.push(FEATURE_OPENGLES_AEP);
+                }
+                match gles {
+                    Some(prop) => {
+                        log(format_args!(
+                            "gles: {}={} ({}) renderer {:?} node {n}",
+                            prop.0, prop.1, r.version, r.renderer
+                        ));
+                        defaults.push(prop);
+                    }
+                    None => log(format_args!(
+                        "gles: unset (GL_VERSION {:?} not GLES)",
+                        r.version
+                    )),
+                }
+            }
+            None => log(format_args!("gles: unset (no renderer probed)")),
+        }
+        // the apps draw on a CPU rasterizer while the host has a real GPU render node: the run is slow for a reason the node choice can fix (a trial that landed on a node with no EGL device); `error:` lines are what the log tools count
+        if let Some(r) = &ran
+            && node::is_software_renderer(&r.renderer)
+            && let Some(gpu) =
+                node::real_render_node(Path::new("/dev/dri"), Path::new(node::SYS_DRM))
+        {
+            log(format_args!(
+                "error: gles: the apps render on software renderer {:?} (node {n}) while {} is a real GPU render node",
+                r.renderer,
+                gpu.display()
+            ));
+        }
+    }
+    Ok((app_env, imports))
+}
+
+/// What the start's probes and the zygote boot give the rest of [`run`].
+struct Booted {
+    sm: Process,
+    sm_log: std::thread::JoinHandle<()>,
+    daemons: Vec<(&'static str, Process)>,
+    zygote: Zygote,
+    zygote_ended: std::os::fd::OwnedFd,
+    gralloc: Option<Process>,
+    cpuinfo: BTreeMap<String, PathBuf>,
+    view: Vec<Mount>,
+    app_devices: Vec<PathBuf>,
+    app_env: Vec<(OsString, OsString)>,
+    wayland: Option<Wayland>,
+    pipewire: Option<PipeWire>,
+    hw: atl_services_types::hw_timeouts::HwTimeouts,
+    desktop_input: compositor_registry::DesktopInput,
+    system_area: PathBuf,
+    data_packages: Vec<String>,
+}
+
+/// Starts gralloc on node `n` with allocator tier `want` (node::choose_allocator_tier); the udmabuf device is bound only for a udmabuf tier. On the main thread only: the sandbox dies with the thread that started it (atl-specialize pdeathsig), and gralloc lives as long as the run.
+fn start_gralloc(
+    broker: &Broker,
+    system_spawn: &SystemSpawn<'_>,
+    program: &Path,
+    n: &str,
+    modifiers: &[(u32, Vec<u64>)],
+    want: AllocatorTier,
+) -> Result<Process> {
+    let mut spawn = system_spawn(
+        "gralloc",
+        program,
+        vec![
+            "--drm-node".into(),
+            n.into(),
+            "--allocator-tier".into(),
+            want.name().into(),
+        ],
+        false,
+        None,
+    )?;
+    spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+    for (fourcc, mods) in modifiers {
+        let arg = node::modifier_arg(*fourcc, mods);
+        // own prefix: `gpu:` is the one node line the run-apk gate reads
+        log(format_args!("gpu-modifiers: {arg} (probe)"));
+        // which modifier tier GPU-only buffers of this fourcc take: explicit, implicit (node::with_implicit) or none (refused)
+        log(format_args!(
+            "modifier tier {} {}",
+            node::fourcc_name(*fourcc),
+            node::modifier_tier_name(mods)
+        ));
+        spawn.args.push("--modifiers".into());
+        spawn.args.push(arg.into());
+    }
+    spawn.devices = gpu::device_class(Path::new(n)).context("gralloc's device nodes")?;
+    if want != AllocatorTier::Gbm {
+        spawn.devices.push(PathBuf::from(UDMABUF_DEVICE));
+    }
+    broker
+        .spawn(spawn)
+        .context("starting atl-gralloc-allocator")
+}
+
+/// The host's WebView capability: the web engine module loads in a process with the apps' library path (PROBE_WEB_ENGINE). Logs why not.
+fn probe_web_engine(r: &Root, broker: &Broker, system_spawn: &SystemSpawn<'_>) -> Result<bool> {
+    let name = "webview-probe";
+    let exe = std::env::current_exe().context("atld's own path")?;
+    let spawn = system_spawn(name, &exe, vec![PROBE_WEB_ENGINE.into()], false, None)?;
+    let mut p = broker
+        .spawn(spawn)
+        .with_context(|| format!("starting {name}"))?;
+    let status = p.child.wait()?;
+    if !status.success() {
+        let text = std::fs::read_to_string(r.log(name))?;
+        log(format_args!(
+            "webview: no engine ({status}: {})",
+            text.trim()
+        ));
+    }
+    Ok(status.success())
+}
 
 fn run(a: &Args) -> Result<ExitCode> {
     let started_ms = wall_ms();
@@ -3890,7 +4307,6 @@ fn run(a: &Args) -> Result<ExitCode> {
         )
     })?;
     let boot = system_layout(a, &r, &placed)?;
-    let fonts = font_layout(a, &r)?;
     vintf_layout(a, &r)?;
     let run_boot = a
         .run_boot_jars
@@ -4024,229 +4440,6 @@ fn run(a: &Args) -> Result<ExitCode> {
             stderr,
         })
     };
-    let mut sm_spawn = system_spawn("servicemanager", &a.servicemanager, vec![], true, None)?;
-    sm_spawn.context = atl_sepolicy::domains::SERVICEMANAGER.to_owned();
-    let sm_log = kernel_log_to_log(&mut sm_spawn, &r.log("servicemanager"))?;
-    // the first registration with binderd: a binderd that ended at its own start (a refused Landlock layer, a failed setup step, a seccomp kill) shows here, and its end names the cause
-    let mut sm = broker
-        .spawn(sm_spawn)
-        .map_err(|e| startup_error(e, &mut binderd, Duration::from_millis(a.stop_grace_ms)))
-        .context("starting servicemanager")?;
-    log(format_args!("servicemanager: host pid {}", sm.host_pid));
-    // the daemons servicemanager's clients reach, in init's order: the HALs (hal / early_hal classes), then keystore2 (class main); each logs through its own logdw socket
-    let mut daemons = Vec::new();
-    let sockets = r.root.join("logdw");
-    std::fs::create_dir_all(&sockets)?;
-    let limits = log_limits(a);
-    // the health HAL (its .rc: `user system`), the battery services' source: the host's power-supply sysfs read-only, nothing else of /sys (atl_broker::power_supply_sysfs)
-    if let Some(health) = &a.health {
-        let mut hal = system_spawn("health", health, vec![], false, None)?;
-        hal.context = atl_sepolicy::domains::HEALTH.to_owned();
-        logdw_to_log(
-            &mut hal.mounts,
-            &sockets.join("health"),
-            "health",
-            &r.log("health"),
-            limits,
-        )?;
-        let (mounts, links) =
-            atl_broker::power_supply_sysfs().context("the host's power-supply sysfs")?;
-        hal.mounts.extend(mounts);
-        hal.links.extend(links);
-        daemons.push((
-            "health",
-            broker.spawn(hal).context("starting the health HAL")?,
-        ));
-    }
-    // the KeyMint HAL, then keystore2 on it (init's order: early_hal before keystore2's class main); keystore2 alone holds its database dir
-    if let (Some(keystore2), Some(keymint)) = (&a.keystore2, &a.keymint) {
-        let mut hal = system_spawn("keymint", keymint, vec![], false, None)?;
-        hal.uid = AID_NOBODY;
-        hal.context = atl_sepolicy::domains::KEYMINT.to_owned();
-        logdw_to_log(
-            &mut hal.mounts,
-            &sockets.join("keymint"),
-            "keymint",
-            &r.log("keymint"),
-            limits,
-        )?;
-        daemons.push((
-            "keymint",
-            broker.spawn(hal).context("starting the KeyMint HAL")?,
-        ));
-        let db = atl_android_paths::keystore_db_host(&r.data_root);
-        std::fs::create_dir_all(&db)?;
-        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o700))?;
-        let mut ks = system_spawn(
-            "keystore2",
-            keystore2,
-            vec![KEYSTORE_DB.into()],
-            false,
-            None,
-        )?;
-        ks.uid = AID_KEYSTORE;
-        ks.context = atl_sepolicy::domains::KEYSTORE.to_owned();
-        logdw_to_log(
-            &mut ks.mounts,
-            &sockets.join("keystore2"),
-            "keystore2",
-            &r.log("keystore2"),
-            limits,
-        )?;
-        ks.mounts.push(Mount {
-            host: db,
-            at: KEYSTORE_DB.into(),
-            writable: true,
-        });
-        // the caller checks read the service access table (patches/aosp/system/security 0001, cfg atl_no_selinux): the compiled policy's keystore2 rows
-        ks.mounts.push(Mount {
-            host: placed_file(&a.files, atl_android_paths::SERVICE_ACCESS)?.to_owned(),
-            at: atl_android_paths::SERVICE_ACCESS.into(),
-            writable: false,
-        });
-        daemons.push(("keystore2", broker.spawn(ks).context("starting keystore2")?));
-    }
-    for (name, p) in &daemons {
-        log(format_args!("{name}: host pid {}", p.host_pid));
-    }
-    // the guest cpuinfo before any app can start: the probe under the installed engine, with /system as apps see it
-    let mut cpuinfo = BTreeMap::new();
-    if let Some(probe) = &a.cpuinfo_probe {
-        for isa in staged_engines(&a.abis, &placed) {
-            let name = format!("cpuinfo-probe-{isa}");
-            let cached = r.root.join(format!("cpuinfo.{isa}"));
-            let mut spawn = system_spawn(&name, probe, vec![isa.clone().into()], false, None)?;
-            spawn.mounts.push(Mount {
-                host: r.system(),
-                at: SYSTEM.into(),
-                writable: false,
-            });
-            spawn.stdout = std::fs::File::create(&cached)?.into();
-            let status = broker
-                .spawn(spawn)
-                .with_context(|| format!("starting {}", probe.display()))?
-                .child
-                .wait()?;
-            let len = std::fs::metadata(&cached)?.len();
-            ensure!(
-                status.success() && len > 0,
-                "{} {isa} exited {status} after {len} bytes:\n{}",
-                probe.display(),
-                std::fs::read_to_string(r.log(&name))?.trim()
-            );
-            log(format_args!("cpuinfo-probe: {isa} {len} bytes"));
-            cpuinfo.insert(isa, cached);
-        }
-    }
-    // the run's GPU node before gralloc starts (gralloc starts below the render-path probe, before any app can: a --launch request may come with the services' first breath): the display's node, else gralloc's trial run in the probe
-    // (node, how chosen, the display's modifier lists, the display probe's renderer or why it named no node)
-    type Planned = (String, NodeSource, Vec<(u32, Vec<u64>)>, String);
-    let mut planned: Option<Planned> = None;
-    // the display probe's GL renderer (None: no display probe ran); the apps' GTK renderer follows it (gsk_tier)
-    let mut display_renderer: Option<String> = None;
-    if a.gralloc.is_some() {
-        let Some(probe) = &a.gpu_probe else {
-            bail!("--gralloc needs --gpu-probe (atl-egl-probe)");
-        };
-        let display_node = match (&a.ui, &a.gpu_probe) {
-            (None, _) => Err("headless run".to_owned()),
-            (Some(_), None) => bail!("--gralloc with --ui needs --gpu-probe (atl-egl-probe)"),
-            (Some(_), Some(probe)) => {
-                let mut spawn = system_spawn(
-                    "gpu-probe",
-                    probe,
-                    vec!["--display-node".into()],
-                    false,
-                    None,
-                )?;
-                spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-                // every GPU's class: the probe asks which one the display picks, and NVIDIA's EGL opens its nodes even to decline
-                spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
-                log(format_args!("gpu-probe: devices {:?}", spawn.devices));
-                spawn.mounts.extend(desktop_mounts(true)?);
-                let mut p = broker
-                    .spawn(spawn)
-                    .with_context(|| format!("starting {}", probe.display()))?;
-                let status = p.child.wait()?;
-                let text = std::fs::read_to_string(r.log("gpu-probe"))?;
-                let (node, renderer) = node::parse_display_line(&text)
-                    .filter(|_| status.success())
-                    .with_context(|| {
-                        format!(
-                            "{} --display-node exited {status}:\n{}",
-                            probe.display(),
-                            text.trim()
-                        )
-                    })?;
-                let modifiers = node::parse_modifiers_lines(&text);
-                display_renderer = Some(renderer.clone());
-                node.map(|n| (n, renderer.clone(), modifiers))
-                    .ok_or(format!("renderer {renderer}"))
-            }
-        };
-        planned = Some(match display_node {
-            Ok((n, renderer, modifiers)) => (n, NodeSource::Display, modifiers, renderer),
-            Err(why) => {
-                // gralloc's own trial (atl_gralloc_service Backend::start), in the probe, with the grant the trial needs: every GPU
-                let mut spawn =
-                    system_spawn("gpu-trial", probe, vec!["--trial-node".into()], false, None)?;
-                spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-                spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
-                let mut p = broker
-                    .spawn(spawn)
-                    .with_context(|| format!("starting {}", probe.display()))?;
-                let status = p.child.wait()?;
-                let text = std::fs::read_to_string(r.log("gpu-trial"))?;
-                let n = node::parse_trial_line(&text)
-                    .filter(|_| status.success())
-                    .with_context(|| {
-                        format!(
-                            "{} --trial-node exited {status}:\n{}",
-                            probe.display(),
-                            text.trim()
-                        )
-                    })?;
-                (n, NodeSource::Trial, vec![], why)
-            }
-        });
-    }
-    // the run's GPU's Vulkan drivers (node::VkIcds): AOSP's device has one Vulkan driver, its GPU's; every manifest is tried in its own child, so an ICD that aborts without its GPU is excluded and named
-    let vk_icds = match (&planned, &a.vk_probe) {
-        (None, _) => None,
-        (Some(_), None) => bail!("--gralloc needs --vk-probe (atl-vulkan-driver-probe)"),
-        (Some((n, source, ..)), Some(probe)) => {
-            let mut spawn = system_spawn(
-                "vk-icds",
-                probe,
-                vec![
-                    "--icds".into(),
-                    "--node".into(),
-                    n.into(),
-                    "--node-source".into(),
-                    source.name().into(),
-                ],
-                false,
-                None,
-            )?;
-            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-            spawn.devices = gpu::all_device_classes().context("the GPUs' device nodes")?;
-            let mut p = broker
-                .spawn(spawn)
-                .with_context(|| format!("starting {}", probe.display()))?;
-            let status = p.child.wait()?;
-            let text = std::fs::read_to_string(r.log("vk-icds"))?;
-            let icds = node::parse_vk_icds_line(&text)
-                .filter(|_| status.success())
-                .with_context(|| {
-                    format!(
-                        "{} --icds exited {status}:\n{}",
-                        probe.display(),
-                        text.trim()
-                    )
-                })?;
-            Some((probe.clone(), icds))
-        }
-    };
     let (control_ours, control_theirs) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -4297,457 +4490,450 @@ fn run(a: &Args) -> Result<ExitCode> {
     if let Some(name) = &device_name {
         defaults.push(atl_property_service::persist_device_name(name));
     }
-    // the run's GPU's device class (gpu::device_class), as AOSP grants an app gpu_device per device (system/sepolicy private/app.te:393): the host EGL driver renders into, and imports, the gralloc dmabufs through them;
-    // without them it falls back to the software device, which cannot import a window's buffers. No gralloc: no chosen GPU, every GPU's class.
-    // + the DMABUF system heap on the heap tier only (narrowest grant): Codec2 allocates linear blocks from it in the app process
-    let mut app_devices = match &planned {
-        Some((n, ..)) => gpu::device_class(Path::new(n)),
-        None => gpu::all_device_classes(),
-    }
-    .context("the apps' device nodes")?;
-    if tier == LinearTier::DmaBufHeap {
-        app_devices.push(PathBuf::from(atl_property_service::DMA_HEAP_SYSTEM));
-    }
-    // the render path: baseline (Mesa's default on the run's GPU) unless a kernel-offered candidate initialises and renders on something else (gpu::RENDER_PATHS); one `gpu-render: path` line records which ran
-    let mut app_env = Vec::new();
-    // the system features this host gives the apps (HOST_FEATURES_FILE): what the probes find and the desktop adaptations make true
-    let mut host_features: Vec<(&str, i32)> = Vec::new();
-    if a.ui.is_some() && a.mouse_touch {
-        // the left button is one finger on SOURCE_TOUCHSCREEN: a single-touch screen, as AOSP's android.hardware.touchscreen.xml declares it (no multitouch: one pointer)
-        host_features.extend(FEATURES_TOUCHSCREEN);
-    }
-    if a.network_as_wifi {
-        host_features.push(FEATURE_WIFI);
-    }
-    host_features.extend(accelerometer_feature(accelerometer));
-    // whether the apps' GPUs import a gralloc buffer, as the probe of the path that runs reports it (node::IMPORT_LINE): gralloc's allocator tier
-    let mut imports = None;
-    if let (Some((n, ..)), Some(probe)) = (&planned, &a.gpu_probe) {
-        let probe_renderer = |name: &str,
-                              devices: Vec<PathBuf>,
-                              env: Vec<(OsString, OsString)>|
-         -> Result<
-            std::result::Result<(atl_gralloc::node::Renderer, Option<node::Imports>), String>,
-        > {
-            let mut spawn = system_spawn(
-                name,
-                probe,
-                vec!["--renderer".into(), "--render".into(), n.into()],
+    // the start probes that do not wait for each other run beside each other; the zygote starts once its inputs are joined, gralloc and the web engine probe beside its boot
+    let system_spawn: &SystemSpawn<'_> = &system_spawn;
+    let booted = std::thread::scope(|scope| -> Result<_> {
+        let (r, broker, placed) = (&r, &broker, &placed);
+        let fonts = scope.spawn(move || font_layout(a, r));
+        let ads =
+            match a.block_ads {
+                atl::BlockAds::Off => None,
+                atl::BlockAds::On => Some(scope.spawn(move || {
+                    ad_block::AdBlock::start(r.root.join("block-ads"), &r.cache_root)
+                })),
+            };
+        let mut sm_spawn = system_spawn("servicemanager", &a.servicemanager, vec![], true, None)?;
+        sm_spawn.context = atl_sepolicy::domains::SERVICEMANAGER.to_owned();
+        let sm_log = kernel_log_to_log(&mut sm_spawn, &r.log("servicemanager"))?;
+        // the first registration with binderd: a binderd that ended at its own start (a refused Landlock layer, a failed setup step, a seccomp kill) shows here, and its end names the cause
+        let sm = broker
+            .spawn(sm_spawn)
+            .map_err(|e| startup_error(e, &mut binderd, Duration::from_millis(a.stop_grace_ms)))
+            .context("starting servicemanager")?;
+        log(format_args!("servicemanager: host pid {}", sm.host_pid));
+        // the daemons servicemanager's clients reach, in init's order: the HALs (hal / early_hal classes), then keystore2 (class main); each logs through its own logdw socket
+        let mut daemons = Vec::new();
+        let sockets = r.root.join("logdw");
+        std::fs::create_dir_all(&sockets)?;
+        let limits = log_limits(a);
+        // the health HAL (its .rc: `user system`), the battery services' source: the host's power-supply sysfs read-only, nothing else of /sys (atl_broker::power_supply_sysfs)
+        if let Some(health) = &a.health {
+            let mut hal = system_spawn("health", health, vec![], false, None)?;
+            hal.context = atl_sepolicy::domains::HEALTH.to_owned();
+            logdw_to_log(
+                &mut hal.mounts,
+                &sockets.join("health"),
+                "health",
+                &r.log("health"),
+                limits,
+            )?;
+            let (mounts, links) =
+                atl_broker::power_supply_sysfs().context("the host's power-supply sysfs")?;
+            hal.mounts.extend(mounts);
+            hal.links.extend(links);
+            daemons.push((
+                "health",
+                broker.spawn(hal).context("starting the health HAL")?,
+            ));
+        }
+        // the KeyMint HAL, then keystore2 on it (init's order: early_hal before keystore2's class main); keystore2 alone holds its database dir
+        if let (Some(keystore2), Some(keymint)) = (&a.keystore2, &a.keymint) {
+            let mut hal = system_spawn("keymint", keymint, vec![], false, None)?;
+            hal.uid = AID_NOBODY;
+            hal.context = atl_sepolicy::domains::KEYMINT.to_owned();
+            logdw_to_log(
+                &mut hal.mounts,
+                &sockets.join("keymint"),
+                "keymint",
+                &r.log("keymint"),
+                limits,
+            )?;
+            daemons.push((
+                "keymint",
+                broker.spawn(hal).context("starting the KeyMint HAL")?,
+            ));
+            let db = atl_android_paths::keystore_db_host(&r.data_root);
+            std::fs::create_dir_all(&db)?;
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o700))?;
+            let mut ks = system_spawn(
+                "keystore2",
+                keystore2,
+                vec![KEYSTORE_DB.into()],
                 false,
                 None,
             )?;
-            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-            spawn.devices = devices;
-            // as arguments, not the probe's environment: it allocates its import buffer before setting them, as the allocator (without them) does
-            for (k, v) in env {
-                let mut kv = k;
-                kv.push("=");
-                kv.push(v);
-                spawn.args.push("--render-env".into());
-                spawn.args.push(kv);
-            }
-            spawn.mounts.extend(desktop_mounts(a.ui.is_some())?);
-            let mut p = broker
-                .spawn(spawn)
-                .with_context(|| format!("starting {}", probe.display()))?;
-            let status = p.child.wait()?;
-            let text = std::fs::read_to_string(r.log(name))?;
-            Ok(atl_gralloc::node::parse_renderer_line(&text)
-                .filter(|_| status.success())
-                .map(|rend| (rend, node::parse_import_lines(&text)))
-                .ok_or_else(|| format!("probe exited {status}: {}", text.trim())))
+            ks.uid = AID_KEYSTORE;
+            ks.context = atl_sepolicy::domains::KEYSTORE.to_owned();
+            logdw_to_log(
+                &mut ks.mounts,
+                &sockets.join("keystore2"),
+                "keystore2",
+                &r.log("keystore2"),
+                limits,
+            )?;
+            ks.mounts.push(Mount {
+                host: db,
+                at: KEYSTORE_DB.into(),
+                writable: true,
+            });
+            // the caller checks read the service access table (patches/aosp/system/security 0001, cfg atl_no_selinux): the compiled policy's keystore2 rows
+            ks.mounts.push(Mount {
+                host: placed_file(&a.files, atl_android_paths::SERVICE_ACCESS)?.to_owned(),
+                at: atl_android_paths::SERVICE_ACCESS.into(),
+                writable: false,
+            });
+            daemons.push(("keystore2", broker.spawn(ks).context("starting keystore2")?));
+        }
+        for (name, p) in &daemons {
+            log(format_args!("{name}: host pid {}", p.host_pid));
+        }
+        // the guest cpuinfo before any app can start: the probe under the installed engine, with /system as apps see it
+        let cpuinfo = scope.spawn(move || probe_cpuinfo(a, r, broker, system_spawn, placed));
+        // the run's GPU node before gralloc and the zygote: the display's node, else gralloc's trial run in the probe
+        let (planned, display_renderer) = probe_gpu_node(a, r, broker, system_spawn)?;
+        let gpu: Option<(String, NodeSource)> =
+            planned.as_ref().map(|(n, source, ..)| (n.clone(), *source));
+        let vk_icds = {
+            let gpu = gpu.clone();
+            scope.spawn(move || probe_vk_icds(a, r, broker, system_spawn, gpu))
         };
-        let candidates = gpu::render_paths();
-        // probed even without candidates: its GL_VERSION is what the apps get on the baseline (ro.opengles.version)
-        let baseline = probe_renderer("gpu-render-baseline", app_devices.clone(), vec![])?;
-        let chosen = if candidates.is_empty() {
-            Err("no kernel render path offered".to_owned())
-        } else {
-            let mut chosen = Err(format!("baseline {baseline:?}"));
-            for path in candidates {
-                let mut devices = app_devices.clone();
-                if !a.break_render_path {
-                    devices.extend(path.nodes.iter().map(PathBuf::from));
-                }
-                let env: Vec<(OsString, OsString)> = path
-                    .env
-                    .iter()
-                    .map(|(k, v)| ((*k).into(), (*v).into()))
-                    .collect();
-                let name = format!("gpu-render-{}", path.module);
-                match (probe_renderer(&name, devices, env.clone())?, &baseline) {
-                    (Ok(rend), Ok(base)) if rend.0.renderer != base.0.renderer => {
-                        chosen = Ok((path, rend, env));
-                        break;
-                    }
-                    (Ok(rend), _) => {
-                        chosen = Err(format!(
-                            "{}: renders on the baseline's {}",
-                            path.module, rend.0.renderer
-                        ))
-                    }
-                    (Err(e), _) => chosen = Err(format!("{}: {e}", path.module)),
-                }
-            }
-            chosen
-        };
-        // what the GL of the path that runs reports; None when no probe answered
-        let ran = match chosen {
-            Ok((path, (rend, imp), env)) => {
-                log(format_args!(
-                    "gpu-render: path {} (renderer {}, {})",
-                    path.module, rend.renderer, rend.version
-                ));
-                app_devices.extend(path.nodes.iter().map(PathBuf::from));
-                app_env = env;
-                imports = imp;
-                Some(rend)
-            }
-            Err(why) => {
-                log(format_args!("gpu-render: path baseline ({why})"));
-                baseline.ok().map(|(rend, imp)| {
-                    imports = imp;
-                    rend
-                })
-            }
-        };
-        // the extension pack (a device with it declares the feature, CDD 7.1.4.1, as its vendor permission file does) and the GLES version of the path that runs (the vendor build.prop's, on Android); unset when no probe answered or the string is not GLES's; both via device_gl
-        let advertised = ran.as_ref().map(|r| (r, device_gl(&r.version, r.aep)));
-        match advertised {
-            Some((r, (aep, gles))) => {
-                if aep {
-                    host_features.push(FEATURE_OPENGLES_AEP);
-                }
-                match gles {
-                    Some(prop) => {
-                        log(format_args!(
-                            "gles: {}={} ({}) renderer {:?} node {n}",
-                            prop.0, prop.1, r.version, r.renderer
-                        ));
-                        defaults.push(prop);
-                    }
-                    None => log(format_args!(
-                        "gles: unset (GL_VERSION {:?} not GLES)",
-                        r.version
-                    )),
-                }
-            }
-            None => log(format_args!("gles: unset (no renderer probed)")),
+        // the run's GPU's device class (gpu::device_class), as AOSP grants an app gpu_device per device (system/sepolicy private/app.te:393): the host EGL driver renders into, and imports, the gralloc dmabufs through them;
+        // without them it falls back to the software device, which cannot import a window's buffers. No gralloc: no chosen GPU, every GPU's class.
+        // + the DMABUF system heap on the heap tier only (narrowest grant): Codec2 allocates linear blocks from it in the app process
+        let mut app_devices = match &planned {
+            Some((n, ..)) => gpu::device_class(Path::new(n)),
+            None => gpu::all_device_classes(),
         }
-        // the apps draw on a CPU rasterizer while the host has a real GPU render node: the run is slow for a reason the node choice can fix (a trial that landed on a node with no EGL device); `error:` lines are what the log tools count
-        if let Some(r) = &ran
-            && node::is_software_renderer(&r.renderer)
-            && let Some(gpu) =
-                node::real_render_node(Path::new("/dev/dri"), Path::new(node::SYS_DRM))
-        {
-            log(format_args!(
-                "error: gles: the apps render on software renderer {:?} (node {n}) while {} is a real GPU render node",
-                r.renderer,
-                gpu.display()
-            ));
+        .context("the apps' device nodes")?;
+        if tier == LinearTier::DmaBufHeap {
+            app_devices.push(PathBuf::from(atl_property_service::DMA_HEAP_SYSTEM));
         }
-    }
-    // the apps' VK_DRIVER_FILES (after the render path: its env replaces app_env, its nodes join the grant the loader check runs in): the set's manifests, or for none an empty dir every app sees
-    // (the loader spec's folder form: no reliance on an empty value's meaning); the loader check in the apps' grant and environment before any app
-    let mut vk_mounts = Vec::new();
-    if let Some((probe, icds)) = &vk_icds {
-        let text = std::fs::read_to_string(r.log("vk-icds"))?;
-        for line in text.lines().filter(|l| l.starts_with("vk-icd: ")) {
-            log(format_args!("gpu-vulkan: {line}"));
+        // the render path: baseline (Mesa's default on the run's GPU) unless a kernel-offered candidate initialises and renders on something else (gpu::RENDER_PATHS); one `gpu-render: path` line records which ran
+        // the system features this host gives the apps (HOST_FEATURES_FILE): what the probes find and the desktop adaptations make true
+        let mut host_features: Vec<(&str, i32)> = Vec::new();
+        if a.ui.is_some() && a.mouse_touch {
+            // the left button is one finger on SOURCE_TOUCHSCREEN: a single-touch screen, as AOSP's android.hardware.touchscreen.xml declares it (no multitouch: one pointer)
+            host_features.extend(FEATURES_TOUCHSCREEN);
         }
-        let value: OsString = if icds.manifests.is_empty() {
-            let empty = r.root.join("vk-no-icd");
-            std::fs::create_dir_all(&empty)?;
-            ensure!(
-                std::fs::read_dir(&empty)?.next().is_none(),
-                "{} is not empty",
-                empty.display()
-            );
-            vk_mounts.push(ro_at_own_path(&empty));
-            empty.into()
-        } else {
-            icds.manifests.join(":").into()
-        };
-        let mut spawn = system_spawn(
-            "vk-loader",
-            probe,
-            vec![
-                "--loader-check".into(),
-                "--expect-devices".into(),
-                icds.devices.to_string().into(),
-            ],
-            false,
-            None,
-        )?;
-        spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-        spawn.devices = app_devices.clone();
-        spawn.mounts.extend(vk_mounts.iter().cloned());
-        spawn.env.extend(app_env.iter().cloned());
-        if !a.break_vk_driver_files {
-            spawn
-                .env
-                .push((node::VK_DRIVER_FILES.into(), value.clone()));
+        if a.network_as_wifi {
+            host_features.push(FEATURE_WIFI);
         }
-        let mut p = broker
-            .spawn(spawn)
-            .with_context(|| format!("starting {}", probe.display()))?;
-        let status = p.child.wait()?;
-        let text = std::fs::read_to_string(r.log("vk-loader"))?;
-        let verdict = text
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix(node::VK_LOADER_LINE))
-            .map(str::trim);
-        let names: Vec<String> = icds
-            .manifests
-            .iter()
-            .map(|m| {
-                Path::new(m)
-                    .file_name()
-                    .map_or_else(|| m.clone(), |f| f.to_string_lossy().into_owned())
-            })
-            .collect();
-        match verdict {
-            Some(v) if status.success() => log(format_args!(
-                "gpu-vulkan: icds [{}] tier {}; loader {v}",
-                names.join(", "),
-                icds.tier
-            )),
-            _ => bail!(
-                "gpu-vulkan: icds [{}] tier {}: the Vulkan loader check failed ({status}), apps would load drivers outside the run's set:\n{}",
-                names.join(", "),
-                icds.tier,
-                text.trim()
-            ),
-        }
-        app_env.push((node::VK_DRIVER_FILES.into(), value));
-    }
-    // gralloc on the planned node, with its allocator tier: udmabuf only where no GPU of an app process imports its buffer and /dev/udmabuf opens (node::choose_allocator_tier); the device is bound only then
-    let mut gralloc = None;
-    let mut gpu = None;
-    if let (Some(program), Some((n, source, modifiers, renderer))) = (&a.gralloc, planned) {
+        host_features.extend(accelerometer_feature(accelerometer));
+        // gralloc's udmabuf device: bound into the import probe when it opens, into gralloc only when its tier uses it
         let udmabuf = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(UDMABUF_DEVICE)
             .map(drop)
             .map_err(|e| format!("{UDMABUF_DEVICE}: {e}"));
-        let (want, why) = node::choose_allocator_tier(imports.as_ref(), udmabuf);
-        let mut spawn = system_spawn(
-            "gralloc",
-            program,
-            vec![
-                "--drm-node".into(),
-                (&n).into(),
-                "--allocator-tier".into(),
-                want.name().into(),
-            ],
-            false,
-            None,
+        let (mut app_env, imports) = probe_render_path(
+            a,
+            r,
+            broker,
+            system_spawn,
+            planned.as_ref(),
+            &udmabuf,
+            &mut app_devices,
+            &mut host_features,
+            &mut defaults,
         )?;
-        spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
-        for (fourcc, mods) in &modifiers {
-            let arg = node::modifier_arg(*fourcc, mods);
-            // own prefix: `gpu:` is the one node line the run-apk gate reads
-            log(format_args!("gpu-modifiers: {arg} (probe)"));
-            // which modifier tier GPU-only buffers of this fourcc take: explicit, implicit (node::with_implicit) or none (refused)
-            log(format_args!(
-                "modifier tier {} {}",
-                node::fourcc_name(*fourcc),
-                node::modifier_tier_name(mods)
-            ));
-            spawn.args.push("--modifiers".into());
-            spawn.args.push(arg.into());
+        let vk_icds = joined(vk_icds)?;
+        // the apps' VK_DRIVER_FILES (after the render path: its env replaces app_env, its nodes join the grant the loader check runs in): the set's manifests, or for none an empty dir every app sees
+        // (the loader spec's folder form: no reliance on an empty value's meaning); the loader check in the apps' grant and environment before any app
+        let mut vk_mounts = Vec::new();
+        if let Some((probe, icds)) = &vk_icds {
+            let text = std::fs::read_to_string(r.log("vk-icds"))?;
+            for line in text.lines().filter(|l| l.starts_with("vk-icd: ")) {
+                log(format_args!("gpu-vulkan: {line}"));
+            }
+            let value: OsString = if icds.manifests.is_empty() {
+                let empty = r.root.join("vk-no-icd");
+                std::fs::create_dir_all(&empty)?;
+                ensure!(
+                    std::fs::read_dir(&empty)?.next().is_none(),
+                    "{} is not empty",
+                    empty.display()
+                );
+                vk_mounts.push(ro_at_own_path(&empty));
+                empty.into()
+            } else {
+                icds.manifests.join(":").into()
+            };
+            let mut spawn = system_spawn(
+                "vk-loader",
+                probe,
+                vec![
+                    "--loader-check".into(),
+                    "--expect-devices".into(),
+                    icds.devices.to_string().into(),
+                ],
+                false,
+                None,
+            )?;
+            spawn.context = atl_sepolicy::domains::GRAPHICS_ALLOCATOR.to_owned();
+            spawn.devices = app_devices.clone();
+            spawn.mounts.extend(vk_mounts.iter().cloned());
+            spawn.env.extend(app_env.iter().cloned());
+            if !a.break_vk_driver_files {
+                spawn
+                    .env
+                    .push((node::VK_DRIVER_FILES.into(), value.clone()));
+            }
+            let mut p = broker
+                .spawn(spawn)
+                .with_context(|| format!("starting {}", probe.display()))?;
+            let status = p.child.wait()?;
+            let text = std::fs::read_to_string(r.log("vk-loader"))?;
+            let verdict = text
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix(node::VK_LOADER_LINE))
+                .map(str::trim);
+            let names: Vec<String> = icds
+                .manifests
+                .iter()
+                .map(|m| {
+                    Path::new(m)
+                        .file_name()
+                        .map_or_else(|| m.clone(), |f| f.to_string_lossy().into_owned())
+                })
+                .collect();
+            match verdict {
+                Some(v) if status.success() => log(format_args!(
+                    "gpu-vulkan: icds [{}] tier {}; loader {v}",
+                    names.join(", "),
+                    icds.tier
+                )),
+                _ => bail!(
+                    "gpu-vulkan: icds [{}] tier {}: the Vulkan loader check failed ({status}), apps would load drivers outside the run's set:\n{}",
+                    names.join(", "),
+                    icds.tier,
+                    text.trim()
+                ),
+            }
+            app_env.push((node::VK_DRIVER_FILES.into(), value));
         }
-        spawn.devices = gpu::device_class(Path::new(&n)).context("gralloc's device nodes")?;
-        if want == AllocatorTier::Udmabuf {
-            spawn.devices.push(PathBuf::from(UDMABUF_DEVICE));
-        }
-        let mut p = broker
-            .spawn(spawn)
-            .context("starting atl-gralloc-allocator")?;
-        wait_ready(
-            &mut p.child,
-            &r.log("gralloc"),
-            GRALLOC_READY_LINE,
-            "atl-gralloc-allocator",
-            READY,
-        )?;
-        let text = std::fs::read_to_string(r.log("gralloc"))?;
-        let allocated = gralloc_node(&text).context("gralloc's ready line names no node")?;
-        // the tier gralloc runs (a udmabuf request that does not allocate falls back to gbm and says why)
-        let (ran, fallback) =
-            node::parse_tier_line(&text).context("gralloc printed no allocator tier line")?;
-        let why = if ran == want {
-            why
-        } else {
-            format!("{why}; {fallback}")
+        // gralloc and the web engine probe run while the zygote boots; both are waited for before the services start
+        let gralloc = match (&a.gralloc, planned) {
+            (Some(program), Some((n, _, modifiers, renderer))) => {
+                let (want, why) = node::choose_allocator_tier(imports.as_ref(), udmabuf);
+                let process = start_gralloc(broker, system_spawn, program, &n, &modifiers, want)?;
+                Some((process, n, renderer, want, why))
+            }
+            _ => None,
         };
-        log(format_args!("{}", node::tier_line(ran, &why)));
-        log(format_args!("gralloc ready"));
-        gralloc = Some(p);
-        ensure!(
-            allocated == n,
-            "gralloc allocates on {allocated}, the probe chose {n}"
+        let webview = scope.spawn(move || probe_web_engine(r, broker, system_spawn));
+        // the desktop input adaptations (`--mouse-touch`, `--tilt-keys`): the apps' `ro.atl.desktop-input`, the services' `--desktop-input`
+        let desktop_input = compositor_registry::DesktopInput {
+            mouse_touch: a.mouse_touch,
+            esc_back: a.esc_back,
+            tilt,
+        };
+        // the run's area, one for every process started from here (AOSP: one property service): the defaults with what the probes above added (ActivityTaskManagerService reads ro.opengles.version),
+        // and the run's settings the app processes read: the input script (`--headless-pointer`), the UI mode, the desktop input, the GPU node and how it was chosen. The display is not here: the
+        // compositor asks the services (registry GET_DISPLAY), which own it. The processes started before the probes keep the first area.
+        defaults.extend(
+            a.headless_pointer
+                .iter()
+                .map(|s| (compositor_registry::POINTER_PROPERTY.to_owned(), s.clone()))
+                .chain(
+                    a.ui.iter()
+                        .map(|m| (compositor_registry::UI_PROPERTY.to_owned(), m.clone())),
+                )
+                .chain([(
+                    compositor_registry::DESKTOP_INPUT_PROPERTY.to_owned(),
+                    desktop_input.to_arg(),
+                )])
+                .chain([(
+                    compositor_registry::OVERLAY_PROPERTY.to_owned(),
+                    a.debug_overlay.to_string(),
+                )])
+                .chain(gpu.iter().flat_map(|(n, source): &(String, NodeSource)| {
+                    [
+                        (node::RENDER_NODE_PROPERTY.to_owned(), n.clone()),
+                        (
+                            node::NODE_SOURCE_PROPERTY.to_owned(),
+                            source.name().to_owned(),
+                        ),
+                    ]
+                })),
         );
-        match source {
-            NodeSource::Display => {
-                log(format_args!("gpu: node {n} (display, renderer {renderer})"));
+        let system_area = r.run_properties();
+        std::fs::write(&system_area, atl_property_service::area(&defaults)?)?;
+        // AOSP's ro.hw_timeout_multiplier (Build.java:1744): the services scale their timers by it; the host file's value, when set, is the one in `defaults`
+        let (hw, source) = host_props::hw_multiplier(&defaults, &host_vendor.props);
+        log(format_args!("hw timeouts: x{} {source}", hw.to_arg()));
+        if a.ui.is_some() {
+            let shown = display_renderer.as_deref().unwrap_or("not probed");
+            match gsk_tier(display_renderer.as_deref(), &a.app_env) {
+                GskTier::Explicit => {
+                    log(format_args!("gtk-renderer: {GSK_RENDERER} from --app-env"))
+                }
+                GskTier::Cairo => {
+                    app_env.push((GSK_RENDERER.into(), "cairo".into()));
+                    log(format_args!(
+                        "gtk-renderer: cairo (display renderer {shown} is a CPU rasterizer)"
+                    ));
+                }
+                GskTier::Default => log(format_args!(
+                    "gtk-renderer: GTK's choice (display renderer {shown})"
+                )),
             }
-            NodeSource::Trial => log(format_args!(
-                "gpu: display reports no node ({renderer}); allocator node {n} by trial"
-            )),
         }
-        gpu = Some((allocated, source));
-    }
-    // the host's WebView capability: the web engine module loads in a process with the apps' library path (PROBE_WEB_ENGINE)
-    {
-        let name = "webview-probe";
-        let exe = std::env::current_exe().context("atld's own path")?;
-        let spawn = system_spawn(name, &exe, vec![PROBE_WEB_ENGINE.into()], false, None)?;
-        let mut p = broker
-            .spawn(spawn)
-            .with_context(|| format!("starting {name}"))?;
-        let status = p.child.wait()?;
-        if status.success() {
-            host_features.push(FEATURE_WEBVIEW);
+        app_env.push(app_cache_home_env());
+        app_env.extend(a.app_env.iter().cloned());
+        log(format_args!("apps' devices {app_devices:?}"));
+        let fonts = joined(fonts)?;
+        let desktop_ro = if a.ui.is_some() {
+            font_mounts()?
         } else {
-            let text = std::fs::read_to_string(r.log(name))?;
-            log(format_args!(
-                "webview: no engine ({status}: {})",
-                text.trim()
-            ));
-        }
-    }
-    host_features_layout(&r, &host_features)?;
-    // the desktop input adaptations (`--mouse-touch`, `--tilt-keys`): the apps' `ro.atl.desktop-input`, the services' `--desktop-input`
-    let desktop_input = compositor_registry::DesktopInput {
-        mouse_touch: a.mouse_touch,
-        esc_back: a.esc_back,
-        tilt,
-    };
-    // the run's area, one for every process started from here (AOSP: one property service): the defaults with what the probes above added (ActivityTaskManagerService reads ro.opengles.version),
-    // and the run's settings the app processes read: the input script (`--headless-pointer`), the UI mode, the desktop input, the GPU node and how it was chosen. The display is not here: the
-    // compositor asks the services (registry GET_DISPLAY), which own it. The processes started before the probes keep the first area.
-    defaults.extend(
-        a.headless_pointer
-            .iter()
-            .map(|s| (compositor_registry::POINTER_PROPERTY.to_owned(), s.clone()))
-            .chain(
-                a.ui.iter()
-                    .map(|m| (compositor_registry::UI_PROPERTY.to_owned(), m.clone())),
-            )
-            .chain([(
-                compositor_registry::DESKTOP_INPUT_PROPERTY.to_owned(),
-                desktop_input.to_arg(),
-            )])
-            .chain([(
-                compositor_registry::OVERLAY_PROPERTY.to_owned(),
-                a.debug_overlay.to_string(),
-            )])
-            .chain(gpu.iter().flat_map(|(n, source): &(String, NodeSource)| {
-                [
-                    (node::RENDER_NODE_PROPERTY.to_owned(), n.clone()),
-                    (
-                        node::NODE_SOURCE_PROPERTY.to_owned(),
-                        source.name().to_owned(),
-                    ),
-                ]
-            })),
-    );
-    let system_area = r.run_properties();
-    std::fs::write(&system_area, atl_property_service::area(&defaults)?)?;
-    // AOSP's ro.hw_timeout_multiplier (Build.java:1744): the services scale their timers by it; the host file's value, when set, is the one in `defaults`
-    let (hw, source) = host_props::hw_multiplier(&defaults, &host_vendor.props);
-    log(format_args!("hw timeouts: x{} {source}", hw.to_arg()));
-    if a.ui.is_some() {
-        let shown = display_renderer.as_deref().unwrap_or("not probed");
-        match gsk_tier(display_renderer.as_deref(), &a.app_env) {
-            GskTier::Explicit => log(format_args!("gtk-renderer: {GSK_RENDERER} from --app-env")),
-            GskTier::Cairo => {
-                app_env.push((GSK_RENDERER.into(), "cairo".into()));
-                log(format_args!(
-                    "gtk-renderer: cairo (display renderer {shown} is a CPU rasterizer)"
-                ));
-            }
-            GskTier::Default => log(format_args!(
-                "gtk-renderer: GTK's choice (display renderer {shown})"
-            )),
-        }
-    }
-    app_env.push(app_cache_home_env());
-    app_env.extend(a.app_env.iter().cloned());
-    log(format_args!("apps' devices {app_devices:?}"));
-    let desktop_ro = if a.ui.is_some() {
-        font_mounts()?
-    } else {
-        vec![]
-    };
-    let wayland = a.ui.is_some().then(Wayland::probe).transpose()?;
-    let pipewire = PipeWire::probe();
-    let mut view = app_view(&r, &fonts, &shared_ro, &desktop_ro);
-    // the empty VK_DRIVER_FILES dir of a run whose GPU has no Vulkan driver
-    view.extend(vk_mounts);
-    match a.block_ads {
-        atl::BlockAds::Off => {
-            log(format_args!("block-ads: off"));
-        }
-        atl::BlockAds::On => {
-            if let Some(b) = ad_block::AdBlock::start(r.root.join("block-ads"), &r.cache_root)? {
-                view.extend(b.mounts());
+            vec![]
+        };
+        let wayland = a.ui.is_some().then(Wayland::probe).transpose()?;
+        let pipewire = PipeWire::probe();
+        let mut view = app_view(r, &fonts, &shared_ro, &desktop_ro);
+        // the empty VK_DRIVER_FILES dir of a run whose GPU has no Vulkan driver
+        view.extend(vk_mounts);
+        match ads {
+            None => log(format_args!("block-ads: off")),
+            Some(ads) => {
+                if let Some(b) = joined(ads)? {
+                    view.extend(b.mounts());
+                }
             }
         }
-    }
-    // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs and cache dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
-    let packages_dir = r.data_root.join("apps");
-    // read before the services start: their sessions add packages only after the boot scan
-    let data_packages = installed_code::data_packages(&r.data_root);
-    code_view::rebuild(&r.data_root, &data_packages)?;
-    let data_system = r.data().join("system");
-    let caches_dir = r.cache_root.join("apps");
-    for d in [&packages_dir, &caches_dir, &data_system] {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut sources: Vec<Mount> = [packages_dir, caches_dir, data_system]
-        .into_iter()
-        .map(|d| Mount {
-            host: d.clone(),
-            at: d,
-            writable: true,
+        // the host sources of the per-app binds, at their own paths in the zygote's view: the packages' dirs and cache dirs (writable), /data/system, the guest cpuinfo files, the sockets an app sees at the desktop's socket paths
+        let packages_dir = r.data_root.join("apps");
+        // read before the services start: their sessions add packages only after the boot scan
+        let data_packages = installed_code::data_packages(&r.data_root);
+        code_view::rebuild(&r.data_root, &data_packages)?;
+        let data_system = r.data().join("system");
+        let caches_dir = r.cache_root.join("apps");
+        for d in [&packages_dir, &caches_dir, &data_system] {
+            std::fs::create_dir_all(d)?;
+        }
+        let mut sources: Vec<Mount> = [packages_dir, caches_dir, data_system]
+            .into_iter()
+            .map(|d| Mount {
+                host: d.clone(),
+                at: d,
+                writable: true,
+            })
+            .collect();
+        sources.push(ro_at_own_path(&code_view::shown(&r.data_root)));
+        let cpuinfo = joined(cpuinfo)?;
+        sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
+        if let Some(w) = &wayland {
+            sources.push(ro_at_own_path(&w.socket));
+            sources.extend(w.contexts.as_ref().map(|c| ro_at_own_path(c.dir())));
+        }
+        if let Some(p) = &pipewire {
+            sources.push(ro_at_own_path(&p.socket));
+            sources.extend(p.manager.as_ref().map(|m| ro_at_own_path(m.dir())));
+        }
+        let zygote = start_zygote(
+            r,
+            broker,
+            &a.launcher,
+            ZygoteSetup {
+                app_view: &view,
+                boot: &boot,
+                abis: &a.abis,
+                devices: &app_devices,
+                sources,
+                // --app-env too: app processes are zygote forks, and a variable the loader reads at process start (LD_DEBUG, LD_PRELOAD) reaches them only through the zygote's own start
+                env: art_env(&a.art_root, &lib, &a.log_tags)
+                    .into_iter()
+                    .chain(a.app_env.iter().cloned())
+                    .collect(),
+                save_profiles: !a.break_profile_option,
+            },
+        )?;
+        let zygote_ended = rustix::process::pidfd_open(
+            rustix::process::Pid::from_raw(zygote.process.host_pid).context("the zygote's pid")?,
+            rustix::process::PidfdFlags::empty(),
+        )?;
+        let gralloc = match gralloc {
+            Some((mut p, n, renderer, want, why)) => {
+                wait_ready(
+                    &mut p.child,
+                    &r.log("gralloc"),
+                    GRALLOC_READY_LINE,
+                    "atl-gralloc-allocator",
+                    READY,
+                )?;
+                let text = std::fs::read_to_string(r.log("gralloc"))?;
+                let allocated =
+                    gralloc_node(&text).context("gralloc's ready line names no node")?;
+                // the tier gralloc runs (a udmabuf request that does not allocate falls back to gbm and says why)
+                let (ran, fallback) = node::parse_tier_line(&text)
+                    .context("gralloc printed no allocator tier line")?;
+                let why = if ran == want {
+                    why
+                } else {
+                    format!("{why}; {fallback}")
+                };
+                log(format_args!("{}", node::tier_line(ran, &why)));
+                log(format_args!("gralloc ready"));
+                ensure!(
+                    allocated == n,
+                    "gralloc allocates on {allocated}, the probe chose {n}"
+                );
+                match gpu.map(|(_, source)| source) {
+                    Some(NodeSource::Display) => {
+                        log(format_args!("gpu: node {n} (display, renderer {renderer})"));
+                    }
+                    Some(NodeSource::Trial) => log(format_args!(
+                        "gpu: display reports no node ({renderer}); allocator node {n} by trial"
+                    )),
+                    None => {}
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        // --break-no-join-webview: the features are written without the probe's result
+        if !a.break_no_join_webview && joined(webview)? {
+            host_features.push(FEATURE_WEBVIEW);
+        }
+        host_features_layout(r, &host_features)?;
+        Ok(Booted {
+            sm,
+            sm_log,
+            daemons,
+            zygote,
+            zygote_ended,
+            gralloc,
+            cpuinfo,
+            view,
+            app_devices,
+            app_env,
+            wayland,
+            pipewire,
+            hw,
+            desktop_input,
+            system_area,
+            data_packages,
         })
-        .collect();
-    sources.push(ro_at_own_path(&code_view::shown(&r.data_root)));
-    sources.extend(cpuinfo.values().map(|f| ro_at_own_path(f)));
-    if let Some(w) = &wayland {
-        sources.push(ro_at_own_path(&w.socket));
-        sources.extend(w.contexts.as_ref().map(|c| ro_at_own_path(c.dir())));
-    }
-    if let Some(p) = &pipewire {
-        sources.push(ro_at_own_path(&p.socket));
-        sources.extend(p.manager.as_ref().map(|m| ro_at_own_path(m.dir())));
-    }
-    let zygote = start_zygote(
-        &r,
-        &broker,
-        &a.launcher,
-        ZygoteSetup {
-            app_view: &view,
-            boot: &boot,
-            abis: &a.abis,
-            devices: &app_devices,
-            sources,
-            // --app-env too: app processes are zygote forks, and a variable the loader reads at process start (LD_DEBUG, LD_PRELOAD) reaches them only through the zygote's own start
-            env: art_env(&a.art_root, &lib, &a.log_tags)
-                .into_iter()
-                .chain(a.app_env.iter().cloned())
-                .collect(),
-            save_profiles: !a.break_profile_option,
-        },
-    )?;
-    let zygote_ended = rustix::process::pidfd_open(
-        rustix::process::Pid::from_raw(zygote.process.host_pid).context("the zygote's pid")?,
-        rustix::process::PidfdFlags::empty(),
-    )?;
+    })?;
+    let Booted {
+        mut sm,
+        sm_log,
+        mut daemons,
+        zygote,
+        zygote_ended,
+        mut gralloc,
+        cpuinfo,
+        view,
+        app_devices,
+        app_env,
+        wayland,
+        pipewire,
+        hw,
+        desktop_input,
+        system_area,
+        data_packages,
+    } = booted;
     // the desktop's colour scheme, read here (outside every sandbox: the session bus's settings portal) before the services start, so the first configuration is right; the control server below answers its changes
     let (night_arguments, night) = desktop_night(
         a.follow_desktop_theme,

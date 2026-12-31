@@ -983,8 +983,10 @@ dependencies = [
 name = "atl-webview-linux"
 version = "0.0.0"
 dependencies = [
+ "atl-broker",
  "atl-platform-ui-api",
  "gtk4",
+ "libc",
  "libloading",
  "tracing",
  "webkit6",
@@ -3240,6 +3242,7 @@ dependencies = [
  "atl-sigaction-hook",
  "atl-specialize",
  "atl-system-import",
+ "atl-thread-tier",
  "atl-wayland-wire",
  "atld",
  "clap",

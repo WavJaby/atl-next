@@ -11,6 +11,7 @@ extern crate atl_gralloc_truth as _;
 use std::io::Write;
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -165,6 +166,9 @@ enum Role {
         /// An inherited unix socket to the reader (the broker passes it as stdin, fd 0).
         #[arg(long)]
         sock: i32,
+        /// Also check that a CPU-read buffer reads as cached memory does (the udmabuf tiers).
+        #[arg(long)]
+        cached: bool,
     },
     Reader {
         #[arg(long)]
@@ -336,7 +340,75 @@ fn read_exact(sock: BorrowedFd<'_>, len: usize) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn writer(sock: OwnedFd) -> Result<bool> {
+/// The fastest of three reads of every 8-byte word of `len` bytes at `p`.
+fn read_time(p: *const u8, len: usize) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let mut sum = 0u64;
+            for i in 0..len / 8 {
+                // SAFETY: the caller's `len` bytes at `p` are mapped and 8-byte aligned.
+                sum ^= unsafe { p.cast::<u64>().add(i).read_volatile() };
+            }
+            std::hint::black_box(sum);
+            start.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
+}
+
+/// Allocates `width` x `height` of `usage`, hands it to `with`, releases it.
+fn with_buffer(
+    width: u32,
+    height: u32,
+    usage: u64,
+    with: impl FnOnce(*mut Buffer) -> Result<()>,
+) -> Result<()> {
+    let want = Desc {
+        width,
+        height,
+        layers: 1,
+        format: FORMAT_R8G8B8A8,
+        usage,
+        ..Desc::default()
+    };
+    let mut b: *mut Buffer = std::ptr::null_mut();
+    // SAFETY: `want` is a valid descriptor, `b` a valid out-parameter.
+    let r = unsafe { AHardwareBuffer_allocate(&want, &mut b) };
+    ensure!(r == 0 && !b.is_null(), "AHardwareBuffer_allocate: {r}");
+    let result = with(b);
+    // SAFETY: the only reference to the buffer.
+    unsafe { AHardwareBuffer_release(b) };
+    result
+}
+
+/// A full read of a 1920x1080 CPU-read buffer against the same read of heap memory. Cached memory: 1-4x (WSL udmabuf 0.95 ms; heap 0.25-1.2 ms between runs). Uncached: vgem's GBM buffer 64 ms = 260x, radeonsi's in graphics memory more. 20x is far from both.
+fn cpu_read_cached() -> Result<()> {
+    const BOUND: u32 = 20;
+    with_buffer(1920, 1080, CPU_READ_OFTEN | CPU_WRITE_OFTEN, |b| {
+        let stride = describe(b).stride as usize;
+        let len = stride * 1080 * 4;
+        let heap = vec![1u64; len / 8];
+        let cached = read_time(heap.as_ptr().cast(), len);
+        let l = Locked::new(b, CPU_WRITE_OFTEN)?;
+        // SAFETY: the locked plane holds `len` bytes.
+        unsafe { l.plane.data.write_bytes(1, len) };
+        l.finish()?;
+        let l = Locked::new(b, CPU_READ_OFTEN)?;
+        let buffer = read_time(l.plane.data, len);
+        let _ = writeln!(
+            std::io::stdout(),
+            "gralloc: read of {len} bytes: buffer {buffer:?}, heap {cached:?}"
+        );
+        ensure!(
+            buffer <= cached * BOUND,
+            "reads {buffer:?}, heap memory {cached:?}: not cached memory"
+        );
+        l.finish()
+    })
+}
+
+fn writer(sock: OwnedFd, cached: bool) -> Result<bool> {
     let mut rep = Report {
         role: "writer",
         failed: false,
@@ -448,6 +520,14 @@ fn writer(sock: OwnedFd) -> Result<bool> {
             });
         rep.check("sees-reader-write", seen);
     }
+    // written, never read: its backing is the allocator log's to show (the harness reads it)
+    rep.check(
+        "write-only",
+        with_buffer(EDGE, EDGE, CPU_WRITE_OFTEN | GPU_SAMPLED_IMAGE, |_| Ok(())),
+    );
+    if cached {
+        rep.check("cpu-read-cached", cpu_read_cached());
+    }
     // SAFETY: the last reference this process holds.
     unsafe { AHardwareBuffer_release(b) };
     Ok(rep.failed)
@@ -549,7 +629,7 @@ fn main() -> Result<ExitCode> {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     };
     let failed = match args.role {
-        Role::Writer { sock } => writer(adopt(sock)?)?,
+        Role::Writer { sock, cached } => writer(adopt(sock)?, cached)?,
         Role::Reader { sock } => reader(adopt(sock)?)?,
     };
     // a normal return: libui's process-wide Gralloc5 allocator proxy is released by the C++ exit handlers, after the thread-locals, which the driver must survive (atl-binder-driver `driver_call_after_thread_local_destruction`); a bad exit status here is the gate's failure

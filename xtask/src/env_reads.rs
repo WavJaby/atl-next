@@ -141,6 +141,12 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "the binder control fd the broker opened for this process (as systemd's LISTEN_FDS)",
     ),
     (
+        "crates/atl-webview-linux/src/lib.rs",
+        "ATL_WEBSPAWN_FD",
+        Class::Handoff,
+        "the web-process channel fd atld hands the app, for the covering report",
+    ),
+    (
         "crates/atl-flatpak-spawn/src/main.rs",
         "ATL_WEBSPAWN_FD",
         Class::Handoff,

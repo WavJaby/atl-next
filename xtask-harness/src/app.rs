@@ -129,6 +129,9 @@ pub struct Args {
     /// getProvider throws AOSP's no-WebView UnsupportedOperationException (:345) and the webview-ua, webview-package (null) and webview-page lines must go red.
     #[arg(long)]
     webview_engine_break: bool,
+    /// The probe join break: atld writes the host features without reading its web engine probe, so `features: host` lacks webview and the lines `--webview-engine-break` turns red go red.
+    #[arg(long)]
+    webview_join_break: bool,
     /// The WebView sandbox break: atld runs without the apps' web-process channel (no `--flatpak-spawn`), so WebKit tries its own bubblewrap inside the app sandbox, which
     /// Landlock forbids, and aborts the app at the first load (`Connection: failed to receive credentials`): the webview-page line must go red.
     #[arg(long)]
@@ -215,6 +218,7 @@ pub fn remote(root: &Path, a: &crate::remote::TestArgs) -> Result<ExitCode> {
         settings_provider_break: false,
         provision_break: false,
         webview_engine_break: false,
+        webview_join_break: false,
         webview_sandbox_break: false,
         egl_break: Vec::new(),
         remote: Some(RemoteTest {
@@ -3574,6 +3578,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let rt = if args.webview_engine_break {
         rt.without_webview_engine()?
+    } else {
+        rt
+    };
+    let rt = if args.webview_join_break {
+        rt.without_webview_join()
     } else {
         rt
     };

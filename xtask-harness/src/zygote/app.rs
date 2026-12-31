@@ -45,9 +45,10 @@ const SHOWN: &str = "splash: shown after=";
 #[derive(Clone, Copy)]
 pub enum Mode {
     Headless,
-    /// With the app's window; `broken`: no `ro.atl.ui` in the area.
+    /// With the app's window; `broken`: no `ro.atl.ui` in the area; `no_preload`: the zygote runs with `--break-no-preload`.
     Window {
         broken: bool,
+        no_preload: bool,
     },
 }
 
@@ -384,6 +385,79 @@ fn ui_area(host: &HostArt, file: &Path, broken: bool) -> Result<()> {
         .with_context(|| format!("writing {}", file.display()))
 }
 
+/// The zygote's own process: the broker's child is atl-sandbox, which execs or forks on to the launcher.
+fn launcher_pid(zygote: &Zygote) -> Result<u32> {
+    let mut pid = zygote.process.host_pid.unsigned_abs();
+    loop {
+        let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .with_context(|| format!("the children of {pid}"))?;
+        match children.split_whitespace().next() {
+            Some(child) => pid = child.parse()?,
+            None => return Ok(pid),
+        }
+    }
+}
+
+/// app-start-early D1. In the zygote, before its first fork: the window module is mapped and there is one thread. In a fixture that does the zygote's load ([`crate::ui_module::preload_run`]): the load leaves threads, descriptors, children and signal state alone, and RNG state does not repeat across forks.
+fn preload_checks(root: &Path, out: &Path, zygote: &Zygote, work: &Path) -> Result<Vec<String>> {
+    const CHECK: &str = "zygote_preload";
+    let proc = PathBuf::from(format!("/proc/{}", launcher_pid(zygote)?));
+    let maps = std::fs::read_to_string(proc.join("maps")).context("the zygote's maps")?;
+    let mapped = maps
+        .lines()
+        .any(|l| l.ends_with(crate::ui_module::MODULE_FILE));
+    let mut threads = std::fs::read_dir(proc.join("task"))
+        .context("the zygote's threads")?
+        .map(|t| {
+            Ok(std::fs::read_to_string(t?.path().join("comm"))?
+                .trim()
+                .to_owned())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    threads.sort();
+    let mut fails = Vec::new();
+    if !mapped {
+        fails.push(format!(
+            "{CHECK}: {} is not mapped in the zygote before the first fork",
+            crate::ui_module::MODULE_FILE
+        ));
+    }
+    let results = crate::ui_module::preload_run(root, out, &work.join("preload.log"))?;
+    let get = |key: &str| {
+        results
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or("(no line)", |(_, v)| v.as_str())
+    };
+    for (key, want) in [
+        ("preload_threads", "1"),
+        ("preload_fds", "same"),
+        ("preload_children", "same"),
+        ("preload_signals", "same"),
+    ] {
+        if get(key) != want {
+            fails.push(format!("{CHECK}: {key}={} (want {want})", get(key)));
+        }
+    }
+    let rng = ["preload_rng_gnutls", "preload_rng_openssl"].map(get);
+    for (name, value) in ["gnutls", "openssl"].into_iter().zip(rng) {
+        if value != "differ" && value != "absent" {
+            fails.push(format!("{CHECK}: {name} bytes across forks: {value}"));
+        }
+    }
+    println!(
+        "{CHECK}: {} mapped={mapped} zygote threads={threads:?}; load: threads={} fds={} children={} signals={} rng gnutls={} openssl={}",
+        if fails.is_empty() { "PASS" } else { "FAIL" },
+        get("preload_threads"),
+        get("preload_fds"),
+        get("preload_children"),
+        get("preload_signals"),
+        rng[0],
+        rng[1]
+    );
+    Ok(fails)
+}
+
 /// Runs the stage; prints its verdict line, returns its failures and an undecided bound.
 pub fn run(
     root: &Path,
@@ -402,7 +476,7 @@ pub fn run(
     let mut nested = None;
     let mut env: Vec<(OsString, OsString)> = Vec::new();
     let layout = atl_layout::Layout::of(root)?;
-    if let Mode::Window { broken } = mode {
+    if let Mode::Window { broken, .. } = mode {
         // the platform module, which the launcher's facade opens by name
         let module = crate::gate_build::ensure(root, out, &[crate::gate_build::Group::Release])?
             .staged_dir(crate::ui_module::DIR);
@@ -503,9 +577,15 @@ pub fn run(
             })
             .collect::<Vec<_>>(),
     );
+    let zygote_args: &[&str] = match mode {
+        Mode::Window {
+            no_preload: true, ..
+        } => &["--zygote", "--break-no-preload"],
+        _ => &["--zygote"],
+    };
     let mut art = host.art_command(
         &host.launcher,
-        &["--zygote"],
+        zygote_args,
         Path::new(atl_android_paths::DATA),
         (&fixture.area.0, &fixture.area.1),
     );
@@ -550,6 +630,11 @@ pub fn run(
         )]);
     }
     let under_sandbox = zygote_runs_under_atl_sandbox(&zygote);
+    // before the services exist: nothing has asked the zygote for a fork yet
+    let preload = match mode {
+        Mode::Window { broken: false, .. } => preload_checks(root, out, &zygote, &work)?,
+        _ => Vec::new(),
+    };
 
     let keychars = crate::tree::keyboards(&layout);
     let mut cmd = Command::new(packages::bin(
@@ -657,6 +742,7 @@ pub fn run(
     })?;
     let mut fails = fails;
     fails.extend(under_sandbox);
+    fails.extend(preload);
     let mut zygote = zygote;
     zygote.process.kill()?;
     zygote.process.child.wait()?;

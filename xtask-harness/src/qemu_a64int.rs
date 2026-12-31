@@ -132,7 +132,7 @@ struct Pattern {
 }
 
 /// Runs the check; the summary line says what was compared.
-pub fn run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<String> {
+pub fn run(root: &Path, b: &Build, engine: &dyn Fn() -> Command, gate: &Path) -> Result<String> {
     let src = root.join(SRC);
     let model = gate.join("a64int-model");
     let warn = ["-O2", "-Wall", "-Wextra", "-Werror", "-o"];
@@ -163,28 +163,32 @@ pub fn run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<String> {
     let coverage = coverage(&patterns(&text)?, &hex_words(&words)?)?;
 
     let want = stdout(&mut Command::new(&model))?;
-    // side by side: the second takes several times as long
-    let modes: [&[&str]; 2] = [&[], &["-one-insn-per-tb"]];
+    // side by side: the second takes several times as long. "mt" (the guest starts an idle thread first) makes the translator emit its atomic forms: without it no atomic row reaches them
+    let modes: [(&[&str], &[&str]); 3] = [(&[], &[]), (&["-one-insn-per-tb"], &[]), (&[], &["mt"])];
     let mut runs = Vec::new();
-    for mode in modes {
-        let child = Command::new(exe)
+    for (mode, guest_args) in modes {
+        let child = engine()
             .args(mode)
             .arg(&guest)
+            .args(guest_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("running {}", exe.display()))?;
-        runs.push((mode, std::thread::spawn(move || child.wait_with_output())));
+            .context("running the guest")?;
+        runs.push((
+            (mode, guest_args),
+            std::thread::spawn(move || child.wait_with_output()),
+        ));
     }
     let mut wrong = Vec::new();
-    for (mode, run) in runs {
+    for ((mode, guest_args), run) in runs {
         let out = run.join().expect("the waiting thread does not panic")?;
         if let Err(e) = compare(&want, &out) {
             let detail = match e.row {
-                Some(row) => first_case(exe, mode, &guest, &model, &row)?,
+                Some(row) => first_case(engine, mode, guest_args, &guest, &model, &row)?,
                 None => String::new(),
             };
-            wrong.push(format!("{mode:?}: {}{detail}", e.what));
+            wrong.push(format!("{mode:?}{guest_args:?}: {}{detail}", e.what));
         }
     }
     ensure!(wrong.is_empty(), "{}", wrong.join("; "));
@@ -240,12 +244,20 @@ fn compare(want: &str, out: &Output) -> Result<(), Mismatch> {
 }
 
 /// The first case of `row` the two sides disagree on, in full: words (`>` before the first one run), inputs, results.
-fn first_case(exe: &Path, mode: &[&str], guest: &Path, model: &Path, row: &str) -> Result<String> {
+fn first_case(
+    engine: &dyn Fn() -> Command,
+    mode: &[&str],
+    guest_args: &[&str],
+    guest: &Path,
+    model: &Path,
+    row: &str,
+) -> Result<String> {
     let args = ["dump", row];
     // the guest may die on the way: what it printed up to there counts
-    let got = Command::new(exe)
+    let got = engine()
         .args(mode)
         .arg(guest)
+        .args(guest_args)
         .args(args)
         .output()?
         .stdout;

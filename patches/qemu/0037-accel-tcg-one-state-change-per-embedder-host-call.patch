@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Thu, 31 Dec 2026 01:51:12 +0800
+Subject: [PATCH] accel/tcg: one state change per embedder host call
+
+A call from inside a block left and entered execution with
+rcu_read_unlock + cpu_exec_end and cpu_exec_start + rcu_read_lock: seven
+full or release fences.  cpu_exec_end_rcu_unlock and
+cpu_exec_start_rcu_lock write both words, then take one full barrier
+before reading both answers: the handshake with start_exclusive and the
+one with synchronize_rcu are each "write mine, full barrier, read theirs",
+so one barrier serves both.  Entering holds the RCU read lock before it
+knows that no exclusive section runs, so it drops it before it waits.
+cpu_loop keeps the old pair.
+
+Upstream-Status: Inappropriate [embedder seam]
+Patch-Reason: the state change around the call is inside the translator's helper; no embedder can make it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ cpu-common.c                | 116 +++++++++++++++++++++++++++++-------
+ include/hw/core/cpu.h       |  17 ++++++
+ target/arm/tcg/helper-a64.c |   6 +-
+ 3 files changed, 112 insertions(+), 27 deletions(-)
+
+diff --git a/cpu-common.c b/cpu-common.c
+index 90854c0bc420e898bcea88ab9f0a2a74dbe8455b..481bb691ac73273081871c6529feb1f2fd8312e6 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -22,6 +22,7 @@
+ #include "exec/cpu-common.h"
+ #include "hw/core/cpu.h"
+ #include "qemu/lockable.h"
++#include "qemu/rcu.h"
+ #include "trace/trace-root.h"
+ 
+ QemuMutex qemu_cpu_list_lock;
+@@ -268,6 +269,26 @@ void end_exclusive(void)
+     qemu_mutex_unlock(&qemu_cpu_list_lock);
+ }
+ 
++/* pending_cpus was set when @cpu, marked running, looked at it. */
++static void cpu_exec_start_slow(CPUState *cpu)
++{
++    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
++    if (!cpu->has_waiter) {
++        /* Not counted in pending_cpus, let the exclusive item
++         * run.  Since we have the lock, just set cpu->running to true
++         * while holding it; no need to check pending_cpus again.
++         */
++        qatomic_set(&cpu->running, false);
++        exclusive_idle();
++        /* Now pending_cpus is zero.  */
++        qatomic_set(&cpu->running, true);
++    } else {
++        /* Counted in pending_cpus, go ahead and release the
++         * waiter at cpu_exec_end.
++         */
++    }
++}
++
+ /* Wait for exclusive ops to finish, and begin cpu execution.  */
+ void cpu_exec_start(CPUState *cpu)
+ {
+@@ -293,25 +314,23 @@ void cpu_exec_start(CPUState *cpu)
+      * the stores of the item that has ended.
+      */
+     if (unlikely(qatomic_load_acquire(&pending_cpus))) {
+-        QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+-        if (!cpu->has_waiter) {
+-            /* Not counted in pending_cpus, let the exclusive item
+-             * run.  Since we have the lock, just set cpu->running to true
+-             * while holding it; no need to check pending_cpus again.
+-             */
+-            qatomic_set(&cpu->running, false);
+-            exclusive_idle();
+-            /* Now pending_cpus is zero.  */
+-            qatomic_set(&cpu->running, true);
+-        } else {
+-            /* Counted in pending_cpus, go ahead and release the
+-             * waiter at cpu_exec_end.
+-             */
++        cpu_exec_start_slow(cpu);
++    }
++}
++
++/* pending_cpus was set after @cpu stopped running. */
++static void cpu_exec_end_slow(CPUState *cpu)
++{
++    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
++    if (cpu->has_waiter) {
++        cpu->has_waiter = false;
++        qatomic_set(&pending_cpus, pending_cpus - 1);
++        if (pending_cpus == 1) {
++            qemu_cond_signal(&exclusive_cond);
+         }
+     }
+ }
+ 
+-/* Mark cpu as not executing, and release pending exclusive ops.  */
+ void cpu_exec_end(CPUState *cpu)
+ {
+     /* Release: start_exclusive may skip this cpu without taking the lock.  */
+@@ -336,18 +355,69 @@ void cpu_exec_end(CPUState *cpu)
+      * next cpu_exec_start.
+      */
+     if (unlikely(qatomic_read(&pending_cpus))) {
+-        QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+-        if (cpu->has_waiter) {
+-            cpu->has_waiter = false;
+-            qatomic_set(&pending_cpus, pending_cpus - 1);
+-            if (pending_cpus == 1) {
+-                qemu_cond_signal(&exclusive_cond);
+-            }
+-        }
++        cpu_exec_end_slow(cpu);
++    }
++    trace_cpu_exec_end(cpu->cpu_index);
++}
++
++/*
++ * rcu_read_unlock + cpu_exec_end, and cpu_exec_start + rcu_read_lock, with one
++ * full barrier each.  Two handshakes cross here, both "write mine, full
++ * barrier, read theirs" on both sides: with start_exclusive (cpu->running
++ * against pending_cpus) and with synchronize_rcu (this reader's ctr against
++ * its waiting flag when leaving, against the protected data when entering).
++ * One barrier after both of this thread's writes and before both of its reads
++ * serves both handshakes.  It is a real smp_mb, so it also serves where RCU
++ * alone would get by with smp_mb_placeholder.
++ */
++void cpu_exec_end_rcu_unlock(CPUState *cpu)
++{
++    struct rcu_reader_data *r = get_ptr_rcu_reader();
++    bool outer;
++
++    assert(r->depth != 0);
++    outer = --r->depth == 0;
++
++    /* Release for both stores: the critical section and the guest's accesses. */
++    smp_mb_release();
++    if (outer) {
++        qatomic_set(&r->ctr, 0);
++    }
++    qatomic_set(&cpu->running, false);
++
++    /* Handshakes: running before pending_cpus, ctr before waiting. */
++    smp_mb();
++    if (outer && unlikely(qatomic_read(&r->waiting))) {
++        qatomic_set(&r->waiting, false);
++        qemu_event_set(&rcu_gp_event);
++    }
++    if (unlikely(qatomic_read(&pending_cpus))) {
++        cpu_exec_end_slow(cpu);
+     }
+     trace_cpu_exec_end(cpu->cpu_index);
+ }
+ 
++void cpu_exec_start_rcu_lock(CPUState *cpu)
++{
++    struct rcu_reader_data *r = get_ptr_rcu_reader();
++
++    trace_cpu_exec_start(cpu->cpu_index);
++
++    qatomic_set(&cpu->running, true);
++    if (r->depth++ == 0) {
++        qatomic_set(&r->ctr, qatomic_read(&rcu_gp_ctr));
++    }
++
++    /* Handshakes: running before pending_cpus, ctr before protected data. */
++    smp_mb();
++    if (unlikely(qatomic_load_acquire(&pending_cpus))) {
++        /* The exclusive item may wait for a grace period: hold none of it. */
++        rcu_read_unlock();
++        cpu_exec_start_slow(cpu);
++        rcu_read_lock();
++    }
++}
++
+ void async_safe_run_on_cpu(CPUState *cpu, run_on_cpu_func func,
+                            run_on_cpu_data data)
+ {
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 3a687a0ed1209989854471645731ed9537163f40..18d8bfb9cbcf25193e265890114f4e21d215a553 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1140,6 +1140,23 @@ void cpu_exec_start(CPUState *cpu);
+  */
+ void cpu_exec_end(CPUState *cpu);
+ 
++/**
++ * cpu_exec_end_rcu_unlock:
++ * @cpu: The CPU for the current thread.
++ *
++ * rcu_read_unlock() and cpu_exec_end() in one step, for code that leaves and
++ * enters execution often.
++ */
++void cpu_exec_end_rcu_unlock(CPUState *cpu);
++
++/**
++ * cpu_exec_start_rcu_lock:
++ * @cpu: The CPU for the current thread.
++ *
++ * cpu_exec_start() and rcu_read_lock() in one step.
++ */
++void cpu_exec_start_rcu_lock(CPUState *cpu);
++
+ /**
+  * start_exclusive:
+  *
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index c63378e91ef4476d4443c235d8179a73d8e3a0b2..4bfbbc149711279d7ddade66036173c6f2ef228a 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -1870,8 +1870,7 @@ bool __attribute__((weak)) atl_svc_entry(uint32_t imm, atl_entry_fn *fn,
+  */
+ static inline void atl_svc_out(CPUState *cs)
+ {
+-    rcu_read_unlock();
+-    cpu_exec_end(cs);
++    cpu_exec_end_rcu_unlock(cs);
+     atl_in_svc = true;
+ }
+ 
+@@ -1882,8 +1881,7 @@ static inline void atl_svc_back(CPUARMState *env, uint64_t next,
+     CPUState *cs = env_cpu(env);
+ 
+     atl_in_svc = false;
+-    cpu_exec_start(cs);
+-    rcu_read_lock();
++    cpu_exec_start_rcu_lock(cs);
+     env->exclusive_addr = -1;
+ 
+     if (likely(ret == 0 && env->pc == next && tb_generation() == gen &&

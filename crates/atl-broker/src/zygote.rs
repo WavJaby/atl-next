@@ -431,6 +431,7 @@ impl Broker {
                 stdin: Stdio::null(),
                 stdout: spawn.stdout,
                 stderr: spawn.stderr,
+                own_group: false,
             },
             // only the zygote keeps its ends: one that died refuses the connection instead of leaving a request unanswered
             vec![listener, usap_listener, theirs, exits_theirs],

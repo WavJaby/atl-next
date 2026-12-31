@@ -587,6 +587,8 @@ pub struct Runtime {
     webspawn: bool,
     /// atld's `--loose-web-process`: the webview gate's confinement break ([`Runtime::with_loose_web_processes`]).
     loose_web: bool,
+    /// atld's `--break-no-join-webview` ([`Runtime::without_webview_join`]).
+    no_webview_join: bool,
     /// The pinned test fonts atld reads as the desktop's (test_fonts.rs): its FONTCONFIG_FILE and `--font-data`.
     fonts: crate::test_fonts::TestFonts,
     /// `<out>/<key>-fonts`: where [`Runtime::with_sans_serif`] restages the set.
@@ -1367,6 +1369,7 @@ impl Runtime {
             labwc_setup,
             webspawn: true,
             loose_web: false,
+            no_webview_join: false,
             fonts,
             fonts_dir,
             desktop_fonts: false,
@@ -1863,6 +1866,12 @@ impl Runtime {
     /// atld's web processes start with user namespaces below their own and the host's network (`--loose-web-process`): the webview gate's confinement break.
     pub fn with_loose_web_processes(mut self) -> Self {
         self.loose_web = true;
+        self
+    }
+
+    /// atld writes the host features without its web engine probe's result (`--break-no-join-webview`): the deliberate break of the probes' joins.
+    pub fn without_webview_join(mut self) -> Self {
+        self.no_webview_join = true;
         self
     }
 
@@ -2795,6 +2804,9 @@ impl Runtime {
         }
         if self.webspawn && self.loose_web {
             cmd.arg("--loose-web-process");
+        }
+        if self.no_webview_join {
+            cmd.arg("--break-no-join-webview");
         }
         // atld asks fontconfig for the desktop's fonts: the pinned set (test_fonts.rs), or for_user_launch the desktop's own config
         cmd.envs(

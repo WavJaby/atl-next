@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! atl-gralloc-allocator: registers `android.hardware.graphics.allocator.IAllocator/default` with servicemanager and serves it on libbinder's thread pool until SIGTERM (exit totals, exit 0) or killed.
 //! Runs as the system uid (servicemanager accepts addService from it) and needs the VINTF manifest to declare the instance (atl_gralloc::vintf::device_hals): servicemanager refuses to register an undeclared @VintfStability service.
-//! Prints `gralloc: allocator tier <gbm|udmabuf> (<why>)` once its backend runs, `gralloc: ready (<DRM node>)` once registered; refusals and allocation failures print on stderr.
+//! Prints `gralloc: allocator tier <gbm|cpu-udmabuf|udmabuf> (<why>)` once its backend runs, `gralloc: ready (<DRM node>)` once registered; refusals and allocation failures print on stderr.
 #![forbid(unsafe_code)]
 
 // the converter's rlib, on the crate search path build.rs sets (no cargo dependency names it)
@@ -33,13 +33,13 @@ struct Args {
     /// The modifier set atld's display probe found for one fourcc, `<FOURCC>=<hex>,...` (atl_gralloc::node::modifier_arg), repeatable. GPU-only buffers of that fourcc allocate inside it (policy.rs `modifiers_for`); a fourcc without one stays LINEAR.
     #[arg(long, value_parser = parse_modifiers)]
     modifiers: Vec<(u32, Vec<u64>)>,
-    /// The allocation tier (atl_gralloc::node::AllocatorTier): `gbm`, or `udmabuf` (atld's import probe found no GPU of an app process importing; the device must be bound). A `udmabuf` that does not allocate falls back to `gbm`; the `allocator tier` line says which and why.
+    /// The allocation tier (atl_gralloc::node::AllocatorTier): `gbm`, `cpu-udmabuf` (CPU-read buffers on udmabuf) or `udmabuf` (all; atld's import probe found no GPU of an app process importing). Both udmabuf tiers need the device bound; one that does not allocate falls back to `gbm`, and the `allocator tier` line says why.
     #[arg(long, default_value = "gbm", value_parser = parse_tier)]
     allocator_tier: AllocatorTier,
 }
 
 fn parse_tier(s: &str) -> Result<AllocatorTier, String> {
-    AllocatorTier::parse(s).ok_or_else(|| format!("{s}: want gbm or udmabuf"))
+    AllocatorTier::parse(s).ok_or_else(|| format!("{s}: want gbm, cpu-udmabuf or udmabuf"))
 }
 
 fn parse_modifiers(s: &str) -> Result<(u32, Vec<u64>), String> {

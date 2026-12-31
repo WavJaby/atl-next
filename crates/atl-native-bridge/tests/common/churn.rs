@@ -38,6 +38,9 @@ fn vm() -> Result<(u64, u64), String> {
     Ok((field("VmRSS:")?, field("VmSize:")?))
 }
 
+/// Wait before each sample: an exited thread's CPU frees some blocks (the jump cache, 660 KiB) only after an RCU grace period, and a handful still pending is past the bound.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The check: `one(guest, k)` creates and joins guest thread `k` (its own value check inside); `RESERVED` returns to its start value, in-use heap and resident grow at most [`CHURN_BOUND`] per thread. VmSize is printed, not judged: glibc may add an arena when threads overlap. Prints `<prefix>: churn ...` with the deltas.
 pub fn churn(
     guest: &mut Guest,
@@ -48,11 +51,13 @@ pub fn churn(
     let mut run = |guest: &mut Guest, n: usize| (0..n).try_for_each(|k| one(guest, k));
     run(guest, CHURN_WARMUP)?;
     let reserved = atl_native_bridge::engine::RESERVED.load(Ordering::Relaxed);
+    std::thread::sleep(SETTLE);
     let heap = heap_in_use();
     let (rss, size) = vm()?;
     let t = Instant::now();
     run(guest, CHURN)?;
     let ms = t.elapsed().as_millis();
+    std::thread::sleep(SETTLE);
     let left = atl_native_bridge::engine::RESERVED.load(Ordering::Relaxed);
     let heap2 = heap_in_use();
     let (rss2, size2) = vm()?;

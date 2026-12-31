@@ -82,8 +82,30 @@ impl Run {
     }
 }
 
-pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
-    let out = crate::build_state::gate_out(root, args.out.as_deref(), "x86_64", "ui-module")?;
+/// The fixture as the zygote's preload (`--preload`, xtask test zygote): its `RESULT` pairs, the output kept in `log`.
+pub(crate) fn preload_run(root: &Path, out: &Path, log: &Path) -> Result<Vec<(String, String)>> {
+    let fixture = fixture(out)?;
+    let module_dir =
+        crate::gate_build::ensure(root, out, &[crate::gate_build::Group::Release])?.staged_dir(DIR);
+    let mut lib_path = vec![module_dir.display().to_string()];
+    lib_path.extend(crate::stage_env::lib_env(out)?.into_iter().map(|(_, v)| v));
+    let o = Command::new(&fixture)
+        .arg("--preload")
+        .env("LD_LIBRARY_PATH", lib_path.join(":"))
+        .output()
+        .with_context(|| format!("running {}", fixture.display()))?;
+    let text =
+        String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    std::fs::write(log, &text)?;
+    ensure!(
+        o.status.success(),
+        "fixture --preload: {}\n{text}",
+        o.status
+    );
+    Ok(results(&text))
+}
+
+fn fixture(out: &Path) -> Result<PathBuf> {
     let fixture = out
         .join(crate::packages::TARGET_DIR)
         .join("release")
@@ -93,6 +115,22 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         "missing {} (built by `cargo xtask native`)",
         fixture.display()
     );
+    Ok(fixture)
+}
+
+fn results(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            l.split_once("RESULT ")
+                .and_then(|(_, kv)| kv.split_once('='))
+        })
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
+    let out = crate::build_state::gate_out(root, args.out.as_deref(), "x86_64", "ui-module")?;
+    let fixture = fixture(&out)?;
     let work = args.keep.clone().unwrap_or_else(|| out.join("ui-module"));
     if work.exists() {
         std::fs::remove_dir_all(&work)?;
@@ -148,14 +186,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             "fixture run {name}: {}\n{text}",
             o.status
         );
-        let results = text
-            .lines()
-            .filter_map(|l| {
-                l.split_once("RESULT ")
-                    .and_then(|(_, kv)| kv.split_once('='))
-            })
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
+        let results = results(&text);
         let module_lines = text.lines().filter(|l| l.contains(MODULE_TARGET)).count();
         Ok(Run {
             text,

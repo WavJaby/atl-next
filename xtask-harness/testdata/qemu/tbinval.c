@@ -592,6 +592,38 @@ static void lookup_flush(void) {
     munmap(fill, MANY * sizeof *fill);
 }
 
+// run under a code buffer too small for `fill` (the gate: -tb-size 4), so that blocks are dropped and their memory reused while the jump cache holds entries: none may lead there. lookup-flush cannot show it, as its entries are older than the parallel cflags
+static void lookup_full(void) {
+    enum { HOT = 256, CHUNK = 1024, ROUNDS = 4 * MANY / CHUNK };
+    uint32_t(*hot)[2] = map(NULL, HOT * sizeof *hot, PROT_READ | PROT_WRITE);
+    uint32_t(*fill)[9] = map(NULL, MANY * sizeof *fill, PROT_READ | PROT_WRITE);
+    CHECK(hot && fill, "map");
+    for (uint32_t i = 0; i < HOT; i++) {
+        hot[i][0] = mov_w0(i);
+        hot[i][1] = RET;
+    }
+    for (uint32_t i = 0; i < MANY; i++) {
+        uint32_t n = i % 8;
+        for (uint32_t k = 0; k < n; k++) fill[i][k] = NOP;
+        fill[i][n] = mov_w0(65535);
+        fill[i][n + 1] = RET;
+    }
+    // a block left in the cache can as well fault: die then, do not jump to an old sigsetjmp
+    struct sigaction dfl = {.sa_handler = SIG_DFL}, old;
+    CHECK(!sigaction(SIGSEGV, &dfl, &old), "sigaction");
+    CHECK(!mprotect(hot, HOT * sizeof *hot, PROT_READ | PROT_EXEC), "rx");
+    CHECK(!mprotect(fill, MANY * sizeof *fill, PROT_READ | PROT_EXEC), "rx");
+    for (int r = 0; r < ROUNDS && !failed; r++) {
+        for (int j = 0; j < CHUNK; j++) {
+            CHECK(((fn_t)fill[(r * CHUNK + j) % MANY])() == 65535, "a filling block");
+            CHECK(((fn_t)hot[j % HOT])() == j % HOT, "a call after the code buffer was reused");
+        }
+    }
+    CHECK(!sigaction(SIGSEGV, &old, NULL), "sigaction");
+    munmap(hot, HOT * sizeof *hot);
+    munmap(fill, MANY * sizeof *fill);
+}
+
 struct rewrite {
     fn_t f, g, h;
     volatile uint32_t seq, stop, stale;
@@ -740,6 +772,47 @@ static void far_links(void) {
     CHECK(f.calls >= FAR_SITES * FAR_THREADS, "every thread ran the sites");
     munmap(fill, FAR_FILL * sizeof *fill);
     munmap(f.sites, pg * 2 + FAR_PAGES * pg);
+}
+
+// compare-and-swap and fetch-or as the first write to a page that holds translated code, 4 and 8 bytes: the host instruction faults on the protected page and must be told apart from a read
+static void *atomic_idle(void *p) {
+    return p;
+}
+
+#define LSE ".arch armv8.1-a\n"
+
+static void atomic_on_code(void) {
+    // a second thread ever started: the translator emits its atomic forms from here on
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, atomic_idle, NULL), "thread");
+    pthread_join(t, NULL);
+    for (volatile int kind = 0; kind < 4; kind++) {
+        char *p = map(NULL, pg, PROT_READ | PROT_WRITE | PROT_EXEC);
+        CHECK(p, "map");
+        emit_ret_n(p, 1);
+        hot(p, 1, "before the atomic");
+        uint32_t *w = (uint32_t *)p;
+        uint64_t *x = (uint64_t *)p;
+        // `mov w0, #1; ret` as one 8-byte word
+        uint64_t both = (uint64_t)RET << 32 | mov_w0(1);
+        CHECK(!sigsetjmp(env, 1), "the atomic faulted");
+        if (kind == 0) {
+            uint32_t cmp = mov_w0(1);
+            __asm__ volatile(LSE "casal %w0, %w1, [%2]" : "+r"(cmp) : "r"(mov_w0(3)), "r"(w) : "memory");
+        } else if (kind == 1) {
+            uint64_t cmp = both;
+            __asm__ volatile(LSE "casal %0, %1, [%2]" : "+r"(cmp) : "r"((uint64_t)RET << 32 | mov_w0(3)), "r"(x) : "memory");
+        } else if (kind == 2) {
+            uint32_t old;
+            __asm__ volatile(LSE "ldsetal %w1, %w0, [%2]" : "=&r"(old) : "r"(mov_w0(3)), "r"(w) : "memory");
+        } else {
+            uint64_t old;
+            __asm__ volatile(LSE "ldsetal %1, %0, [%2]" : "=&r"(old) : "r"((uint64_t)mov_w0(3)), "r"(x) : "memory");
+        }
+        __builtin___clear_cache(p, p + 8);
+        hot(p, 3, "after the atomic rewrote it");
+        munmap(p, pg);
+    }
 }
 
 // ---- returns: QEMU may predict one from the call that made it (accel/tcg/tb-jmp-cache.h, return stack; riscv64 hosts), so every way in which the block behind a call changes, or a `ret` goes elsewhere, before the return ----
@@ -1088,7 +1161,9 @@ static const struct {
     {"xpage-new-code", xpage_new_codes},
     {"xpage-other-thread", xpage_other_thread},
     {"xpage-signal", xpage_signal},
+    {"atomic-on-code", atomic_on_code},
     {"lookup-pc", lookup_pc},
+    {"lookup-full", lookup_full},
     {"lookup-ways", lookup_ways},
     {"lookup-stale-way", lookup_stale_way},
     {"lookup-fpcr", lookup_fpcr},
