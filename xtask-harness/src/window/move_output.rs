@@ -13,7 +13,7 @@ use atl_services_types::display_model::{DENSITY_DEFAULT, Declaration, DisplayMod
 
 use super::{
     ACK_WAIT, CREATE_LINE, DRAW_LINE, INPUT_SETTLE, Liveness, RELAUNCH_COUNTER, RELAUNCHED_COUNTER,
-    Sub, counter,
+    Sub, await_presented, counter,
 };
 use crate::composer::word;
 use crate::nested_wayland::{GATE_OUTPUT, Output, OutputControl};
@@ -97,6 +97,8 @@ pub fn drive(
     if user_resize {
         let (width, height) = USER_RESIZE;
         let serial = USER_RESIZE_SERIAL;
+        // input and configures before the app's first present meet the starting window, and the GTK thread may still be in that paint
+        await_presented(app_log)?;
         proxy
             .inject_configure(width, height, serial, &[])
             .map_err(|e| e.to_string())?;

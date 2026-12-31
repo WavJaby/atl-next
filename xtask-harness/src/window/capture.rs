@@ -23,7 +23,7 @@ use rustix::thread::{CpuSet, sched_setaffinity};
 
 use super::{
     ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, Proxy, ProxyEvent, absence_of,
-    absence_timed, parse_wxh, ping_timed, quadrant_pixels, seen_at,
+    absence_timed, await_presented, parse_wxh, ping_timed, quadrant_pixels, seen_at,
 };
 use crate::atld_run::capture_at;
 use crate::composer::{fnv1a64, word};
@@ -365,6 +365,8 @@ pub(super) fn drive(
     if let Ok(mut seen) = probe.seen.lock() {
         seen.refusal = Some(refusal);
     }
+    // input and configures before the app's first present meet the starting window, and the GTK thread may still be in that paint
+    await_presented(app_log)?;
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
     let mut absent = Vec::new();
     let answered = seen_at(

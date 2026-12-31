@@ -7,7 +7,7 @@ use std::path::Path;
 
 use super::{
     ACK_WAIT, Checks, DRAW_LINE, INPUT_SETTLE, Liveness, PONG_WAIT, RESIZE_SETTLE, absence_of,
-    absence_timed, seen_at,
+    absence_timed, await_presented, seen_at,
 };
 use crate::wait::{Miss, Wait, until, within};
 use crate::wayland_proxy::{Event as ProxyEvent, Proxy, XDG_STATE_MAXIMIZED, XDG_STATE_SUSPENDED};
@@ -46,6 +46,8 @@ pub fn drive(proxy: Proxy, app_log: &Path, skip_suspended: bool) -> Result<Liven
         if skip_suspended && states.contains(&XDG_STATE_SUSPENDED) {
             continue;
         }
+        // input and configures before the app's first present meet the starting window, and the GTK thread may still be in that paint
+        await_presented(app_log)?;
         proxy
             .inject_configure(0, 0, serial, states)
             .map_err(|e| e.to_string())?;

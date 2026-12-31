@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::capture;
-use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, ping_timed, seen_at};
+use super::{ACK_WAIT, Checks, Liveness, PONG_WAIT, await_presented, ping_timed, seen_at};
 use crate::composer::{fnv1a64, word};
 use crate::nested_wayland::{GATE_OUTPUT, Output};
 use crate::wait::{Miss, Wait, until, within};
@@ -315,6 +315,8 @@ pub fn drive(proxy: Proxy, app_log: &Path, probe: &capture::Probe) -> Result<Liv
         app_log,
         &|t: &str| t.contains(LAYOUT),
     ))?;
+    // input and configures before the app's first present meet the starting window, and the GTK thread may still be in that paint
+    await_presented(app_log)?;
     proxy.inject_ping(1).map_err(|e| e.to_string())?;
     let mut absent = Vec::new();
     let answered = seen_at(
