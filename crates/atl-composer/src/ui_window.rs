@@ -550,6 +550,16 @@ pub enum Showing {
     AtFirstContent,
 }
 
+/// What [`open`] shows in a new window and whom it tells of it.
+pub(crate) struct Opening {
+    /// the starting window; `started`: the origin of the `splash:` lines
+    pub splash: Option<Splash>,
+    pub started: Instant,
+    pub painted: Arc<PaintedFlag>,
+    /// the services hold the first launch for the window's first size (task_reports.rs send_first_size)
+    pub first_size: bool,
+}
+
 /// Opens Task `task`'s window on the display thread of `ui` (by `call`, from any app thread), before it is wired to the compositor, and presents its starting window. With no `splash`, the window opens empty and logs splash: none (no spec). The window frame clock is not wired to anything until install. showing: shown now, or hidden until its first content.
 /// None: the Task has its window already (brought to front if shown), or CLOSE_TASK named it before.
 pub(crate) fn open(
@@ -557,24 +567,12 @@ pub(crate) fn open(
     task: i32,
     showing: Showing,
     attributes: WindowAttributes,
-    splash: Option<Splash>,
-    started: Instant,
-    painted: Arc<PaintedFlag>,
-    first_size: bool,
+    opening: Opening,
 ) -> Result<Option<OpenWindow>, String> {
     let invoker = ui.invoker();
-    let failed = Arc::clone(&painted);
+    let failed = Arc::clone(&opening.painted);
     match atl_platform_ui::call(&invoker, move || {
-        open_on_display(
-            ui,
-            task,
-            showing,
-            &attributes,
-            splash,
-            started,
-            painted,
-            first_size,
-        )
+        open_on_display(ui, task, showing, &attributes, opening)
     }) {
         Some(Ok(opened)) => {
             if opened.is_none() {
@@ -631,11 +629,14 @@ fn open_on_display(
     task: i32,
     showing: Showing,
     attributes: &WindowAttributes,
-    splash: Option<Splash>,
-    started: Instant,
-    painted: Arc<PaintedFlag>,
-    first_size: bool,
+    opening: Opening,
 ) -> Result<Option<OpenWindow>, String> {
+    let Opening {
+        splash,
+        started,
+        painted,
+        first_size,
+    } = opening;
     if raise_existing(task) || closed_before_open(task) {
         painted.set();
         return Ok(None);

@@ -533,10 +533,12 @@ pub(crate) fn open(
         spec.task,
         spec.showing,
         attributes,
-        spec.splash,
-        started,
-        painted,
-        spec.certain,
+        ui_window::Opening {
+            splash: spec.splash,
+            started,
+            painted,
+            first_size: spec.certain,
+        },
     )
 }
 
