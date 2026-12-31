@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 06:43:03 +0800
+Subject: [PATCH] tcg/riscv64: a select branch skips two instructions, not one
+
+Andes AX45MP loses the destination of a skipped one-instruction move
+while its load is outstanding, so translated code computes wrong. The
+padding nop is 2 bytes with C, 4 without; only hosts without Zicond
+use this path.
+
+Upstream-Status: Pending
+Patch-Reason: the form of a select is chosen inside the TCG backend; no launcher, loader or environment setting reaches it.
+---
+SPDX-License-Identifier: MIT
+ tcg/riscv64/tcg-target.c.inc | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 717fb1569672ca34f2773805629145fe14ea002b..4255582351ecf571c00058629c87f654b94974e1 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -1596,6 +1596,12 @@ static void tcg_out_movcond_br1(TCGContext *s, TCGCond cond, TCGReg ret,
+     } else {
+         tcg_out_opc_imm(s, OPC_ADDI, ret, val, 0);
+     }
++    /*
++     * Skip two instructions, never one.  Andes AX45MP (mimpid 0xc43): a taken
++     * branch over a single instruction that writes rd without reading it,
++     * right after "load rd" + another miss, leaves rd wrong (mostly 0).
++     */
++    tcg_out_insn(s, encode_i(OPC_ADDI, TCG_REG_ZERO, TCG_REG_ZERO, 0));
+     ok = reloc_bimm12(branch, tcg_splitwx_to_rx(s->code_ptr));
+     tcg_debug_assert(ok);
+ }
