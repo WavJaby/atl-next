@@ -3855,9 +3855,9 @@ public class Main extends Activity {
     }
 
     /**
-     * The features line (app.rs FEATURES): "landscape=<bool> touchscreen=<bool> aep=<bool> gl-aep=<bool|threw ...> listed=<bool> gles=<hex> config=<hex> wifi=<bool> cameras=<n>": hasSystemFeature for an always-present,
+     * The features line (app.rs FEATURES): "landscape=<bool> touchscreen=<bool> aep=<bool> gl-aep=<bool|threw ...> listed=<bool> gles=<hex> config=<hex> wifi=<bool> cameras=<n> input=<i/i/i/i/i/i> req=<i/i/i/i>": hasSystemFeature for an always-present,
      * an absent and a probed feature; what this process's own ES 3 context lists (gl-aep); whether getSystemAvailableFeatures holds the always-present one, its GL ES entry (the one without a name)
-     * and the configuration's reqGlEsVersion; else what it threw.
+     * and the configuration's reqGlEsVersion; the Configuration's input fields (input: touchscreen/keyboard/navigation/keyboardHidden/hardKeyboardHidden/navigationHidden) and ConfigurationInfo's (req: reqTouchScreen/reqKeyboardType/reqNavigation/reqInputFeatures); else what it threw.
      */
     private String features() {
         try {
@@ -3879,13 +3879,19 @@ public class Main extends Activity {
             } catch (Throwable t) {
                 glAep = "threw " + t;
             }
+            android.content.res.Configuration c = getResources().getConfiguration();
+            android.content.pm.ConfigurationInfo info = am.getDeviceConfigurationInfo();
             return "landscape=" + pm.hasSystemFeature(landscape)
                     + " touchscreen=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
                     + " aep=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_OPENGLES_EXTENSION_PACK)
                     + " gl-aep=" + glAep + " listed=" + listed + " gles=0x" + Integer.toHexString(gles)
-                    + " config=0x" + Integer.toHexString(am.getDeviceConfigurationInfo().reqGlEsVersion)
+                    + " config=0x" + Integer.toHexString(info.reqGlEsVersion)
                     + " wifi=" + pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI)
-                    + " cameras=" + android.hardware.Camera.getNumberOfCameras();
+                    + " cameras=" + android.hardware.Camera.getNumberOfCameras()
+                    + " input=" + c.touchscreen + "/" + c.keyboard + "/" + c.navigation + "/" + c.keyboardHidden
+                    + "/" + c.hardKeyboardHidden + "/" + c.navigationHidden
+                    + " req=" + info.reqTouchScreen + "/" + info.reqKeyboardType + "/" + info.reqNavigation
+                    + "/" + info.reqInputFeatures;
         } catch (Throwable t) {
             return "threw " + t;
         }

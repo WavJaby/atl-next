@@ -238,6 +238,8 @@ pub struct Tasks<C> {
     state: Mutex<State<C>>,
     /// The host's UI language tag (BCP-47), fixed at start; every service's global configuration reads it here, none keeps a copy.
     locale: Option<String>,
+    /// The device declares FEATURE_TOUCHSCREEN, fixed at start
+    touchscreen: bool,
     /// [`DisplayModel::panel_half_turn`] of the display now, written under `state'`s lock; the sensor hub reads it per reading (sensor.rs `follow_panel`)
     panel_half_turn: Arc<AtomicBool>,
     /// by pid, each app process's window list receiver (lock order: this, then `state`)
@@ -324,6 +326,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
         Ok(Tasks {
             state: Mutex::new(State::new(declared, display)),
             locale,
+            touchscreen: false,
             panel_half_turn: Arc::new(AtomicBool::new(display.panel_half_turn)),
             sinks: Mutex::default(),
         })
@@ -351,6 +354,16 @@ impl<C: Clone + PartialEq> Tasks<C> {
         let st = self.lock();
         st.full_display()
             .unwrap_or_else(|| initial_size(&st.display, activity))
+    }
+
+    /// The tasks on a device that declares FEATURE_TOUCHSCREEN (off unless set).
+    pub fn with_touchscreen(mut self, declared: bool) -> Self {
+        self.touchscreen = declared;
+        self
+    }
+
+    pub fn touchscreen(&self) -> bool {
+        self.touchscreen
     }
 
     /// `--game-size-compat`: the games' desktop adaptation of size compat (size_compat::keeps_size); off unless set.
