@@ -3,6 +3,7 @@
 //! `NativeBridgeCallbacks` and the records it passes with clang's sizes and offsets asserted, and its entry shells (`Table`): one `unsafe extern "C"` function per field with the header's exact signature, panic-shielded, calling `crate::exports::<field>`, plus `NativeBridgeCallbacks::shells()` with `version` = `crate::exports::VERSION` (bridge controls 1 and 2, plan S11).
 //! A field added by an AOSP upgrade becomes a shell calling a function `exports` lacks: a compile error, not a silent null entry.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -928,6 +929,42 @@ fn headers_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Khronos' GL registry: `<command>` elements name their `<alias>`.
+const GL_XML: &str = "frameworks/native/opengl/tools/glgen2/registry/gl.xml";
+
+/// command -> the commands gl.xml aliases it to or from.
+fn gl_aliases(up: &Upstreams) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    for p in up.rerun_paths(&format!("aosp/{GL_XML}")) {
+        buildscript::rerun_if_changed(&p);
+    }
+    let path = up.aosp(GL_XML);
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let doc = roxmltree::Document::parse(&text).with_context(|| format!("parsing {GL_XML}"))?;
+    let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for command in doc.descendants().filter(|n| n.has_tag_name("command")) {
+        let child = |tag| command.children().find(move |n| n.has_tag_name(tag));
+        let (Some(proto), Some(alias)) = (child("proto"), child("alias")) else {
+            continue;
+        };
+        let name = proto
+            .children()
+            .find(|n| n.has_tag_name("name"))
+            .and_then(|n| n.text());
+        let (Some(name), Some(other)) = (name, alias.attribute("name")) else {
+            continue;
+        };
+        for (a, b) in [(name, other), (other, name)] {
+            aliases
+                .entry(a.to_owned())
+                .or_default()
+                .insert(b.to_owned());
+        }
+    }
+    ensure!(!aliases.is_empty(), "{GL_XML}: no <alias> read");
+    Ok(aliases)
 }
 
 /// A fn-pointer type: a pointer to a function.
@@ -2919,14 +2956,18 @@ fn bindings_table(
     // descriptors for a name with no row (engine/proc.rs): the lanes (both views' classes) and, for QEMU, the lane refusal of the parameters or, ILP32, the conversion the prototype waits for; a prototype whose classes do not resolve has none, so such a name traps by name
     code.push_str("/// Prototype descriptors by name: lanes, and the QEMU lane refusal of the parameters (None: carried). Engine/proc.rs binds a host answer for a name with no row by its descriptor.\npub const PROTOTYPES: &[(&str, Sig, Option<&str>)] = &[\n");
     let mut unclassified = Vec::new();
+    // name -> (lanes literal, refusal); a name the headers declare always has an entry, so engine/proc.rs can tell our gap from a name GLES lacks
+    let mut protos: BTreeMap<&str, (String, Option<&str>)> = BTreeMap::new();
     for (name, sig) in &guest_view.functions {
-        let Some(host_sig) = host_ir.functions.get(name) else {
-            continue;
-        };
-        let Ok((ret, params)) = atl_bridgegen::ilp32::lanes(sig, guest_view, host_sig, host_ir)
+        let Some(Ok((ret, params))) = host_ir
+            .functions
+            .get(name)
+            .map(|host_sig| atl_bridgegen::ilp32::lanes(sig, guest_view, host_sig, host_ir))
         else {
+            protos.insert(name, ("Sig::INT".to_owned(), Some("no lane classes")));
             continue;
         };
+        let host_sig = &host_ir.functions[name];
         // a `...` prototype refuses by name on every engine; the classifier sees fixed prototypes only
         let refused = atl_bridgegen::jni::variadic_refusal(sig);
         let pending = if equal_model || refused.is_some() {
@@ -2943,10 +2984,39 @@ fn bindings_table(
         let why = refused
             .or(pending)
             .or_else(|| atl_bridgegen::jni::lane_refusal(&params).filter(|_| qemu));
-        code.push_str(&format!(
-            "    ({name:?}, {}, {why:?}),\n",
-            sig_literal(ret, &params)
-        ));
+        protos.insert(name, (sig_literal(ret, &params), why));
+    }
+    // a GL name gl.xml aliases (either direction) to a declared one takes that one's descriptor
+    let mut aliased = Vec::new();
+    for (name, partners) in gl_aliases(up)? {
+        if protos.contains_key(name.as_str()) {
+            continue;
+        }
+        let mut known = partners
+            .iter()
+            .filter_map(|p| Some((protos.get(p.as_str())?, guest_view.functions.get(p)?)));
+        let Some(((sig, why), decl)) = known.next() else {
+            continue;
+        };
+        let mut why = *why;
+        if known.any(|((s, w), _)| (s, *w) != (sig, why)) {
+            why = Some("its gl.xml aliases differ");
+        }
+        // a guest function pointer handed to the host needs a shim, which only a row has
+        if std::iter::once(&decl.ret)
+            .chain(&decl.params)
+            .any(is_fn_ptr)
+        {
+            why = why.or(Some("pending: alias with a function pointer"));
+        }
+        aliased.push((name, sig.clone(), why));
+    }
+    for (name, (sig, why)) in &protos {
+        code.push_str(&format!("    ({name:?}, {sig}, {why:?}),\n"));
+    }
+    code.push_str(&format!("    // {} gl.xml aliases\n", aliased.len()));
+    for (name, sig, why) in &aliased {
+        code.push_str(&format!("    ({name:?}, {sig}, {why:?}),\n"));
     }
     ensure!(
         unclassified.is_empty(),

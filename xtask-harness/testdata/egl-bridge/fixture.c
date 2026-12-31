@@ -59,8 +59,22 @@ void qe_e(void) {
     if (a) qe_e_result = ((fn)a)(4, 0, 0);
 }
 
+/* (g): desktop glQueryCounter, which only the EXT name's prototype describes: the answer is called (id, GL_TIMESTAMP_EXT) */
+uintptr_t qe_g_answer;
+void qe_g(void) {
+    typedef void (*fn)(unsigned, unsigned);
+    fn f = (fn)eglGetProcAddress("glQueryCounter");
+    qe_g_answer = (uintptr_t)f;
+    if (f) f(7, 0x8E28u);
+}
+
+/* (h): a desktop-only name the host answers: NULL */
+uintptr_t qe_h(void) {
+    return (uintptr_t)eglGetProcAddress("glPolygonStipple");
+}
+
 /* (c), trap run only: a name no prototype describes; its answer is a named trap, so this call aborts the process */
 void qe_c(void) {
-    qe_gl_fn f = (qe_gl_fn)eglGetProcAddress("glAtlNoDescriptor");
+    qe_gl_fn f = (qe_gl_fn)eglGetProcAddress("eglAtlNoDescriptor");
     if (f) f();
 }

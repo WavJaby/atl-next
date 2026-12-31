@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `eglGetProcAddress` (GS2.2 G1): the guest's name in, the address the guest calls that name by out.
 //! A name with a row answers the row's exported entry, the address the guest's own import of that name resolves to (vdso.rs `intercept_symbol` records it), so a lookup and an import agree. The exported entry jumps to the row's stub, which is bound to the same host function as the row.
-//! A name with no row goes to the host's libEGL: NULL stays NULL; a host answer is bound by its prototype descriptor (`bindings::prototypes`), once per host address; a host answer with no descriptor, or whose parameters the QEMU crossing refuses, gets a named trap (P-a: not NULL, never the raw host pointer).
+//! A name with no row goes to the host's libEGL: NULL stays NULL; a host answer is bound by its prototype descriptor (`bindings::prototypes`), once per host address; the GLES headers' names and their gl.xml aliases have one. A `gl*` name with none is desktop GL: NULL as a GLES-only driver answers, logged once (Mesa answers every `gl*` name, so its pointer proves nothing). Any other host answer with no descriptor, or a refused one (our gap), gets a named trap (P-a: not NULL, never the raw host pointer).
 //! Vulkan's `vkGet*ProcAddr` would need the same route through its own libvulkan rows (not built, G9).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Mutex, PoisonError};
 
@@ -91,15 +91,18 @@ enum Answer {
     Bind(usize, Sig),
     /// a named trap, with why
     Trap(&'static str),
+    /// NULL for a GL name GLES lacks
+    NotGles,
 }
 
-fn decide(host: usize, proto: Option<(Sig, Option<&'static str>)>) -> Answer {
+fn decide(name: &str, host: usize, proto: Option<(Sig, Option<&'static str>)>) -> Answer {
     if host == 0 {
         return Answer::Null;
     }
     match proto {
         Some((sig, None)) => Answer::Bind(host, sig),
         Some((_, Some(why))) => Answer::Trap(why),
+        None if name.starts_with("gl") => Answer::NotGles,
         None => Answer::Trap("no prototype descriptor"),
     }
 }
@@ -197,6 +200,18 @@ fn prototype(name: &str) -> Option<(Sig, Option<&'static str>)> {
         .map(|&(_, sig, why)| (sig, why))
 }
 
+/// Logs a desktop-only name answered NULL, once per name.
+fn note_not_gles(name: &str) {
+    static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if seen.insert(name.to_owned()) {
+        atl_diag::refused(
+            "native-bridge",
+            &format!("eglGetProcAddress.not-gles.{name}"),
+        );
+    }
+}
+
 /// libEGL's `eglGetProcAddress` (bindings.rs `shim`): the guest's name in, the address its guest calls the name by out.
 pub(super) extern "C" fn get_proc_address(name: *const c_char) -> *const c_void {
     if name.is_null() {
@@ -209,8 +224,12 @@ pub(super) extern "C" fn get_proc_address(name: *const c_char) -> *const c_void 
     if let Some(at) = row_address(&name) {
         return at as *const c_void;
     }
-    let at = match decide(host_answer(&name), prototype(&name)) {
+    let at = match decide(&name, host_answer(&name), prototype(&name)) {
         Answer::Null => 0,
+        Answer::NotGles => {
+            note_not_gles(&name);
+            0
+        }
         Answer::Bind(host, sig) => guest_address(host, sig).unwrap_or_else(|| {
             unsupported(&format!(
                 "eglGetProcAddress({name}): the binding pool is used up"
@@ -229,20 +248,22 @@ mod tests {
     use super::*;
     use crate::engine::objects::Class;
 
-    /// A name with no row: no host answer gives NULL; a described host answer is bound by its descriptor; an undescribed or refused one is trapped.
+    /// A name with no row: no host answer gives NULL; a described host answer is bound by its descriptor; a refused or undescribed one is trapped, an undescribed `gl*` one answers NULL.
     #[test]
     fn fallback_decision() {
-        assert_eq!(decide(0, Some((Sig::ret(Class::Void), None))), Answer::Null);
+        let void = Sig::ret(Class::Void);
+        assert_eq!(decide("glX", 0, Some((void, None))), Answer::Null);
         assert_eq!(
-            decide(0x1000, Some((Sig::ret(Class::Void), None))),
-            Answer::Bind(0x1000, Sig::ret(Class::Void))
+            decide("glX", 0x1000, Some((void, None))),
+            Answer::Bind(0x1000, void)
         );
+        assert_eq!(decide("glX", 0x1000, None), Answer::NotGles);
         assert_eq!(
-            decide(0x1000, None),
+            decide("eglX", 0x1000, None),
             Answer::Trap("no prototype descriptor")
         );
         assert_eq!(
-            decide(0x1000, Some((Sig::INT, Some("refused")))),
+            decide("glX", 0x1000, Some((Sig::INT, Some("refused")))),
             Answer::Trap("refused")
         );
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `xtask test egl-bridge`: eglGetProcAddress through the identity engine (GS2.2 G1). An NDK x86_64 fixture (`xtask-harness/testdata/egl-bridge/fixture.c`, DT_NEEDED libEGL.so and libGLESv2.so -> the guest proxies) asks eglGetProcAddress for glVertexAttrib4f, glTexImage2D, glFinish, a host-described name with no row, a name nobody has, and a name with no prototype (the trap run). The host side is the recorder (atl-native-bridge example `egl_recorder`), staged as `/system/lib64/libEGL.so` and `libGLESv2.so` under the sandbox root (qemu_linker.rs `system_wrap`), no product change.
+//! `xtask test egl-bridge`: eglGetProcAddress through the identity engine (GS2.2 G1). An NDK x86_64 fixture (`xtask-harness/testdata/egl-bridge/fixture.c`, DT_NEEDED libEGL.so and libGLESv2.so -> the guest proxies) asks eglGetProcAddress for glVertexAttrib4f, glTexImage2D, glFinish, a host-described name with no row, a name nobody has, glQueryCounter (bound by its gl.xml alias), a desktop-only name (NULL), and a name with no prototype (the trap run). The host side is the recorder (atl-native-bridge example `egl_recorder`), staged as `/system/lib64/libEGL.so` and `libGLESv2.so` under the sandbox root (qemu_linker.rs `system_wrap`), no product change.
 //! Harness: `cargo test -p atl-native-bridge --test egl_bridge` (harness-less; checks a, f, b, d, e and the trap run c in its header), env as `nb-identity` (nb_identity.rs `identity_env`) with the fixture dir as the test library dir.
-//! Runs: plain (every check ok, exit 0); each break (feature `break-<name>`, atl-native-bridge build.rs `BREAKS`) turns its check red and exits nonzero: `egl_raw` -> a, `egl_nodedup` -> e; the trap run (`ATL_EGL_CASE=trap`) must abort naming glAtlNoDescriptor (check c).
+//! Runs: plain (every check ok, exit 0); each break (feature `break-<name>`, atl-native-bridge build.rs `BREAKS`) turns its check red and exits nonzero: `egl_raw` -> a, `egl_nodedup` -> e; the trap run (`ATL_EGL_CASE=trap`) must abort naming eglAtlNoDescriptor (check c).
 //! Output: `<out>/egl-bridge/`, one log per run. Default: mutating (builds the fixture, the recorder and the test; a break run rebuilds the package with its cfg).
 
 use std::ffi::OsString;
@@ -23,12 +23,12 @@ const RECORDER: &str = "egl_recorder";
 const TESTDATA: &str = "xtask-harness/testdata/egl-bridge";
 /// The prefix of the test's check lines (`egl-bridge: (<c>) ok`).
 const PREFIX: &str = "egl-bridge";
-const CHECKS: [char; 5] = ['a', 'b', 'd', 'e', 'f'];
+const CHECKS: [char; 7] = ['a', 'b', 'd', 'e', 'f', 'g', 'h'];
 /// (break, the check it must turn red): GS2.2 G1 break column.
 const BREAKS: [(&str, char); 2] = [("egl_raw", 'a'), ("egl_nodedup", 'e')];
 /// The trap run's stderr line: the named trap of a name no prototype describes (engine/proc.rs `named_trap`).
-pub(crate) const TRAP_LINE: &str =
-    "eglGetProcAddress(glAtlNoDescriptor): no host binding (no prototype descriptor)";
+const TRAP_LINE: &str =
+    "eglGetProcAddress(eglAtlNoDescriptor): no host binding (no prototype descriptor)";
 /// NDK API of the fixture: the lowest x86_64 one.
 const API: u32 = 21;
 /// Per run; a run that outlives it (a hung run) counts as failed.
@@ -181,7 +181,7 @@ fn one(
     Ok(())
 }
 
-/// The trap run (check c): `ATL_EGL_CASE=trap` calls the named trap; the process must abort (nonzero exit) with its stderr naming glAtlNoDescriptor.
+/// The trap run (check c): `ATL_EGL_CASE=trap` calls the named trap; the process must abort (nonzero exit) with its stderr naming eglAtlNoDescriptor.
 fn trap_run(
     root: &Path,
     dir: &Path,
@@ -212,7 +212,7 @@ fn trap_run(
     );
     ensure!(
         run.stderr.contains(TRAP_LINE),
-        "the abort does not name glAtlNoDescriptor (`{TRAP_LINE}`), log {}",
+        "the abort does not name eglAtlNoDescriptor (`{TRAP_LINE}`), log {}",
         log.display()
     );
     Ok(())

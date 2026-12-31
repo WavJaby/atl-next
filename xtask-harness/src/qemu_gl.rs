@@ -95,7 +95,10 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     })
 }
 
-/// The named trap (check o, tests/qemu_gl.rs `egl_trap_run`): `ATL_QEMU_GL_CASE=trap` runs that check alone. The process must abort with its stderr naming glAtlNoDescriptor; a clean exit or another stderr fails.
+/// The trap run's stderr: a prototype the crossing refuses (the reason follows).
+const TRAP_LINE: &str = "eglGetProcAddress(glDrawVkImageNV): no host binding (";
+
+/// The named trap (check o, tests/qemu_gl.rs `egl_trap_run`): `ATL_QEMU_GL_CASE=trap` runs that check alone. The process must abort with its stderr naming glDrawVkImageNV; a clean exit or another stderr fails.
 fn trap_run(root: &Path, dir: &Path, env: &[(&str, &Path)], wrap: &[OsString]) -> Result<()> {
     let mut cmd = Command::new("timeout");
     cmd.args(["-s", "KILL"])
@@ -131,8 +134,8 @@ fn trap_run(root: &Path, dir: &Path, env: &[(&str, &Path)], wrap: &[OsString]) -
         log.display()
     );
     ensure!(
-        run.stderr.contains(egl_bridge::TRAP_LINE),
-        "the abort does not name glAtlNoDescriptor, log {}",
+        run.stderr.contains(TRAP_LINE),
+        "the abort does not name glDrawVkImageNV, log {}",
         log.display()
     );
     Ok(())

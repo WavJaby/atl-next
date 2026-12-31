@@ -111,9 +111,9 @@ uint64_t qg_egl_path(qg_gpa_fn gpa) {
     return qg_path_length((PFNGLGETPATHLENGTHNVPROC)f);
 }
 
-// GS2.2 G1 named trap, its own run: a name no prototype describes; its answer aborts when called
+// GS2.2 G1 named trap, its own run: a name whose prototype the crossing refuses; its answer aborts when called
 uint64_t qg_egl_trap(qg_gpa_fn gpa) {
-    void (*f)(void) = (void (*)(void))gpa("glAtlNoDescriptor");
+    void (*f)(void) = (void (*)(void))gpa("glDrawVkImageNV");
     if (f) f();
     return 0;
 }

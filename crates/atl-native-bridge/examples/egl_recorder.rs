@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Recorder EGL / GLES library for the GS2.2 G1 gates (`egl-bridge`, and the fallback checks of `qemu-gl`): a host stand-in for `libEGL.so` and `libGLESv2.so`, staged as both names (one file). Test-only: a cargo example (cdylib), never staged by `xtask native`; the harness copies it to `/system/lib64/` in its sandbox root.
-//! `eglGetProcAddress` answers three names with a function of this library and NULL for every other: `glGetPathLengthNV` (a GL prototype the bridge describes; QEMU's fallback check, the gate registers no row for it), `eglQueryDevicesEXT` (a prototype with no row in either engine: identity's dedup check) and `glAtlNoDescriptor` (no prototype: the bridge must trap it). The GL functions record their argument words; `rec_take` returns the last call's words.
+//! `eglGetProcAddress` answers these names with a function of this library and NULL for every other: `glGetPathLengthNV` (a GL prototype the bridge describes; QEMU's fallback check, the gate registers no row for it), `eglQueryDevicesEXT` (a prototype with no row in either engine: identity's dedup check), `glQueryCounter` (only its gl.xml alias has a GLES prototype: the bridge must bind it), `glPolygonStipple` (desktop GL: the bridge must answer NULL), `eglAtlNoDescriptor` (no prototype: identity must trap it) and `glDrawVkImageNV` (a prototype the QEMU crossing refuses: it must trap it). The GL functions record their argument words; `rec_take` returns the last call's words.
 #![allow(
     clippy::missing_safety_doc,
     non_snake_case,
@@ -71,6 +71,11 @@ pub extern "C" fn glGetPathLengthNV(path: u32, start: i32, num: i32) -> f32 {
     PATH_LENGTH
 }
 
+/// Desktop `glQueryCounter`'s answer: the GLES headers declare only the `EXT` name.
+pub extern "C" fn glQueryCounter(id: u32, target: u32) {
+    record(vec![u64::from(id), u64::from(target)]);
+}
+
 /// `eglQueryDevicesEXT`'s answer: a prototype the table describes and no row holds (EGL_TRUE; the devices are never written). Identity's dedup check (`egl_bridge` check e) asks for it.
 pub extern "C" fn eglQueryDevicesEXT(max_devices: i32, devices: *mut c_void, num: *mut i32) -> u32 {
     record(vec![
@@ -84,7 +89,7 @@ pub extern "C" fn eglQueryDevicesEXT(max_devices: i32, devices: *mut c_void, num
 /// EGL 1.5 egl.h `EGL_TRUE`.
 const EGL_TRUE: u32 = 1;
 
-/// The answer for `glAtlNoDescriptor`: a function no prototype describes, so the bridge never calls it.
+/// The answer for the names the bridge must not bind, so it never calls this.
 extern "C" fn rec_no_descriptor() {
     record(vec![0xbad]);
 }
@@ -99,7 +104,10 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
     match name.to_bytes() {
         b"glGetPathLengthNV" => glGetPathLengthNV as *const () as *const c_void,
         b"eglQueryDevicesEXT" => eglQueryDevicesEXT as *const () as *const c_void,
-        b"glAtlNoDescriptor" => rec_no_descriptor as *const () as *const c_void,
+        b"glQueryCounter" => glQueryCounter as *const () as *const c_void,
+        b"glPolygonStipple" | b"eglAtlNoDescriptor" | b"glDrawVkImageNV" => {
+            rec_no_descriptor as *const () as *const c_void
+        }
         _ => std::ptr::null(),
     }
 }

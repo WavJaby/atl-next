@@ -411,7 +411,7 @@ enum Test {
     ///
     /// Needs what `nb-identity` needs (the x86_64 NB build incl. the guest `libOpenSLES` proxy, `xtask test app`). Logs in `<out>/sles-bridge/`.
     SlesBridge(sles_bridge::Args),
-    /// eglGetProcAddress through the identity engine (GS2.2 G1): an imported GL name equals the answer and the answer's call reaches a host recorder; a table-only name is callable; an unknown name is NULL; two answers for a described name are one address; a name no prototype describes traps by name (its own run). Needs what `nb-identity` needs (the x86_64 NB build incl. the guest `libEGL` and `libGLESv2` proxies, `xtask test app`). Logs in `<out>/egl-bridge/`.
+    /// eglGetProcAddress through the identity engine (GS2.2 G1): an imported GL name equals the answer and the answer's call reaches a host recorder; a table-only name is callable; an unknown name is NULL; a name only a gl.xml alias declares is bound, a desktop-only name is NULL; two answers for a described name are one address; a non-GL name no prototype describes traps by name (its own run). Needs what `nb-identity` needs (the x86_64 NB build incl. the guest `libEGL` and `libGLESv2` proxies, `xtask test app`). Logs in `<out>/egl-bridge/`.
     EglBridge(egl_bridge::Args),
     /// A CJK and an emoji code point each resolve to a real font file through the product's font list over the desktop's own fontconfig (host_fonts.rs); prints family + file per code point. A host without such a face is its own verdict (`host lacks a CJK font`), not a failure. `--break empty-dir` / `no-fallback` must leave the ok verdict.
     HostFonts(host_fonts::Args),

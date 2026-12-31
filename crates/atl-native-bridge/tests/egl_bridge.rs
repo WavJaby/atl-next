@@ -7,7 +7,9 @@
 //! b: eglGetProcAddress("glFinish"), a row the fixture never imports, answers a callable address that reaches the recorder;
 //! d: a name with no row and no host answer answers NULL;
 //! e: two answers for eglQueryDevicesEXT (a prototype the table describes, no row: the dedup path) are equal, and the answer's call returns EGL_TRUE from the recorder.
-//! c (trap run, its own process): eglGetProcAddress("glAtlNoDescriptor") answers a named trap; calling it aborts, naming the function (the harness checks the abort and its stderr line).
+//! g: eglGetProcAddress("glQueryCounter"), declared by the headers only as glQueryCounterEXT (gl.xml alias), answers an address whose call reaches the recorder;
+//! h: a desktop-only name the host answers (glPolygonStipple) answers NULL;
+//! c (trap run, its own process): eglGetProcAddress("eglAtlNoDescriptor") answers a named trap; calling it aborts, naming the function (the harness checks the abort and its stderr line).
 //! Breaks (feature `break-<name>`, build.rs `BREAKS`): `egl_raw` -> a and f red; `egl_nodedup` -> e red.
 //! Output: `egl-bridge: (<c>) ok` per check, `egl-bridge: (<c>) FAIL: <why>` otherwise; exit 0 when all pass.
 #![allow(
@@ -34,6 +36,8 @@ const GL_UNSIGNED_BYTE: u64 = 0x1401;
 const FINISH_MARK: u64 = 0x0f1;
 /// EGL 1.5 egl.h `EGL_TRUE`: eglQueryDevicesEXT's result (the recorder answers it).
 const EGL_TRUE: u32 = 1;
+/// gl2ext.h `GL_TIMESTAMP_EXT`.
+const GL_TIMESTAMP_EXT: u64 = 0x8E28;
 /// The recorder's last-call words the gate reads at most.
 const WORDS: usize = 16;
 
@@ -89,8 +93,9 @@ struct Rec {
 }
 
 impl Rec {
-    fn open() -> Result<Rec, String> {
-        let path = CString::new(format!("{}/libGLESv2.so", atl_android_paths::SYSTEM_LIB))
+    /// The staged copy `lib`: each name is its own file, so its own last call.
+    fn open(lib: &str) -> Result<Rec, String> {
+        let path = CString::new(format!("{}/{lib}", atl_android_paths::SYSTEM_LIB))
             .map_err(|e| e.to_string())?;
         // SAFETY: dlopen by path, RTLD_NOLOAD: no load, no constructors.
         let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
@@ -255,9 +260,36 @@ fn check_e(fx: &mut Fx) -> Result<String, String> {
     Ok(format!("answer {first:#x} twice"))
 }
 
-/// The plain run: checks a, f, b, d, e.
+fn check_g(fx: &mut Fx, rec: &Rec) -> Result<String, String> {
+    fx.step("qe_g")?;
+    let answer = fx.word("qe_g_answer")?;
+    if answer == 0 {
+        return Err("eglGetProcAddress(glQueryCounter) = NULL, the host answers it".to_owned());
+    }
+    let got = rec.last()?;
+    if got != [7, GL_TIMESTAMP_EXT] {
+        return Err(format!(
+            "the recorder saw {got:x?}, want [7, {GL_TIMESTAMP_EXT:#x}]"
+        ));
+    }
+    Ok(format!("answer {answer:#x}"))
+}
+
+fn check_h(fx: &mut Fx) -> Result<String, String> {
+    let answer = fx.step("qe_h")?;
+    if answer != 0 {
+        return Err(format!(
+            "eglGetProcAddress(glPolygonStipple) = {answer:#x}, want NULL"
+        ));
+    }
+    Ok("NULL".to_owned())
+}
+
+/// The plain run: checks a, f, b, d, e, h, g (g last: an unbound answer aborts on its call).
 fn plain(g: &mut Guest, dlsym: usize, h: usize) -> Result<bool, String> {
-    let rec = Rec::open()?;
+    let rec = Rec::open("libGLESv2.so")?;
+    // the copy that answers eglGetProcAddress: a function it hands out records there
+    let egl = Rec::open("libEGL.so")?;
     let mut fx = Fx { g, dlsym, h };
     let mut ok = true;
     ok &= report('a', check_a(&mut fx, &rec));
@@ -265,6 +297,8 @@ fn plain(g: &mut Guest, dlsym: usize, h: usize) -> Result<bool, String> {
     ok &= report('b', check_b(&mut fx, &rec));
     ok &= report('d', check_d(&mut fx));
     ok &= report('e', check_e(&mut fx));
+    ok &= report('h', check_h(&mut fx));
+    ok &= report('g', check_g(&mut fx, &egl));
     Ok(ok)
 }
 
@@ -311,7 +345,7 @@ fn trap(env: &common::Nb) -> Result<(), String> {
         h,
     };
     fx.step("qe_c")?;
-    Err("the named trap for glAtlNoDescriptor returned: it did not abort".to_owned())
+    Err("the named trap for eglAtlNoDescriptor returned: it did not abort".to_owned())
 }
 
 fn main() -> ExitCode {

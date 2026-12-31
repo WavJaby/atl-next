@@ -4,7 +4,7 @@
 //! Env (xtask qemu_gl.rs sets it; unset prints SKIP): ATL_ENGINE_SO (the engine `.so`), ATL_QEMU_GL_FIXTURE (fixture.c, built static).
 //! Expected values are the fixture's literals, written out here again (never read from the engine); GL enum values from gl2.h / gl2ext.h.
 //! Checks: (s) started; (b) every GL name below is a Generic row of libGLESv2.so whose result class is its prototype's (void, glGetPathLengthNV GLfloat); (c) glClearColor; (u) glUniform4f; (d) glDepthRangef; (t) glTexParameterf; (a) glVertexAttrib4f; (i) glTexImage2D, 9 arguments, pixels the guest's first stack word; (j) glTexSubImage2D, likewise; (k) glCompressedTexImage2D, 8 arguments; (n) glGetPathLengthNV's arguments, and the guest got [`PATH_LENGTH`]'s bits back.
-//! GS2.2 G1 (eglGetProcAddress, `egl_checks`): the fixture asks the binding of eglGetProcAddress for a name and calls the answer. (e) glVertexAttrib4f, a row the fixture imports (fp arguments): the answer is the row's guest address, and the call reaches the recorder. (f) glTexImage2D, likewise (9 arguments, the ninth on the stack). (g) glFinish, a row the fixture never imports (its arguments: one mark word). (h) a name no row or host answer has: NULL. (p) fallback, a name with no row that the SYSTEM_LIB recorder (`examples/egl_recorder.rs`) answers: two answers are one address, and the answer's call returns its fp result bit for bit (`egl_fallback_checks`). (o) the named trap for a name no prototype describes, in its own run (`ATL_QEMU_GL_CASE=trap`, `egl_trap_run`): the process aborts naming it.
+//! GS2.2 G1 (eglGetProcAddress, `egl_checks`): the fixture asks the binding of eglGetProcAddress for a name and calls the answer. (e) glVertexAttrib4f, a row the fixture imports (fp arguments): the answer is the row's guest address, and the call reaches the recorder. (f) glTexImage2D, likewise (9 arguments, the ninth on the stack). (g) glFinish, a row the fixture never imports (its arguments: one mark word). (h) a name no row or host answer has: NULL. (p) fallback, a name with no row that the SYSTEM_LIB recorder (`examples/egl_recorder.rs`) answers: two answers are one address, and the answer's call returns its fp result bit for bit (`egl_fallback_checks`). (o) the named trap for a prototype the crossing refuses, in its own run (`ATL_QEMU_GL_CASE=trap`, `egl_trap_run`): the process aborts naming it.
 //! Output: `qemu-gl: (x) ok` per check, `(x) FAIL <why>` otherwise, exit 0 when all pass.
 #![allow(clippy::print_stdout, reason = "test harness output is its verdict")]
 
@@ -521,10 +521,10 @@ fn egl_fallback_checks(table: u64, gpa: u64) -> bool {
     check('p', verdict)
 }
 
-/// GS2.2 G1 named trap, its own process (`ATL_QEMU_GL_CASE=trap`, check o): entry 15 asks for a name no prototype describes and calls the answer. The trap aborts the process, naming the function; a return is a failure.
+/// GS2.2 G1 named trap, its own process (`ATL_QEMU_GL_CASE=trap`, check o): entry 15 asks for a name whose prototype the crossing refuses and calls the answer. The trap aborts the process, naming the function; a return is a failure.
 fn egl_trap_run(table: u64, gpa: u64) -> ExitCode {
     let _ = qemu::call(entry(table, 15), &[gpa]);
-    println!("qemu-gl: (o) FAIL the named trap for glAtlNoDescriptor returned: it did not abort");
+    println!("qemu-gl: (o) FAIL the named trap for glDrawVkImageNV returned: it did not abort");
     ExitCode::FAILURE
 }
 
