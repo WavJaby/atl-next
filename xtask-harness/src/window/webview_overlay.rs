@@ -7,12 +7,15 @@
 //! page's button reaches the page: title tap1), then three Escs (AOSP BACK semantics through the Esc -> Back adaptation; `--esc-back`): esc-page-back (WebView.canGoBack -> goBack),
 //! esc-dismiss (no history left -> the SDK's onBackPressed removes the WebView), esc-game (the WebView gone -> the activity's back). tap-focus: a mouse click focuses the WebView, a touch tap does not
 //! (`--tap-origin`, [`tap_focus_check`]); esc-keys: each Esc goes to the focused View ([`esc_targets`]); focus-return: once the WebView is removed, focus is on the GL view again. hidden-preload: a second WebView loaded under an INVISIBLE parent (Angry Birds 2's survey SDK) is never placed and takes no click. software-layer: a third WebView under a software-layer ancestor (Angry Birds 2's account panel) is placed at its View's rectangle. Without `--esc-back` (AOSP's map: Esc has no fallback) no back follows.
+//! Covering rule (web process priority): covering-normal (the full-window survey: the normal nice), then, the survey gone, a second page the gate steps with a key: covering-added, covering-60, covering-40,
+//! see-through-over-game, covering-opaque, removed-background ([`STEPS`]).
 
 use std::path::Path;
 use std::time::Duration;
 
 #[cfg(test)]
 use super::Sub;
+use super::webview;
 use super::{ACK_WAIT, Checks, Liveness, line_timed, seen_at, widgets};
 use crate::composer::word;
 use crate::wait::{Miss, Wait, until, within};
@@ -80,6 +83,34 @@ const ESC_UP_NONE: &str = " action 1 code 111 fallback none";
 /// case: window made taller, page kept its old height). The check runs on the last one.
 const RESIZES: [(i32, i32, u32); 2] = [(720, 400, 4242), (720, 800, 4243)];
 const RESIZE: (i32, i32, u32) = RESIZES[1];
+/// input-event-codes.h KEY_N: Main.java's next step of the covering rule.
+const KEY_N: u32 = 49;
+/// Main.java's line once a step (addStep) is applied, the step's name after it.
+const STEP: &str = "AtlWindow: wvo step ";
+/// The first nice reading: the full-window page over the game.
+const COVERING: &str = "covering";
+
+/// The covering rule's steps after the survey is gone (Main.java addStep), in order: the step, its sub-gate, whether the page then covers the window, whether the verdict is to stay.
+const STEPS: [(&str, &str, bool, bool); 6] = [
+    ("full", "covering-added", true, false),
+    // over 1/2 once covering
+    ("sixty", "covering-60", true, true),
+    ("forty", "covering-40", false, false),
+    // see-through, the game's surface under it
+    ("seethrough", "see-through-over-game", false, true),
+    ("opaque", "covering-opaque", true, false),
+    // destroyed while still in the tree: only the engine knows
+    ("destroyed", "removed-background", false, false),
+];
+
+fn step_nice(covers: bool) -> i32 {
+    if covers {
+        webview::covering_nice()
+    } else {
+        webview::SMALL_PAGE_NICE
+    }
+}
+
 /// Wheel notches down: any positive count scrolls a page taller than the window; 3 = one typical wheel flick.
 const WHEEL_NOTCHES: i32 = 3;
 
@@ -138,6 +169,11 @@ fn software_rect(app: &str) -> Option<[i64; 4]> {
     v.try_into().ok()
 }
 
+/// The log before the covering rule's steps, whose page is one more sideband stream: what the survey's own sub-gates read.
+fn before_steps(app: &str) -> &str {
+    app.split(STEP).next().unwrap_or(app)
+}
+
 /// Sub-gate software-layer: the WebView under a software-layer ancestor (Angry Birds 2's account panel) is placed where the View is: some stream's placement `dst` is the fixture's rectangle.
 /// AOSP: its page shows at the View's place; on ATL nothing places the carrier's layer unless the provider does (RenderThread never sees a RenderNode under a software layer).
 fn software_layer_check(app: &str) -> Result<String, String> {
@@ -159,7 +195,7 @@ fn preload_check(app: &str) -> Result<String, String> {
         return Err(format!("no `{PRELOAD_LOADED}` line"));
     }
     let software = software_streams(app);
-    let mut streams: Vec<&str> = placements(app)
+    let mut streams: Vec<&str> = placements(before_steps(app))
         .into_iter()
         .map(|(s, _)| s)
         .filter(|s| !software.contains(s))
@@ -312,7 +348,18 @@ pub fn checks(
         ("esc-game", game),
         ("focus-return", focus_return_check(app)),
         ("software-layer", software_layer_check(app)),
+        (
+            "covering-normal",
+            webview::nice_check(liveness, COVERING, webview::covering_nice()),
+        ),
     ];
+    let mut subs = subs;
+    // the steps need the survey gone, which only the Esc -> Back adaptation does
+    if esc_back {
+        subs.extend(STEPS.map(|(step, sub, covers, _)| {
+            (sub, webview::nice_check(liveness, step, step_nice(covers)))
+        }));
+    }
     let timed = vec![
         line_timed(
             (
@@ -349,7 +396,7 @@ fn resize_check(app: &str) -> Result<String, String> {
             RESIZE.0
         ));
     }
-    let dst = last_placed(app).ok_or("no sideband placement line")?;
+    let dst = last_placed(before_steps(app)).ok_or("no sideband placement line")?;
     if dst != [0, 0, i64::from(w), i64::from(h)] {
         return Err(format!("last placement dst={dst:?}, window {w}x{h}"));
     }
@@ -406,7 +453,7 @@ fn esc(proxy: &Proxy) -> Result<(), String> {
 }
 
 /// The probe: configure acked, page loaded and painted; resize; click the page's button; three Escs, each waiting for its answer (a missing answer is its sub-gate's failure, not the probe's).
-pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness, Miss> {
+pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin, atld: u32) -> Result<Liveness, Miss> {
     until(&Wait::event(
         "configure-ack",
         "the window never acked a configure",
@@ -433,6 +480,12 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
         seen_at(seen, &mut absent);
     }
     std::thread::sleep(PAINT_SETTLE);
+    let mut web_nice = vec![webview::nice_at(
+        atld,
+        COVERING,
+        webview::covering_nice(),
+        false,
+    )];
     // each resize waits for its answers, not a fixed time ([`resize_answered`]); one never answered is the resize sub-gate's failure, and the probe goes on after ACK_WAIT
     for (w, h, serial) in RESIZES {
         let layouts = std::fs::read_to_string(app_log)
@@ -533,8 +586,27 @@ pub fn drive(proxy: Proxy, app_log: &Path, origin: TapOrigin) -> Result<Liveness
             &mut absent,
         );
     }
+    // without a dismissal (AOSP map) the survey still covers: no steps
+    if std::fs::read_to_string(app_log).is_ok_and(|t| t.contains(BACK_DISMISSED)) {
+        for (step, _, covers, still) in STEPS {
+            proxy.inject_key(KEY_N, true).map_err(|e| e.to_string())?;
+            proxy.inject_key(KEY_N, false).map_err(|e| e.to_string())?;
+            let line = format!("{STEP}{step}");
+            if !widgets::wait_until(
+                "step",
+                app_log,
+                INPUT_WAIT,
+                |t| t.contains(&line),
+                &mut absent,
+            ) {
+                break;
+            }
+            web_nice.push(webview::nice_at(atld, step, step_nice(covers), still));
+        }
+    }
     Ok(Liveness {
         absent,
+        web_nice,
         ..Liveness::default()
     })
 }
@@ -545,7 +617,17 @@ mod tests {
 
     /// Every sub-gate's result, timed ones as measured (no probe: nothing excused).
     fn all_subs(app: &str, esc_back: bool, focused: bool) -> Vec<Sub> {
-        let c = checks(app, esc_back, focused, &Err("no probe".to_owned()));
+        let at = |step: &str, covers: bool| webview::NiceAt {
+            step: step.to_owned(),
+            nices: vec![step_nice(covers)],
+        };
+        let probed = Ok(Liveness {
+            web_nice: std::iter::once(at(COVERING, true))
+                .chain(STEPS.map(|(step, _, covers, _)| at(step, covers)))
+                .collect(),
+            ..Liveness::default()
+        });
+        let c = checks(app, esc_back, focused, &probed);
         c.subs
             .into_iter()
             .chain(c.timed.into_iter().map(|t| t.sub))
@@ -634,6 +716,11 @@ mod tests {
             "x AtlWindow: wvo preload finished\ny atl-platform-ui: sideband [1, 6] placed dst=0,0,720,520 clip=0,0,720,520 alpha=1\n",
         );
         assert!(preload_check(&shown).is_err());
+        // the steps' page, a later stream, is not the preload's
+        let stepped = format!(
+            "{ok}x {STEP}full\ny atl-platform-ui: sideband [1, 8] placed dst=0,0,720,520 clip=0,0,720,520 alpha=1\n"
+        );
+        assert!(preload_check(&stepped).is_ok());
         let tapped = format!("{ok}x AtlWindow: wvo preload title ptap\n");
         assert!(preload_check(&tapped).is_err());
         let stale = ok.replace("dst=0,0,720,520", "dst=0,0,960,600");

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+atl-thread-tier = { path = "../crates/atl-thread-tier" }
 anyhow.workspace = true
 atl = { path = "../crates/atl" }
 # the dexopt call the dexopt gate drives (dexopt_gate.rs)

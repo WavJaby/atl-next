@@ -2,6 +2,7 @@
 package com.example.atlwebviewoverlay;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
@@ -108,6 +109,9 @@ public class Main extends Activity {
             public boolean onKey(View v, int keyCode, KeyEvent event) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     Log.i(TAG, "wvo gl key " + keyCode);
+                    if (keyCode == KeyEvent.KEYCODE_N) {
+                        addStep();
+                    }
                 }
                 return false;
             }
@@ -167,6 +171,55 @@ public class Main extends Activity {
         Log.i(TAG, "wvo web added");
         addPreload();
         addSoftwareLayer();
+    }
+
+    private WebView stepped;
+    private int steps;
+
+    /**
+     * The next step of the covering rule, once the survey is gone: a page over the game, then 60 % and 40 % of the height, then full and see-through, opaque again, and destroyed while still in
+     * the tree. Logs `wvo step <name>`.
+     */
+    private void addStep() {
+        String step;
+        switch (steps++) {
+            case 0:
+                stepped = new WebView(this);
+                stepped.loadData("<html><body>step</body></html>", "text/html", null);
+                root.addView(stepped, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                step = "full";
+                break;
+            case 1:
+                height(root.getHeight() * 6 / 10);
+                step = "sixty";
+                break;
+            case 2:
+                height(root.getHeight() * 4 / 10);
+                step = "forty";
+                break;
+            case 3:
+                height(FrameLayout.LayoutParams.MATCH_PARENT);
+                stepped.setBackgroundColor(Color.TRANSPARENT);
+                step = "seethrough";
+                break;
+            case 4:
+                stepped.setBackgroundColor(Color.WHITE);
+                step = "opaque";
+                break;
+            case 5:
+                stepped.destroy();
+                step = "destroyed";
+                break;
+            default:
+                return;
+        }
+        Log.i(TAG, "wvo step " + step);
+    }
+
+    private void height(int h) {
+        ViewGroup.LayoutParams lp = stepped.getLayoutParams();
+        lp.height = h;
+        stepped.setLayoutParams(lp);
     }
 
     /** The software-layer WebView's place in its holder: a corner, clear of the centre the gate clicks; px. */

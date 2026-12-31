@@ -366,10 +366,21 @@ fn write_reply(reply: impl AsFd, r: &Reply) -> io::Result<()> {
     Ok(())
 }
 
-/// One received packet: the request (or why it does not decode) and its fds.
-type Packet = (Result<Request, Refusal>, Vec<OwnedFd>);
+/// The one packet without fds and without a reply.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Covers {
+    covers: bool,
+}
 
-/// The next packet, None at end of channel. A packet over [`MAX_MESSAGE`], with truncated fds, or not JSON decodes as a refusal.
+/// One received packet.
+enum Packet {
+    /// The request (or why it does not decode) and its fds.
+    Request(Result<Request, Refusal>, Vec<OwnedFd>),
+    Covers(bool),
+}
+
+/// The next packet, None at end of channel. No fds and a [`Covers`] body: that. Any other is a request; one without [`FDS`] fds, over [`MAX_MESSAGE`], with truncated fds, or not JSON decodes as a refusal.
 fn next(channel: BorrowedFd<'_>) -> io::Result<Option<Packet>> {
     let mut buf = vec![0u8; MAX_MESSAGE + 1];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(FDS))];
@@ -389,6 +400,14 @@ fn next(channel: BorrowedFd<'_>) -> io::Result<Option<Packet>> {
     if got.bytes == 0 && fds.is_empty() {
         return Ok(None);
     }
+    if fds.is_empty()
+        && !got
+            .flags
+            .intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC)
+        && let Ok(Covers { covers }) = serde_json::from_slice(&buf[..got.bytes.min(buf.len())])
+    {
+        return Ok(Some(Packet::Covers(covers)));
+    }
     let req = if got.flags.contains(ReturnFlags::CTRUNC) || fds.len() != FDS {
         Err(refuse("fds", format!("{} fds", fds.len())))
     } else if got.bytes > MAX_MESSAGE || got.flags.contains(ReturnFlags::TRUNC) {
@@ -396,17 +415,35 @@ fn next(channel: BorrowedFd<'_>) -> io::Result<Option<Packet>> {
     } else {
         serde_json::from_slice(&buf[..got.bytes]).map_err(|e| refuse("decode", e.to_string()))
     };
-    Ok(Some((req, fds)))
+    Ok(Some(Packet::Request(req, fds)))
 }
 
-/// The broker's side: answers each request on `channel` until the app's end closes. `start` gets an admitted plan and the request's fds (WebKit's socket, stdout, stderr: the reply
-/// socket is kept here). A packet without a reply socket is counted and dropped (nothing to answer on).
-pub fn serve(
-    channel: impl AsFd,
-    app: &AppView,
-    mut start: impl FnMut(&Plan, [OwnedFd; 3]) -> Reply,
-) -> io::Result<()> {
-    while let Some((req, fds)) = next(channel.as_fd())? {
+/// What [`serve`] hands on, on the channel's one thread.
+pub trait Handler {
+    /// Starts an admitted `plan`; `fds`: WebKit's socket, stdout, stderr.
+    fn start(&mut self, plan: &Plan, fds: [OwnedFd; 3]) -> Reply;
+    /// Whether a page of the app covers its window now.
+    fn covers(&mut self, covers: bool);
+}
+
+/// The app's side: tells the broker on `channel` (the fd [`FD_ENV`] names) whether a page covers the window.
+pub fn report_covers(channel: impl AsFd, covers: bool) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&Covers { covers }).map_err(io::Error::other)?;
+    send(channel, &bytes, SendFlags::empty())?;
+    Ok(())
+}
+
+/// The broker's side: answers each request on `channel` until the app's end closes. The reply socket is kept here, not handed to `handler`.
+/// A request without a reply socket is counted and dropped (nothing to answer on).
+pub fn serve(channel: impl AsFd, app: &AppView, handler: &mut impl Handler) -> io::Result<()> {
+    while let Some(packet) = next(channel.as_fd())? {
+        let (req, fds) = match packet {
+            Packet::Covers(covers) => {
+                handler.covers(covers);
+                continue;
+            }
+            Packet::Request(req, fds) => (req, fds),
+        };
         let req = req.map_err(|r| {
             atl_diag::refused(INTERFACE, r.what);
             Reply::Refused {
@@ -418,7 +455,7 @@ pub fn serve(
             continue;
         };
         let answer = match req.and_then(|r| admit(&r, app)) {
-            Ok(plan) => start(&plan, [socket, stdout, stderr]),
+            Ok(plan) => handler.start(&plan, [socket, stdout, stderr]),
             Err(refusal) => refusal,
         };
         // a shim that went away is no error of the channel's
@@ -791,18 +828,45 @@ mod tests {
             .map_or(0, |(_, _, n)| n)
     }
 
+    #[derive(Default)]
+    struct Seen {
+        started: usize,
+        covers: Vec<bool>,
+    }
+
+    impl Handler for Seen {
+        fn start(&mut self, _: &Plan, _: [OwnedFd; 3]) -> Reply {
+            self.started += 1;
+            Reply::Started { pid: 5 }
+        }
+
+        fn covers(&mut self, covers: bool) {
+            self.covers.push(covers);
+        }
+    }
+
+    /// Covering reports reach the handler in order, take no reply and count as no refusal.
+    #[test]
+    fn covers_reaches_the_handler() {
+        let (app_end, broker) = pair();
+        for covers in [true, false, true] {
+            report_covers(&app_end, covers).expect("send");
+        }
+        drop(app_end);
+        let mut seen = Seen::default();
+        serve(&broker, &app(), &mut seen).expect("serve");
+        assert_eq!(seen.covers, [true, false, true]);
+        assert_eq!(seen.started, 0);
+    }
+
     /// Over a real channel: a refused program is answered `refused` and counted, `start` never runs; packets with the wrong fd count are counted too.
     #[test]
     fn channel_refuses_and_counts() {
         let (shim, broker) = pair();
         let server = std::thread::spawn(move || {
-            let mut started = 0;
-            serve(&broker, &app(), |_, _| {
-                started += 1;
-                Reply::Started { pid: 5 }
-            })
-            .expect("serve");
-            started
+            let mut seen = Seen::default();
+            serve(&broker, &app(), &mut seen).expect("serve");
+            seen.started
         });
         let before = count("program");
         let (reply_ours, reply_theirs) = pair();

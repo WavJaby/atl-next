@@ -410,6 +410,8 @@ pub enum WebSetting {
     DefaultCharset = 18,
     /// WebSettings.setSupportMultipleWindows: no engine setting; the backend reports [`WebEvent::PopupRequested`] only while on (default off).
     SupportMultipleWindows = 19,
+    /// Not a WebSettings value: a page of the view covers its app's window (default off). The backend runs the app's web processes at the normal priority while any view has it on.
+    CoversWindow = 20,
 }
 
 /// The value kinds of settings.
@@ -434,7 +436,8 @@ impl WebSetting {
             | Self::AllowFileAccessFromFileUrls
             | Self::JavaScriptCanOpenWindowsAutomatically
             | Self::AutoLoadImages
-            | Self::SupportMultipleWindows => SettingKind::Bool,
+            | Self::SupportMultipleWindows
+            | Self::CoversWindow => SettingKind::Bool,
             Self::MinimumFontSize | Self::DefaultFontSize | Self::DefaultMonospaceFontSize => {
                 SettingKind::Int
             }

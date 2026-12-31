@@ -2,13 +2,13 @@
 //! Stage `webview-ad` of `xtask test window`: a game's rewarded ad (A8's UnityAds, maintainer 2026-12-20): the game's activity (an animating GLSurfaceView) starts a second activity of the same task whose
 //! content is a full-window WebView with an animating page (xtask-harness/testdata/webview-ad). UI mode on the nested labwc with the desktop's mouse-as-one-finger adaptation on, as the maintainer's desktop
 //! runs it; every click goes through the Wayland proxy, so it takes the real GTK path (the toolkit's button events, the sideband gate), not a headless injection.
-//! Sub-gates ([`checks`]): ad-shown (the second activity's WebView laid out and loaded), click-order (every click reaches the page as mousedown, mouseup, click, in that order and nothing else).
+//! Sub-gates ([`checks`]): ad-web-normal (the full-window ad's web process runs at the normal nice), ad-shown (the second activity's WebView laid out and loaded), click-order (every click reaches the page as mousedown, mouseup, click, in that order and nothing else).
 //! The ad's close button is HTML inside the WebView, so a click whose press the page gets after its release is no click at all (sideband.rs, the gate that holds each event until Android's dispatch claims it).
 
 use std::path::Path;
 use std::time::Duration;
 
-use super::{ACK_WAIT, Checks, Liveness, widgets};
+use super::{ACK_WAIT, Checks, Liveness, webview, widgets};
 use crate::composer::word;
 use crate::wait::{Miss, Wait, until};
 use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
@@ -19,6 +19,8 @@ pub const FIXTURE: &str = "xtask-harness/testdata/webview-ad";
 pub const MARKER: &str = "AtlWindow: onResume reached";
 /// The app's log level: the platform module's debug records carry the gate's hold / claim / replay trace of each click (sideband.rs), which the failure report quotes.
 pub const APP_LOG: &str = "RUST_LOG=info,atl_composer=debug,atl_platform_ui_linux=debug";
+/// The step of the ad's nice reading: its full-window page up.
+const AD_STEP: &str = "ad";
 /// The ad page's `onPageFinished` (AdActivity.java).
 const LOADED: &str = "AtlWindow: wva ad page finished";
 /// The ad WebView's layout: `wva ad layout window=<w>x<h>`.
@@ -89,7 +91,7 @@ fn click_order_check(app: &str, clicks: usize) -> Result<String, String> {
 }
 
 /// The sub-gates.
-pub fn checks(app: &str) -> Checks {
+pub fn checks(app: &str, liveness: &Result<Liveness, String>) -> Checks {
     let ad_shown = match (app.contains(LOADED), window_size(app)) {
         (true, Some((w, h))) if w > 0 && h > 0 && app.contains(READY) => Ok(format!(
             "the second activity's WebView loaded at {w}x{h}, its page script ran"
@@ -104,13 +106,17 @@ pub fn checks(app: &str) -> Checks {
         subs: vec![
             ("ad-shown", ad_shown),
             ("click-order", click_order_check(app, CLICKS)),
+            (
+                "ad-web-normal",
+                webview::nice_check(liveness, AD_STEP, webview::covering_nice()),
+            ),
         ],
         timed: Vec::new(),
     }
 }
 
 /// The probe: configure acked, the ad's page loaded and animating; the pointer enters; [`CLICKS`] clicks, each waiting for its page events (a missing answer is the click-order sub-gate's failure, not the probe's).
-pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
+pub fn drive(proxy: Proxy, app_log: &Path, atld: u32) -> Result<Liveness, Miss> {
     until(&Wait::event(
         "configure-ack",
         "the window never acked a configure",
@@ -127,6 +133,12 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
     ))?;
     std::thread::sleep(PAINT_SETTLE);
     super::await_presented(app_log)?;
+    let web_nice = vec![webview::nice_at(
+        atld,
+        AD_STEP,
+        webview::covering_nice(),
+        false,
+    )];
     let text = std::fs::read_to_string(app_log).map_err(|e| e.to_string())?;
     let (ox, oy) = super::content_origin(&text)?;
     let (cw, ch) =
@@ -164,6 +176,7 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
     }
     Ok(Liveness {
         absent,
+        web_nice,
         ..Liveness::default()
     })
 }
@@ -222,7 +235,15 @@ mod tests {
             log(&["ready"]),
             log(&clicks)
         );
-        assert!(checks(&app).subs.iter().all(|(_, r)| r.is_ok()));
-        assert!(checks("").subs.iter().all(|(_, r)| r.is_err()));
+        let probed = Ok(Liveness {
+            web_nice: vec![webview::NiceAt {
+                step: AD_STEP.to_owned(),
+                nices: vec![webview::covering_nice()],
+            }],
+            ..Liveness::default()
+        });
+        assert!(checks(&app, &probed).subs.iter().all(|(_, r)| r.is_ok()));
+        let none = Err("no probe".to_owned());
+        assert!(checks("", &none).subs.iter().all(|(_, r)| r.is_err()));
     }
 }

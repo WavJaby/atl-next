@@ -2006,9 +2006,15 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_isPaused,
 });
 
 // WebView.setBackgroundColor hands the colour to the provider only (WebView.java:3072): the page's background is the one there is
-provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_setBackgroundColor, (env, n, color: i32) -> () = (), {
+provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_backgroundColor, (env, n, color: i32) -> () = (), {
     let _ = env;
     n.view.set_background_color(color as u32);
+});
+
+// not an app setting: the provider's verdict for the web processes' priority (the engine reports it)
+provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_coversWindow, (env, n, covers: u8) -> () = (), {
+    let _ = env;
+    n.view.set_setting(WebSetting::CoversWindow, &SettingValue::Bool(covers != 0));
 });
 
 // the carrier is a transient view: the WebView's size and window visibility reach it only through these (add_carrier)
@@ -2027,7 +2033,7 @@ provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_sizeChang
     delete_local(env, c);
 });
 
-provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_onWindowVisibilityChanged, (env, n, visibility: i32) -> () = (), {
+provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_windowVisibility, (env, n, visibility: i32) -> () = (), {
     tracing::info!("webview[{}]: window visibility {visibility}", n.shared.id.get());
     let c = carrier(env, n);
     if c.is_null() {
@@ -2048,11 +2054,10 @@ const SOFTWARE_LAYER: &str = "webview.carrier.software-layer";
 const LAYER_TYPE_SOFTWARE: i32 = 1;
 
 // every frame (ViewTreeObserver.OnPreDrawListener, registered while attached); never cancels the draw
-provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_onPreDraw, (env, n) -> u8 = 1, {
+provider_native!(Java_com_android_webview_chromium_WebViewProviderImpl_placeCarrier, (env, n) -> () = (), {
     jni_call!(env, PushLocalFrame, 16);
     place_in_software_layer(env, n);
     jni_call!(env, PopLocalFrame, NULL);
-    1
 });
 
 /// The product of the scales of `view` and its View ancestors when one of them has a software layer, else None.
