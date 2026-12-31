@@ -56,6 +56,14 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         &|t: &str| t.contains(DRAW_LINE),
     ))?;
     await_presented(app_log)?;
+    // the app may draw before the window is placed (a certain display): the compositor's own activation configure would supersede the injected one
+    until(&Wait::log(
+        "placed",
+        "the window's first commit was never answered",
+        ACK_WAIT,
+        app_log,
+        &|t: &str| t.contains("atl-platform-ui: placed "),
+    ))?;
     std::thread::sleep(INPUT_SETTLE);
     let (width, height, serial) = CONFIGURE;
     proxy
