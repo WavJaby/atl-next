@@ -58,6 +58,7 @@ pub fn is_host_only(name: &str) -> bool {
         "__EGL",
         "__NV",
         "__VK",
+        "ANDROID_SOCKET_atl_",
     ];
     matches!(name, "LANG" | "LANGUAGE") || PREFIXES.iter().any(|p| name.starts_with(p))
 }
