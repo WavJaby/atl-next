@@ -10,7 +10,7 @@
 mod spike {
     use std::cell::{Cell, RefCell};
     use std::ffi::c_int;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Barrier, LazyLock, Mutex, OnceLock};
     use std::time::Duration;
 
@@ -239,6 +239,7 @@ mod spike {
         use std::ffi::{c_int, c_void};
         use std::sync::atomic::Ordering;
 
+        use super::{HELD, HOLD_PAGE};
         use super::{SPECIAL_SEEN, atl_managed_probe, atl_managed_probe_end, atl_npe_stub};
 
         /// The interrupted pc in a SIGSEGV's ucontext (SA_SIGINFO third argument): x86_64 REG_RIP, riscv64 `__gregs[REG_PC]`.
@@ -265,8 +266,19 @@ mod spike {
         }
 
         /// The ART FaultManager stand-in (art/runtime/fault_handler.cc registers the same way): claims a fault at a pc in the managed probe, by moving the pc to the NPE stub.
-        extern "C" fn art_special(_: c_int, _: *mut libc::siginfo_t, uc: *mut c_void) -> bool {
+        /// Gate (H): a load from `HOLD_PAGE` is kept here, inside its translated block, until the test says go; the page is then made readable and the load runs again.
+        extern "C" fn art_special(_: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) -> bool {
             SPECIAL_SEEN.fetch_add(1, Ordering::Relaxed);
+            let page = HOLD_PAGE.load(Ordering::SeqCst);
+            // SAFETY: the kernel's siginfo of this delivery; a SIGSEGV or SIGBUS carries si_addr.
+            if page != 0 && unsafe { (*info).si_addr() } as usize == page {
+                HELD.store(true, Ordering::SeqCst);
+                while HELD.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: the test's own page.
+                return unsafe { libc::mprotect(page as *mut c_void, 4096, libc::PROT_READ) } == 0;
+            }
             // SAFETY: the kernel's ucontext of this delivery (SA_SIGINFO third argument); the gregs writes resume the thread at the stub on sigreturn.
             let pc = uc_pc(unsafe { &mut *uc.cast::<libc::ucontext_t>() });
             let probe = atl_managed_probe as *const () as usize;
@@ -381,6 +393,14 @@ mod spike {
         }
         std::process::exit(i32::from(!ok));
     }
+
+    /// Gate (H): the page whose load holds `fx_hc_busy` inside its block (0 = none), and whether a thread is held there (`chain::art_special`).
+    #[cfg_attr(
+        not(atl_qe_sigchain),
+        allow(dead_code, reason = "read by the sigchain stand-in only (mod chain)")
+    )]
+    static HOLD_PAGE: AtomicUsize = AtomicUsize::new(0);
+    static HELD: AtomicBool = AtomicBool::new(false);
 
     /// What gate (H)'s guest asks of the host while it is inside a CALL.
     const HC_BLOCK: u64 = 1;
@@ -557,6 +577,13 @@ mod spike {
         })
     }
 
+    /// Whether thread `tid` of this process (0 = not yet known) sleeps: state S in its stat line.
+    fn asleep(tid: u32) -> bool {
+        tid != 0
+            && std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('S')))
+    }
+
     /// The leave behind a CALL answers an exclusive section that counted the CPU, and a grace period that has waited long enough to ask its readers to report.
     fn hc_leaves(
         booted: &Booted,
@@ -564,24 +591,56 @@ mod spike {
     ) -> Result<(), String> {
         let at = AtomicU64::new(0);
         let addr = at.as_ptr() as u64;
-        // one cycle through 64 MiB, an 8 MiB step a load: no cache or prefetcher serves it
-        let mut chain = vec![0u64; 1 << 23];
-        let base = chain.as_ptr() as u64;
-        for (i, next) in chain.iter_mut().enumerate() {
-            *next = base + 8 * ((i as u64 + 1_048_583) % (1 << 23));
+        // SAFETY: a new private page.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            return Err("mmap of the hold page failed".to_owned());
         }
+        HOLD_PAGE.store(page as usize, Ordering::SeqCst);
         hc_rounds(
             booted,
-            (w(t::HC_BUSY), &[addr, base, 200]),
+            (w(t::HC_BUSY), &[addr, page as u64, 3]),
             &at,
-            200,
+            3,
             "an exclusive section that counted a CPU before its CALL",
-            // SAFETY: QEMU's own calls, outside cpu_exec on a thread with a CPU.
-            |_| unsafe {
-                start_exclusive();
-                end_exclusive();
+            |_| {
+                while !HELD.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let tid = AtomicU32::new(0);
+                std::thread::scope(|s| {
+                    let tid = &tid;
+                    s.spawn(move || {
+                        // start_exclusive takes this thread's CPU, current from its first guest call on
+                        let cpu = booted.attach().expect("attach");
+                        cpu.guest().call(w(t::INNER), &[1]);
+                        // SAFETY: gettid has no preconditions; then QEMU's own calls, outside cpu_exec on a thread with a CPU.
+                        unsafe {
+                            tid.store(libc::gettid() as u32, Ordering::SeqCst);
+                            start_exclusive();
+                            end_exclusive();
+                        }
+                    });
+                    // asleep in start_exclusive = the section is announced and has counted the held CPU
+                    while !asleep(tid.load(Ordering::SeqCst)) {
+                        std::thread::yield_now();
+                    }
+                    HELD.store(false, Ordering::SeqCst);
+                });
+                // SAFETY: the test's own page; the guest is in its CALL until this round is done.
+                unsafe { libc::mprotect(page, 4096, libc::PROT_NONE) };
             },
         )?;
+        HOLD_PAGE.store(0, Ordering::SeqCst);
         at.store(0, Ordering::SeqCst);
         let go = AtomicU64::new(0);
         hc_rounds(

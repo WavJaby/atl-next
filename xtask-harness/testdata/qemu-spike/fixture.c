@@ -471,21 +471,21 @@ __attribute__((noinline)) u64 fx_hc_count(volatile u64 *count, volatile uint32_t
     return 0;
 }
 
-// (H) each round stores its number and CALLs from the same block, behind 400 dependent loads of `chain` (each a cache miss: tens of us): a CPU the host stops as it sees the number is running, past the block's exit check, so the CALL's leave is what answers the host.
-// Page aligned: a block ends at a page end, and a second block's head would take the stop instead.
-__attribute__((noinline, aligned(4096))) u64 fx_hc_busy(volatile u64 *at, u64 *chain, u64 rounds) {
+// (H) each round stores its number and CALLs from the same block, behind a load of `page` the host holds: an exclusive section it starts meanwhile counts a running CPU, past the block's exit check, so the CALL's leave is what answers the host. Aligned: a block ends at a page end, and a second block's head would take the stop instead.
+__attribute__((noinline, aligned(256))) u64 fx_hc_busy(volatile u64 *at, volatile u64 *page, u64 rounds) {
+    u64 sum = 0;
     for (u64 i = 1; i <= rounds; i++) {
         register u64 x0 __asm__("x0") = 5;
+        u64 v;
         __asm__ volatile("str %2, [%3]\n"
-                         ".rept 400\n"
-                         "ldr %1, [%1]\n"
-                         ".endr\n"
+                         "ldr %1, [%4]\n"
                          "svc #0x7a10\n"
-                         : "+r"(x0), "+r"(chain)
-                         : "r"(i), "r"(at)
+                         : "+r"(x0), "=&r"(v)
+                         : "r"(i), "r"(at), "r"(page)
                          : "memory");
+        sum += v;
     }
-    return (u64)chain;
+    return sum;
 }
 
 // (H) each round stores its number, spins in guest code until the host sets *go to it, then CALLs.
