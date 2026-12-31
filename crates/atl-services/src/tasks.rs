@@ -1113,7 +1113,7 @@ impl<C: Clone + PartialEq> Tasks<C> {
             .collect()
     }
 
-    /// The next frame sequence number: each `resized` carries a new one.
+    /// The next frame sequence number: each `resized` and relayout answer carries a new one.
     pub fn next_seq(&self) -> i32 {
         self.lock().next_seq()
     }

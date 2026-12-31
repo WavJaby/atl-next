@@ -741,7 +741,7 @@ impl IWindowSession for Session {
         requested_height: i32,
         view_visibility: i32,
         _flags: i32,
-        seq: i32,
+        _seq: i32,
         _last_sync_seq_id: i32,
         out_relayout_result: &mut Option<WindowRelayoutResult>,
     ) -> binder::Result<i32> {
@@ -781,7 +781,14 @@ impl IWindowSession for Session {
             record.surface = Some(surface.clone());
         }
         // every relayout returns the window's surface once it has one (the client keeps its copy only while the reply carries it); RELAYOUT_RES_SURFACE_CHANGED marks the creation
-        let frames = client_frames(placement, task_rect(&self.tasks, task, "relayout")?, seq);
+        // frames.seq is the services' own sequence, one with `resized`'s, never the caller's relayout `seq` (WindowState.fillClientWindowFramesAndConfiguration, WindowState.java:3531): the client swaps a reply
+        // older than the frames it last saw for those (ViewRootImpl.onClientWindowFramesChanged), so a relaunched activity would lay out at its old size. Taken before the size: a later seq never carries an older one.
+        let frame_seq = self.tasks.next_seq();
+        let frames = client_frames(
+            placement,
+            task_rect(&self.tasks, task, "relayout")?,
+            frame_seq,
+        );
         let (surface, placed) = {
             let windows = self.lock();
             let record = windows.iter().find(|w| w.client == client);
