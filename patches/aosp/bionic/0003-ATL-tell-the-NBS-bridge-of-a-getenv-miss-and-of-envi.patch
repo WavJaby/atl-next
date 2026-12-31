@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 04:08:08 +0800
+Subject: [PATCH] ATL: tell the NBS bridge of a getenv miss and of environment
+ changes
+
+Upstream-Status: Inappropriate [ATL native bridge seam]
+Patch-Reason: the guest and the host libc hold separate environments; only the guest's own getenv/setenv see the guest's reads and writes, and no loader or launcher setting reports them
+---
+SPDX-License-Identifier: BSD-3-Clause
+ libc/upstream-openbsd/lib/libc/stdlib/getenv.c | 11 ++++++++++-
+ libc/upstream-openbsd/lib/libc/stdlib/setenv.c | 10 ++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/libc/upstream-openbsd/lib/libc/stdlib/getenv.c b/libc/upstream-openbsd/lib/libc/stdlib/getenv.c
+index 054497b4320e0ff93913132254f9bdd2081f4c89..24102687f552c99f97282ae053cdc6f300ef75ed 100644
+--- a/libc/upstream-openbsd/lib/libc/stdlib/getenv.c
++++ b/libc/upstream-openbsd/lib/libc/stdlib/getenv.c
+@@ -31,6 +31,12 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* ATL native bridge guest libc: the host hears of a getenv miss (op 0, the name) and of each change (1: the new name=value entry, 2: the unset name). NBS stubs define both; every other build of this file (the linker's) leaves them null. */
++extern int __atl_env_ready __attribute__((weak, visibility("hidden")));
++extern void __atl_env_event(int op, const char *text) __attribute__((weak, visibility("hidden")));
++#define ATL_ENV_EVENT(op, text) \
++	do { if (&__atl_env_ready && __atl_env_ready) __atl_env_event(op, text); } while (0)
++
+ 
+ /*
+  * __findenv --
+@@ -75,6 +81,9 @@ getenv(const char *name)
+ 
+ 	for (np = name; *np && *np != '='; ++np)
+ 		;
+-	return (__findenv(name, (int)(np - name), &offset));
++	char *value = __findenv(name, (int)(np - name), &offset);
++	if (value == NULL)
++		ATL_ENV_EVENT(0, name);
++	return (value);
+ }
+ DEF_STRONG(getenv);
+diff --git a/libc/upstream-openbsd/lib/libc/stdlib/setenv.c b/libc/upstream-openbsd/lib/libc/stdlib/setenv.c
+index fc8e5b677f929aae080cbe7db7229a019cfbc442..92a6bc1f7c1db7f2117975a1323631d076704674 100644
+--- a/libc/upstream-openbsd/lib/libc/stdlib/setenv.c
++++ b/libc/upstream-openbsd/lib/libc/stdlib/setenv.c
+@@ -34,6 +34,12 @@
+ 
+ static char **lastenv;				/* last value of environ */
+ 
++/* ATL native bridge guest libc: the host hears of a getenv miss (op 0, the name) and of each change (1: the new name=value entry, 2: the unset name). NBS stubs define both; every other build of this file (the linker's) leaves them null. */
++extern int __atl_env_ready __attribute__((weak, visibility("hidden")));
++extern void __atl_env_event(int op, const char *text) __attribute__((weak, visibility("hidden")));
++#define ATL_ENV_EVENT(op, text) \
++	do { if (&__atl_env_ready && __atl_env_ready) __atl_env_event(op, text); } while (0)
++
+ /*
+  * putenv --
+  *	Add a name=value string directly to the environmental, replacing
+@@ -62,6 +68,7 @@ putenv(char *str)
+ 				if (!(*P = *(P + 1)))
+ 					break;
+ 		}
++		ATL_ENV_EVENT(1, str);
+ 		return (0);
+ 	}
+ 
+@@ -79,6 +86,7 @@ putenv(char *str)
+ 	lastenv = environ = P;
+ 	environ[cnt] = str;
+ 	environ[cnt + 1] = NULL;
++	ATL_ENV_EVENT(1, str);
+ 	return (0);
+ }
+ DEF_WEAK(putenv);
+@@ -148,6 +156,7 @@ setenv(const char *name, const char *value, int rewrite)
+ 		;
+ 	for (*C++ = '='; (*C++ = *value++); )
+ 		;
++	ATL_ENV_EVENT(1, environ[offset]);
+ 	return (0);
+ }
+ DEF_WEAK(setenv);
+@@ -180,6 +189,7 @@ unsetenv(const char *name)
+ 			if (!(*P = *(P + 1)))
+ 				break;
+ 	}
++	ATL_ENV_EVENT(2, name);
+ 	return (0);
+ }
+ DEF_WEAK(unsetenv);

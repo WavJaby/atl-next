@@ -67,12 +67,12 @@ pub fn build(
         .map(|p| p.to_string_lossy())
         .collect::<Vec<_>>()
         .join(":");
-    let env0 = format!("LD_LIBRARY_PATH={path}");
+    let env = crate::environ::block(&path);
     let argv: [&[u8]; 2] = [
         cfg.linker.as_os_str().as_bytes(),
         cfg.exe.as_os_str().as_bytes(),
     ];
-    let envp: [&[u8]; 1] = [env0.as_bytes()];
+    let envp: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
     let image = [
         (libc::AT_PHDR as usize, linker.phdr),
         (libc::AT_PHNUM as usize, linker.phnum),

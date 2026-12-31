@@ -119,9 +119,11 @@ static COUNTS: Mutex<BTreeMap<String, BTreeMap<String, Record>>> = Mutex::new(BT
 pub const PROP_MISS: &str = "prop:miss";
 /// The family of [`PROP_MISS`]: its own summary block (atld `print_summary`) and its own key cap.
 pub const PROP_FAMILY: &str = "prop";
+/// The family of the native bridge's `getenv:miss` (atl-native-bridge environ.rs).
+pub const GETENV_FAMILY: &str = "getenv";
 /// The families whose keys leave the ranked API block for a block of their own ([`summary::summary`]); an outcome `<family>:<what>` belongs to one. Other outcomes with a colon
 /// (`exception:<NAME>`, `status:<NAME>`, `diag:reentrant`) stay in the API block. S8's `fs` family joins here.
-pub const FAMILIES: [&str; 1] = [PROP_FAMILY];
+pub const FAMILIES: [&str; 2] = [PROP_FAMILY, GETENV_FAMILY];
 /// The listed family of `outcome`, if any.
 pub fn family(outcome: &str) -> Option<&'static str> {
     let (fam, _) = outcome.split_once(':')?;

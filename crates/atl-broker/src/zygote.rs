@@ -499,7 +499,7 @@ impl Broker {
                     SocketFlags::CLOEXEC,
                     None,
                 )?;
-                spawn.env.push(("PATH".into(), webspawn::APP_PATH.into()));
+                webspawn::add_shim_to_path(&mut spawn.env);
                 plan.files
                     .push((webspawn::FLATPAK_INFO.into(), String::new()));
                 fds.push(FdRole::Env(webspawn::FD_ENV.into()));

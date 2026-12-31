@@ -45,8 +45,8 @@ struct Process {
 
 /// Bytes the guest linker reads or writes during one call (a path, a symbol name, a `Dl_info`): a copy in memory the guest can address ([`crate::engine::Active::reserve`]), given back when dropped.
 /// A host heap pointer is out of a 32-bit guest's reach (its word truncates it: the arm linker's `split_path` faulted on one), so every loader argument crosses this way, whatever the guest width: one path.
-struct GuestBytes {
-    at: usize,
+pub(crate) struct GuestBytes {
+    pub(crate) at: usize,
     len: usize,
 }
 
@@ -64,7 +64,7 @@ impl GuestBytes {
     }
 
     /// The NUL-terminated copy of `s`.
-    fn c_str(s: &[u8]) -> Result<GuestBytes, String> {
+    pub(crate) fn c_str(s: &[u8]) -> Result<GuestBytes, String> {
         if s.contains(&0) {
             return Err(format!("{}: interior NUL", String::from_utf8_lossy(s)));
         }
@@ -117,7 +117,29 @@ fn start(cfg: &Config) -> Result<Process, String> {
             .call_typed(p.set_sdk, &[(INT, u64::from(sdk as u32))])
     }
     .ok_or("the crossing refused the SDK argument")?;
+    attach_environ(&mut p)?;
     Ok(p)
+}
+
+/// Hands environ.rs the guest libc's `setenv` / `unsetenv`.
+fn attach_environ(p: &mut Process) -> Result<(), String> {
+    let libc_so = GuestBytes::c_str(b"libc.so")?;
+    let now = Dlfcn::for_bits(active().guest_pointer_bits()).rtld_now;
+    // SAFETY: void* __loader_dlopen(const char*, int, const void* caller), as `load` calls it.
+    let h = unsafe { p.guest.call(p.dlopen, libc_so.at, now, p.guest.exe_entry) };
+    if h == 0 {
+        return Err(format!("guest dlopen libc.so: {}", p.dlerror()));
+    }
+    let mut entry = |name: &str| -> Result<usize, String> {
+        let c = GuestBytes::c_str(name.as_bytes())?;
+        // SAFETY: void* __loader_dlsym(void*, const char*, const void* caller).
+        let f = unsafe { p.guest.call(p.dlsym, h, c.at, p.guest.exe_entry) };
+        (f != 0)
+            .then_some(f)
+            .ok_or_else(|| format!("guest libc.so lacks {name}"))
+    };
+    let (setenv, unsetenv) = (entry("setenv")?, entry("unsetenv")?);
+    crate::environ::attach(setenv, unsetenv)
 }
 
 /// Runs `f` on the guest. `cfg` starts it when absent; without one, no guest is an error.

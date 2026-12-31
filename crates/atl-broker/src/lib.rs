@@ -1330,7 +1330,7 @@ impl Broker {
             )?;
             plan.files
                 .push((webspawn::FLATPAK_INFO.into(), String::new()));
-            env.push(("PATH".into(), webspawn::APP_PATH.into()));
+            webspawn::add_shim_to_path(&mut env);
             env.push((
                 webspawn::FD_ENV.into(),
                 app_end.as_raw_fd().to_string().into(),

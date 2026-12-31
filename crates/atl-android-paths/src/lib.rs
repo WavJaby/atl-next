@@ -3,6 +3,8 @@
 //! `xtask check` source rule `android-paths` fails on such a literal anywhere else in the workspace, unless android-paths.toml allows it with a reason; its roots are `ROOTS`.
 #![forbid(unsafe_code)]
 
+pub mod env;
+
 /// `ANDROID_ROOT` on a device: the platform partition, bound read-only.
 pub const SYSTEM: &str = "/system";
 /// The vendor partition (`Environment.getVendorDirectory()`), bound read-only: the GL driver (libEGL's Loader.cpp `/vendor/lib64/egl`), /vendor/build.prop.
