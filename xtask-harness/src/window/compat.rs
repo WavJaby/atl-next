@@ -103,6 +103,7 @@ pub fn drive(proxy: Proxy, app_log: &Path) -> Result<Liveness, Miss> {
         minimized: false,
         web_processes: None,
         renderer: None,
+        web_nice: Vec::new(),
         absent,
     })
 }
