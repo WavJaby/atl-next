@@ -282,8 +282,27 @@ pub(crate) fn sent_task_override<C: Clone + PartialEq>(
 ) -> Configuration {
     Configuration {
         seq: tasks.config_seq(task),
-        ..task_configuration(display, tasks.locale(), tasks.night(), size)
+        ..configuration_of_task(tasks, display, task, size)
     }
+}
+
+/// [`task_configuration`] of `task`: a size-compat Task reads its kept dpi, and its bounds as the max bounds (AOSP sandboxes them for such activities).
+pub(crate) fn configuration_of_task<C: Clone + PartialEq>(
+    tasks: &Tasks<C>,
+    display: &DisplayModel,
+    task: TaskId,
+    size: TaskSize,
+) -> Configuration {
+    let kept = tasks.kept_dpi(task);
+    let display = DisplayModel {
+        dpi: kept.unwrap_or(display.dpi),
+        ..*display
+    };
+    let mut config = task_configuration(&display, tasks.locale(), tasks.night(), size);
+    if kept.is_some() {
+        config.window_configuration.max_bounds = config.window_configuration.bounds.clone();
+    }
+    config
 }
 
 /// The configuration of a Task of `size` on `display`: the global configuration with the Task's override (the fields the override sets replace the global ones).
@@ -323,8 +342,11 @@ pub(crate) fn process_configuration<C: Clone + PartialEq>(
     pid: i32,
 ) -> Configuration {
     let display = tasks.display();
-    match tasks.process_task(pid).and_then(|t| tasks.size(t)) {
-        Some(size) => task_configuration(&display, tasks.locale(), tasks.night(), size),
+    match tasks
+        .process_task(pid)
+        .and_then(|t| Some((t, tasks.size(t)?)))
+    {
+        Some((task, size)) => configuration_of_task(tasks, &display, task, size),
         None => global_configuration(&display, tasks.locale(), tasks.night()),
     }
 }
@@ -1954,12 +1976,7 @@ impl Inner {
         }
         let display = self.tasks.display();
         let over = sent_task_override(&self.tasks, &display, task, size);
-        let new = Config::from(&task_configuration(
-            &display,
-            self.tasks.locale(),
-            self.tasks.night(),
-            size,
-        ));
+        let new = Config::from(&configuration_of_task(&self.tasks, &display, task, size));
         let task_rect = || Rect {
             left: 0,
             top: 0,
@@ -2020,10 +2037,10 @@ impl Inner {
                                     // ActivityRecord.getProcessGlobalConfiguration:8617: the process's
                                     global: process_configuration(&self.tasks, entry.pid),
                                     override_config: over.clone(),
-                                    merged: task_configuration(
+                                    merged: configuration_of_task(
+                                        &self.tasks,
                                         &display,
-                                        self.tasks.locale(),
-                                        self.tasks.night(),
+                                        task,
                                         size,
                                     ),
                                 }),
@@ -5262,6 +5279,12 @@ impl ActivityClientController {
             size.width,
             size.height
         ));
+        // a size-compat Task ignores its window's sizes: it takes the new shape here
+        if inner.tasks.kept_dpi(task).is_some()
+            && inner.tasks.replace_size(task, TaskSize { width, height })
+        {
+            inner.task_changed(task);
+        }
         let Some(agent) = self.task_agent(task) else {
             atl_diag::answered(ACC, "orientation reshape: no UI agent");
             return;

@@ -42,6 +42,10 @@ struct Session {
     shown: Arc<AtomicBool>,
     /// when [`open`] made the window, for the first present's line
     opened_at: Instant,
+    /// the size the services keep for the Task (SET_BOUNDS' reply); None: the app follows the window
+    app_size: Option<PhysSize>,
+    /// the app's first frame was shown: from then on the window takes `app_size` (the starting window is drawn at the window's size)
+    presented: bool,
 }
 
 /// What [`open`] keeps of a window on the display thread until [`install`] wires it.
@@ -186,12 +190,45 @@ pub fn minimize(task: i32) {
 }
 
 /// The services' wanted size of Task `task` (UI agent RESIZE, an orientation request's reshape) as its window's requested content size, physical px; from any thread. The compositor decides: the size it
-/// grants reaches the services as the Task's bounds through the window's size reports (task_reports.rs), the one route a size change takes. Logged as `atl-composer: ui: resize <w>x<h>`.
+/// grants reaches the services as the Task's bounds through the window's size reports (task_reports.rs), the one route a size change takes. The size now is reported again at once: a size-compat
+/// Task already has its new size there, and the reply carries it even when the desktop refuses the resize (a maximised window). Logged as `atl-composer: ui: resize <w>x<h>`.
 pub fn resize(task: i32, width: u32, height: u32) {
     with_window(task, move |window| {
         tracing::info!("atl-composer: ui: resize {width}x{height}");
         window.set_size(PhysSize { width, height });
     });
+    let Some(invoker) = INVOKER.get() else {
+        return;
+    };
+    invoker.invoke(Box::new(move || {
+        SESSIONS.with_borrow(|sessions| {
+            if let Some((reports, window)) = sessions
+                .get(&task)
+                .and_then(|s| Some((&s.reports, s.window.as_ref()?)))
+            {
+                reports.submit_size(window.size(), window.scale());
+            }
+        });
+    }));
+}
+
+/// The size the services keep for Task `task` (size compat), None when the app follows the window; from any thread. Applied from the app's first frame on.
+pub(crate) fn set_app_size(task: i32, size: Option<PhysSize>) {
+    let Some(invoker) = INVOKER.get() else {
+        return;
+    };
+    invoker.invoke(Box::new(move || {
+        let window = SESSIONS.with_borrow_mut(|sessions| {
+            let session = sessions.get_mut(&task)?;
+            let changed = std::mem::replace(&mut session.app_size, size) != size;
+            (changed && session.presented)
+                .then(|| session.window.clone())
+                .flatten()
+        });
+        if let Some(window) = window {
+            window.set_app_size(size);
+        }
+    }));
 }
 
 /// Task `task`'s title (UI agent TASK_TITLE) as its window's title; from any thread. Logged as `atl-composer: ui: title "<title>"`. Headless mode has no window.
@@ -322,6 +359,14 @@ fn close_now(task: i32) {
 
 /// Task `task`'s window was given its first scene of the app: logged. A window held for it closes at the paint that commits that scene ([`wire`] on_painted), so the desktop never shows neither.
 fn first_present(task: i32) {
+    let kept = SESSIONS.with_borrow_mut(|sessions| {
+        let session = sessions.get_mut(&task)?;
+        session.presented = true;
+        Some((session.window.clone()?, session.app_size?))
+    });
+    if let Some((window, size)) = kept {
+        window.set_app_size(Some(size));
+    }
     SESSIONS.with_borrow(|sessions| {
         if let Some(session) = sessions.get(&task) {
             tracing::info!(
@@ -700,6 +745,8 @@ fn install_on_display(
             held: false,
             shown: Arc::clone(&shown),
             opened_at: opened.opened_at,
+            app_size: None,
+            presented: false,
         });
     });
     let splash = opened.splash.map(|s| (s, started));

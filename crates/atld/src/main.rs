@@ -305,6 +305,9 @@ struct Args {
     /// `unresizeable` (AOSP desktop windowing: only non-resizeable activities).
     #[arg(long, value_parser = ["every", "unresizeable"], default_value = "every")]
     orientation_reshape: String,
+    /// Size compat for games, passed to the services: `on` keeps the opening size of a fixed-shape game a resize would relaunch and scales its picture into the window; `off` is AOSP.
+    #[arg(long, value_parser = ["on", "off"], default_value = "on")]
+    game_size_compat: String,
     /// Test only: passed to the services (`--no-sensor-service`), the deliberate break of the sensors gate's empty stage.
     #[arg(long)]
     no_sensor_service: bool,
@@ -4986,6 +4989,8 @@ fn run(a: &Args) -> Result<ExitCode> {
     services_args.push(a.root_back.clone().into());
     services_args.push("--orientation-reshape".into());
     services_args.push(a.orientation_reshape.clone().into());
+    services_args.push("--game-size-compat".into());
+    services_args.push(a.game_size_compat.clone().into());
     services_args.extend([
         "--empty-process-grace-ms".into(),
         a.empty_process_grace_ms.to_string().into(),

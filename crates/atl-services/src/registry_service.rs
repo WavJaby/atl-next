@@ -51,13 +51,14 @@ pub trait ICompositorRegistry: Interface {
     fn composer(&self, caller_uid: u32, package: &str) -> binder::Result<Option<SpIBinder>>;
 
     /// SET_BOUNDS once its arguments are read: Task `task` (its number, tasks.rs) is `width` x `height` physical pixels. The caller's uid must own the Task; a non-positive size is refused; a size change notifies the Task's windows.
+    /// Returns the size a size-compat Task keeps instead (size_compat.rs); None: the Task took this one.
     fn set_bounds(
         &self,
         caller_uid: u32,
         task: i32,
         width: i32,
         height: i32,
-    ) -> Result<(), StatusCode>;
+    ) -> Result<Option<TaskSize>, StatusCode>;
 
     /// REPORT_MONITOR once its argument is read: the window's monitor in the `WxH@hz,dpi,rotation` form. The caller's uid must own a Task; a malformed or refused monitor is refused; a display
     /// change reaches every app (registry `display_changed`). Returns the display the services answer with.
@@ -165,7 +166,11 @@ fn dispatch(
         let task: i32 = data.read()?;
         let width: i32 = data.read()?;
         let height: i32 = data.read()?;
-        return service.set_bounds(ThreadState::get_calling_uid(), task, width, height);
+        let kept = service.set_bounds(ThreadState::get_calling_uid(), task, width, height)?;
+        // 0 x 0: the Task follows its window (compositor_registry.rs SET_BOUNDS)
+        let (width, height) = kept.map_or((0, 0), |s| (s.width, s.height));
+        reply.write(&width)?;
+        return reply.write(&height);
     }
     if code == REMOVE_TASK {
         let task: i32 = data.read()?;
@@ -235,7 +240,7 @@ fn dispatch(
 }
 
 impl ICompositorRegistry for BpCompositorRegistry {
-    fn set_bounds(&self, _: u32, _: i32, _: i32, _: i32) -> Result<(), StatusCode> {
+    fn set_bounds(&self, _: u32, _: i32, _: i32, _: i32) -> Result<Option<TaskSize>, StatusCode> {
         Err(StatusCode::INVALID_OPERATION)
     }
 
@@ -287,7 +292,7 @@ impl ICompositorRegistry for Binder<BnCompositorRegistry> {
         task: i32,
         width: i32,
         height: i32,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<Option<TaskSize>, StatusCode> {
         self.0.set_bounds(caller_uid, task, width, height)
     }
 
@@ -448,7 +453,7 @@ impl ICompositorRegistry for Registry {
         task: i32,
         width: i32,
         height: i32,
-    ) -> Result<(), StatusCode> {
+    ) -> Result<Option<TaskSize>, StatusCode> {
         // an app sizes its own Tasks only
         let task = self.owned_task(caller_uid, task)?;
         if width <= 0 || height <= 0 {
@@ -463,7 +468,7 @@ impl ICompositorRegistry for Registry {
             );
             self.activities.task_changed(task);
         }
-        Ok(())
+        Ok(self.tasks.kept_size(task))
     }
 
     fn report_monitor(&self, caller_uid: u32, monitor: &str) -> Result<DisplayModel, StatusCode> {

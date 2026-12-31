@@ -201,6 +201,8 @@ pub mod shell_command;
 #[cfg(feature = "converter")]
 pub mod shortcut;
 #[cfg(feature = "converter")]
+mod size_compat;
+#[cfg(feature = "converter")]
 pub mod slice;
 #[cfg(feature = "converter")]
 pub mod statsmanager;
