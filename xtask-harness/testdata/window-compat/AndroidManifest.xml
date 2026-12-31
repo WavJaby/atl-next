@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- `xtask test window`, stage compat: the window fixture (java/ links to it) as a fixed-shape game that a maximise would relaunch: category game, fixed portrait, only orientation|screenSize declared, so size compat keeps its size.
+     res/values-sw900dp: the launch (sw 750 dp) and the maximised window (sw 961 dp) lie on both sides of 900, so without size compat AOSP relaunches it. -->
+
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.atlwindow"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
+
+    <application android:label="ATL window test" android:appCategory="game">
+        <activity android:name=".Main" android:exported="true" android:hardwareAccelerated="false"
+            android:screenOrientation="userPortrait" android:configChanges="orientation|screenSize"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

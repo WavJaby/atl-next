@@ -40,6 +40,7 @@ use crate::wayland_proxy::{Event as ProxyEvent, PointerAction, Proxy};
 
 mod aux_process;
 pub(crate) mod capture;
+mod compat;
 mod dialog;
 mod gles1;
 mod gles2;
@@ -183,6 +184,9 @@ pub struct Args {
     /// sub-gates must fail (the gate's deliberate break).
     #[arg(long)]
     break_orientation_reshape: bool,
+    /// Stage compat only: size compat is off (atld `--game-size-compat off`, AOSP), so the fixture is relaunched and nothing is fitted: the kept, running, fit and click sub-gates must fail (the gate's deliberate break).
+    #[arg(long)]
+    break_size_compat: bool,
     /// Stage suspended only: the probe never sends the suspended configure, so the states check must fail (the gate's deliberate break).
     #[arg(long)]
     break_suspended: bool,
@@ -306,6 +310,8 @@ enum Stage {
     Resize,
     /// The resize stage on window-sized (a sw600dp resource, no configChanges): the shrink crosses 600 dp, so the activity relaunches; the grow crosses nothing and does not.
     Relaunch,
+    /// UI mode, the fixture window-compat (a fixed-shape game): a maximised landscape configure leaves the app running at its launch size, shown scaled between bars (size compat; xtask-harness/src/window/compat.rs).
+    Compat,
     /// The resize stage on window-declared (the same resource, the resize bits declared): no relaunch, each change reaches onConfigurationChanged.
     Declared,
     /// The declared stage on window-start: the launcher starts Main (startActivity) and finishes; Main resumes, and each resize reaches it as onConfigurationChanged.
@@ -385,6 +391,7 @@ impl Stage {
             Stage::Resize => "resize",
             Stage::Relaunch => "relaunch",
             Stage::Declared => "declared",
+            Stage::Compat => "compat",
             Stage::StartFinish => "start-finish",
             Stage::Tasks => "tasks",
             Stage::Move => "move",
@@ -449,6 +456,7 @@ impl Stage {
             Stage::Resize
             | Stage::Relaunch
             | Stage::Declared
+            | Stage::Compat
             | Stage::StartFinish
             | Stage::Tasks
             | Stage::Move
@@ -717,6 +725,7 @@ fn marker(stage: Stage) -> &'static str {
         | Stage::Resize
         | Stage::Relaunch
         | Stage::Declared
+        | Stage::Compat
         | Stage::StartFinish
         | Stage::Tasks
         | Stage::Move
@@ -3008,6 +3017,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         | Stage::Resize
         | Stage::Relaunch
         | Stage::Declared
+        | Stage::Compat
         | Stage::StartFinish
         | Stage::Tasks
         | Stage::Move
@@ -3215,6 +3225,11 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     };
     let rt = if args.break_root_minimize {
         rt.with_root_back_close()
+    } else {
+        rt
+    };
+    let rt = if matches!(args.stage, Stage::Compat) && args.break_size_compat {
+        rt.with_atld_args(&["--game-size-compat", "off"])
     } else {
         rt
     };
@@ -3670,6 +3685,7 @@ fn live(l: LiveIn, atld: &mut Atld) -> Result<LiveOut> {
                     None => Err(Miss::Wrong("no capture probe".to_owned())),
                 }
             }
+            (Stage::Compat, _, _) => compat::drive(p, &log),
             (Stage::Tasks, _, _) => match &capture_probe {
                 Some(capture_probe) => tasks::drive(
                     p,
@@ -4125,6 +4141,13 @@ fn judge(j: &Judged, out: LiveOut, heard: Option<webview::Heard>) -> Result<Exit
             }
             sub
         }
+        (Stage::Compat, Some(_)) => {
+            timed.push(absence_timed(
+                ("configure", compat::configure_check(&liveness)),
+                absence_of(&liveness, &["configure-acked"]),
+            ));
+            compat::checks(&app, &services)
+        }
         (Stage::Portrait, Some(_)) => {
             timed.push(pong_timed(&liveness));
             let (width, height) = (display.width, display.height);
@@ -4426,6 +4449,7 @@ fn fixture(stage: Stage, declared: bool, opener_stays: bool) -> &'static str {
         Stage::Widgets | Stage::Ime | Stage::MouseTouch => widgets::FIXTURE,
         Stage::Relaunch => SIZED_FIXTURE,
         Stage::Declared => DECLARED_FIXTURE,
+        Stage::Compat => compat::FIXTURE,
         Stage::StartFinish => START_FIXTURE,
         Stage::SurfaceView => surface_view::FIXTURE,
         Stage::WebView => webview::FIXTURE,

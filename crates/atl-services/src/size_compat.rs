@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: Apache-2.0
+//! Derived from the Android Open Source Project: frameworks/base/services/core/java/com/android/server/wm/AppCompatSizeCompatModePolicy.java
 //! Size compat: which Task keeps the size and dpi it was launched with while its window changes; the window shows it scaled between bars.
 //! AOSP AppCompatSizeCompatModePolicy.shouldCreateAppCompatDisplayInsets:443-485, decided by the Task's root activity (one window per Task).
 

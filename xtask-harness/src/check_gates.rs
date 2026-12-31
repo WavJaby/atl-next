@@ -203,6 +203,8 @@ pub const ROWS: &[Row] = &[
     Row::new(&["window", "--stage", "dialog"], true, true),
     // popups: which window of one Task takes a click (modality, sub-windows below dialogs, ACTION_OUTSIDE, invisible windows, the touchable region, a resize under a dialog, a press the desktop takes over)
     Row::new(&["window", "--stage", "popups"], true, true),
+    // compat: a fixed-shape game under a maximised landscape window keeps running at its launch size, scaled between bars; a picture click maps back, a bar click goes nowhere
+    Row::new(&["window", "--stage", "compat"], true, true),
     // gtk: map, readback, touch, ping-hold, post-draw, dmabuf tier, pong on the GTK window
     Row::new(&["window", "--stage", "gtk"], true, true),
     // a GPU-starved host (window render over the hold bound) makes it `undecided`: neither pass nor fail, named on check's verdict line
