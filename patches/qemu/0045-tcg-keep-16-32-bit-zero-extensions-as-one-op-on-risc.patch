@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 21:43:30 +0800
+Subject: [PATCH] tcg: keep 16/32-bit zero-extensions as one op on riscv64
+ (user)
+
+Without Zba (32 bit) or Zbb (16 bit) tcg-op.c wrote shl + shr before
+the optimizer ran, so the extension behind a zero-extending load stayed.
+The backend now accepts both forms and emits the shift pair itself.
+Composite extract + shift forms ask for a one-insn extract instead, so
+they keep their two insns.
+
+The W forms of A64 add/sub (register) no longer extend inputs whose high
+halves are not read.  Done in the translator: the optimizer has no name
+for the value in front of an extension at extrl_i64_i32.
+
+Upstream-Status: Inappropriate [speed of linux-user on riscv64]
+Patch-Reason: code the translator and TCG emit; no launcher, loader or environment setting changes it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: LGPL-2.1-or-later AND MIT
+ target/arm/tcg/translate-a64.c | 10 ++++++----
+ tcg/optimize.c                 |  2 +-
+ tcg/riscv64/tcg-target-has.h   | 24 +++++++++++++++---------
+ tcg/tcg-has.h                  |  6 ++++++
+ tcg/tcg-op.c                   |  4 ++--
+ 5 files changed, 30 insertions(+), 16 deletions(-)
+
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 35bdd7f49bcff4aadf4aefd7b409007e2fc50638..dbd16052ec00a99071ead434be9af2247ad3a85d 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -9609,9 +9609,10 @@ static bool do_addsub_ext(DisasContext *s, arg_addsub_ext *a,
+     } else {
+         tcg_rd = cpu_reg(s, a->rd);
+     }
+-    tcg_rn = read_cpu_reg_sp(s, a->rn, a->sf);
++    /* W form reads low halves only (result extended below): no ext of inputs */
++    tcg_rn = read_cpu_reg_sp(s, a->rn, true);
+ 
+-    tcg_rm = read_cpu_reg(s, a->rm, a->sf);
++    tcg_rm = read_cpu_reg(s, a->rm, true);
+     ext_and_shift_reg(tcg_rm, tcg_rm, a->st, a->sa);
+ 
+     tcg_result = tcg_temp_new_i64();
+@@ -9652,8 +9653,9 @@ static bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
+     }
+ 
+     tcg_rd = cpu_reg(s, a->rd);
+-    tcg_rn = read_cpu_reg(s, a->rn, a->sf);
+-    tcg_rm = read_cpu_reg(s, a->rm, a->sf);
++    /* W form reads low halves only: extend just what a shift brings down */
++    tcg_rn = read_cpu_reg(s, a->rn, true);
++    tcg_rm = read_cpu_reg(s, a->rm, a->sf || !a->sa);
+ 
+     shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
+ 
+diff --git a/tcg/optimize.c b/tcg/optimize.c
+index 6d60892bb6945ee7c1b525d0285385c48538dc0e..25e60ecfc05c90f9aecb2ff1ec8632162f172368 100644
+--- a/tcg/optimize.c
++++ b/tcg/optimize.c
+@@ -1784,7 +1784,7 @@ static bool fold_deposit(OptContext *ctx, TCGOp *op)
+ 
+         /* Lower invalid deposit into zero as AND + SHL or SHL + SHR. */
+         if (!valid) {
+-            if (TCG_TARGET_extract_valid(ctx->type, 0, len)) {
++            if (TCG_TARGET_extract_cheap(ctx->type, len)) {
+                 /* EXTRACT (at 0) + SHL */
+                 op2 = opt_insert_before(ctx, op, INDEX_op_extract, 4);
+                 op2->args[0] = ret;
+diff --git a/tcg/riscv64/tcg-target-has.h b/tcg/riscv64/tcg-target-has.h
+index 7defc88d4661e733226e5908e345659e09cecf1c..d0c224a9189416857b013b67478193a48646278f 100644
+--- a/tcg/riscv64/tcg-target-has.h
++++ b/tcg/riscv64/tcg-target-has.h
+@@ -45,20 +45,26 @@
+ static inline bool
+ tcg_target_extract_valid(TCGType type, unsigned ofs, unsigned len)
+ {
+-    if (type == TCG_TYPE_I64 && ofs + len == 32) {
+-        /* ofs > 0 uses SRLIW; ofs == 0 uses add.uw. */
+-        return ofs || (cpuinfo & CPUINFO_ZBA);
++    /*
++     * Zero-extensions stay one op also without Zba/Zbb (shift pair in
++     * the backend): the optimizer drops an extract of a known zero-extended
++     * value, but cannot see through shl + shr.
++     */
++    if (ofs == 0 && (len == 16 || len == 32)) {
++        return true;
+     }
+-    switch (len) {
+-    case 1:
+-        return (cpuinfo & CPUINFO_ZBS) && ofs != 0;
+-    case 16:
+-        return (cpuinfo & CPUINFO_ZBB) && ofs == 0;
++    if (type == TCG_TYPE_I64 && ofs + len == 32) {
++        return true;    /* SRLIW */
+     }
+-    return false;
++    return len == 1 && ofs != 0 && (cpuinfo & CPUINFO_ZBS);
+ }
+ #define TCG_TARGET_extract_valid  tcg_target_extract_valid
+ 
++/* Zero-extension in one insn, so worth pairing with a shift. */
++#define TCG_TARGET_extract_cheap(type, len) \
++    ((len) == 32 ? !!(cpuinfo & CPUINFO_ZBA) \
++     : (len) == 16 ? !!(cpuinfo & CPUINFO_ZBB) : 0)
++
+ static inline bool
+ tcg_target_sextract_valid(TCGType type, unsigned ofs, unsigned len)
+ {
+diff --git a/tcg/tcg-has.h b/tcg/tcg-has.h
+index 5943bded99abf9a6308c8447902a1f2b626938ae..9eb13da67cc2ad27e18e7387d3298086e00b04a3 100644
+--- a/tcg/tcg-has.h
++++ b/tcg/tcg-has.h
+@@ -52,4 +52,10 @@
+ #define TCG_TARGET_HAS_v256             0
+ #endif
+ 
++/* Extract at 0 costing one insn: else extract + shift loses to shl + shr. */
++#ifndef TCG_TARGET_extract_cheap
++#define TCG_TARGET_extract_cheap(type, len) \
++    TCG_TARGET_extract_valid(type, 0, len)
++#endif
++
+ #endif
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index 98cf502ee5f039949b899eacfd3141d2416a61e9..db2e3af1ccb2b72350a203d6ebb9586d24bf21dd 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -800,12 +800,12 @@ void tcg_gen_extract(TCGType type, TCGTemp *dst, TCGTemp *src,
+     }
+ 
+     /* Assume that zero-extension, if available, is cheaper than a shift.  */
+-    if (TCG_TARGET_extract_valid(type, 0, ofs + len)) {
++    if (TCG_TARGET_extract_cheap(type, ofs + len)) {
+         tcg_gen_op_ttii(INDEX_op_extract, type, dst, src, 0, ofs + len);
+         tcg_gen_shri(type, dst, dst, ofs);
+         return;
+     }
+-    if (TCG_TARGET_extract_valid(type, 0, len)) {
++    if (TCG_TARGET_extract_cheap(type, len)) {
+         tcg_gen_shri(type, dst, src, ofs);
+         tcg_gen_op_ttii(INDEX_op_extract, type, dst, dst, 0, len);
+         return;

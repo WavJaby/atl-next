@@ -22,6 +22,7 @@
 //! 12. atomics (testdata/qemu/atomics.c, baseline): 4- and 8-byte atomics of several threads, translated inline (QEMU patch `inline 32- and 64-bit cmpxchg and fetch-and-op`); then `a64int` of `test qemu`.
 //! 13. pinned (testdata/rv-qemu/tcg_pinned.c, baseline): a fault sees every general register as the faulting insn does and the handler's changes reach the code, on this host, which keeps some in host registers across blocks (QEMU patch `guest registers in host registers`).
 //! 14. untag (testdata/rv-qemu/tcg_untag.c, baseline): tagged pointers on every load and store form give the values and writeback of untagged ones, a true fault keeps its signal, code and si_addr with and without a tag, and the engine reports learned sites: plain accesses are translated without the untag here (QEMU patch `plain loads and stores without the untag`).
+//! 15. zext (testdata/rv-qemu/tcg_zext.c, a baseline without Zba, so `--host riscv64-gc`): `ldr w; cbz w`, `ldrb; cbz` and `cmp w, w` translate without a zero-extension shift pair (QEMU patch `16/32-bit zero-extensions as one op`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -240,6 +241,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .static_exe(&[&fx.join("tcg_pinned.c")], &work.join("tcg_pinned"))?;
     let untag = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_untag.c")], &work.join("tcg_untag"))?;
+    let zext = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_zext.c")], &work.join("tcg_zext"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -311,6 +314,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 check("atomics", run.atomics(model, &engine, &atomics, &work)?);
                 check("pinned", run.pinned(model, &engine, &pinned)?);
                 check("untag", run.untag(model, &engine, &untag)?);
+                if !closure.contains("zba") {
+                    check("zext", run.zext(model, &engine, &zext, &work)?);
+                }
                 let guest = || {
                     let mut cmd = run.command(model, None);
                     cmd.arg(&engine);
@@ -736,6 +742,24 @@ impl Runner {
     }
 
     /// Check 12: the atomics fixture on both CPU kinds, and the insns its blocks were translated to.
+    fn zext(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+        work: &Path,
+    ) -> Result<Result<String, String>> {
+        let log = work.join("zext.asm");
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine)
+            .args(["-cpu", "cortex-a76", "-d", "out_asm", "-D"])
+            .arg(&log)
+            .arg(guest);
+        let output = self.output(cmd, "the zext check")?;
+        let asm = std::fs::read_to_string(&log).unwrap_or_default();
+        Ok(zext_result(&output, &asm))
+    }
+
     fn atomics(
         &self,
         model: &Model,
@@ -1064,6 +1088,54 @@ fn vreg_result(output: &Output, asm: &str) -> Result<String, String> {
     }
     Ok(format!(
         "{insns} guest instructions, {direct} accesses by immediate offset off env, none built in a register"
+    ))
+}
+
+/// Check 15: the fixture is right and no `slli`/`srli` by 32 or 48 is in the host code of its range.
+fn zext_result(output: &Output, asm: &str) -> Result<String, String> {
+    let text = String::from_utf8_lossy(&output.stdout);
+    let range = text.lines().find_map(|l| {
+        let (begin, end) = l.strip_prefix("range 0x")?.split_once(" 0x")?;
+        Some(u64::from_str_radix(begin, 16).ok()?..u64::from_str_radix(end, 16).ok()?)
+    });
+    let (Some(range), true) = (range, output.status.success() && text.contains("zext ok")) else {
+        return Err(format!("the fixture failed: {}", text.trim_end()));
+    };
+    let mut inside = false;
+    let mut seen = BTreeSet::new();
+    let mut shifts = 0usize;
+    for line in asm.lines() {
+        if let Some(header) = line.trim_start().strip_prefix("-- ") {
+            let pc = header
+                .strip_prefix("guest addr 0x")
+                .and_then(|h| h.split_whitespace().next())
+                .and_then(|h| u64::from_str_radix(h, 16).ok());
+            inside = pc.is_some_and(|pc| range.contains(&pc));
+            seen.extend(pc.filter(|pc| range.contains(pc)));
+        } else if inside {
+            let mut words = line.split_whitespace().skip(2);
+            let (mnemonic, operands) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            if matches!(mnemonic, "slli" | "srli")
+                && (operands.ends_with(",32") || operands.ends_with(",48"))
+            {
+                shifts += 1;
+            }
+        }
+    }
+    let insns = (range.end - range.start) / 4;
+    if seen.len() as u64 != insns {
+        return Err(format!(
+            "the log holds {} of the {insns} guest instructions",
+            seen.len()
+        ));
+    }
+    if shifts != 0 {
+        return Err(format!(
+            "{shifts} zero-extension shifts in {insns} guest instructions"
+        ));
+    }
+    Ok(format!(
+        "{insns} guest instructions, no zero-extension shift"
     ))
 }
 
