@@ -309,7 +309,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// sharedlibs: Main.sharedLibraries: the manifest's optional `<uses-library>` com.android.location.provider is on the class path (the jar and permission file are in every run).
 /// bigquery: Main.bigQuery: six services with 12000-character meta-data -> BaseParceledListSlice splits the reply and the app fetches the rest from its binder.
 /// channelgroups: Main.channelGroups: createNotificationChannelGroup (GMS's first notification call; the list slice's element class was refused, so the app got IllegalArgumentException), a channel naming the group,
-/// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel.
+/// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel; a channel with a vibration pattern (so a VibrationEffect) is created and read back.
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// restrictions: Main.restrictions, an app with nothing stored: UserManager.getApplicationRestrictions (own package, so getApplicationRestrictionsForUser of the own user), RestrictionsManager.getApplicationRestrictions and UserManager.getUserRestrictions each a non-null EMPTY Bundle (size 0; -1 = null, -2 = threw), no restrictions provider. AOSP never returns null for these (UserManagerService reads an empty Bundle for a package without a file); a null made gms's addAccount NPE.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
@@ -424,7 +424,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 55] = [
         "notification",
         "AtlTest: channelgroups: ",
         Some(
-            "name=ATL group channels=1 groups=1 unknown=IllegalArgumentException after=0 channel=gone",
+            "name=ATL group channels=1 groups=1 unknown=IllegalArgumentException after=0 channel=gone vibration=[0, 100, 50, 200]",
         ),
     ),
     (
