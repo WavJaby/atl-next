@@ -186,7 +186,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let read = atl_diag::logfiles::read;
     let mut checks: Vec<(String, bool)> = Vec::new();
     for first in [true, false] {
-        // ART saves into the same file at each start, clearing it first: the earlier start's profile would pass the wait below while the new one is half written
+        // each start shows its own save: the earlier start's profile would pass the wait and the check below
         if !first {
             for name in NAMES {
                 let prof = atl_data_root::profile_cur_dir(
@@ -232,6 +232,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             && Instant::now() < until
         {
             std::thread::sleep(LOOP_POLL);
+        }
+        if outcome.is_ok() && Instant::now() >= until {
+            println!("shader-cache: caches or profiles not there after {STORED:?}");
         }
         let ended = match &outcome {
             Err(Miss::Exited { status, .. }) => Some(status.clone()),
@@ -295,6 +298,14 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let cache = atl_data_root::cache_root(&data_root);
     for name in NAMES {
         let pkg = package(name);
+        // what a red check below saw
+        let cur = std::fs::read(atl_data_root::profile_cur_dir(&cache, &pkg).join("primary.prof"));
+        println!(
+            "shader-cache: {name}: profile {:?}, ref {:?}",
+            cur.map(|b| (b.len(), b.iter().take(8).copied().collect::<Vec<_>>())),
+            std::fs::read_dir(atl_data_root::profile_ref_dir(&cache, &pkg))
+                .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
         checks.push((
             format!("host: {name}'s profile is written in AOSP's 015 format, its ref dir empty"),
             profile_ok(&atl_data_root::profile_cur_dir(&cache, &pkg))
