@@ -49,18 +49,29 @@ public class Main extends Activity {
         } catch (IOException e) {
             Log.i(TAG, "marker " + e.getMessage());
         }
-        // ART's signal catcher answers SIGUSR1 with ProfileSaver::ForceProcessProfiles: the profile is written now. A process atld kills never reaches its exit save.
-        try {
-            Os.kill(Os.getpid(), OsConstants.SIGUSR1);
-        } catch (ErrnoException e) {
-            Log.i(TAG, "profile " + e);
-        }
+        saveProfile();
         if (getPackageName().equals(BASE + "one")) {
             startActivity(new Intent().setClassName(BASE + "two", BASE + "Main"));
         } else {
             Log.i(TAG, "done");
         }
         finish();
+    }
+
+    /**
+     * ART's signal catcher answers SIGUSR1 with ProfileSaver::ForceProcessProfiles: the profile is written now.
+     * Waited for here: after finish() nothing holds the process, and atld ends it before the save is through.
+     */
+    private void saveProfile() {
+        File profile = new File("/data/misc/profiles/cur/0/" + getPackageName() + "/primary.prof");
+        try {
+            Os.kill(Os.getpid(), OsConstants.SIGUSR1);
+            for (int i = 0; i < 1000 && profile.length() == 0; i++) {
+                Thread.sleep(10);
+            }
+        } catch (ErrnoException | InterruptedException e) {
+            Log.i(TAG, "profile " + e);
+        }
     }
 
     private static String names(String[] list) {

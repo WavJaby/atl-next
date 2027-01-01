@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 2 Jan 2027 01:22:26 +0800
+Subject: [PATCH] feat(art): name the null answer behind
+ GetStringUTFChars(NULL)
+
+GetStringUTFChars(NULL) returns NULL without a word and native code then
+faults in strlen(). Remember each thread's last null object answer of a
+Call*ObjectMethod or Get*ObjectField and name it in one warning line.
+The other JNI string functions already abort on a null jstring.
+
+Upstream-Status: Inappropriate [ATL diagnostic]
+Patch-Reason: only ART sees both the null answer and the null argument
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: Apache-2.0
+ runtime/jni/jni_internal.cc | 81 +++++++++++++++++++++++++++++++------
+ 1 file changed, 69 insertions(+), 12 deletions(-)
+
+diff --git a/runtime/jni/jni_internal.cc b/runtime/jni/jni_internal.cc
+index 74142e8825e2ebc3f0cc6299d81aea055eb08ed4..5991d591627aac3d03c1594d3b6693ae53bdd146 100644
+--- a/runtime/jni/jni_internal.cc
++++ b/runtime/jni/jni_internal.cc
+@@ -19,7 +19,10 @@
+ #include <log/log.h>
+ 
+ #include <cstdarg>
++#include <map>
+ #include <memory>
++#include <mutex>
++#include <string>
+ #include <utility>
+ 
+ #include "art_field-inl.h"
+@@ -658,6 +661,59 @@ static ArtMethod* FindMethod(ObjPtr<mirror::Class> c,
+   return nullptr;
+ }
+ 
++// ATL: diagnostic. GetStringUTFChars(NULL) returns NULL here without a word and native code faults
++// in strlen(); remember the thread's last null object answer and name it there.
++// The member stays a raw pointer: naming it at answer time would cost every null read.
++struct AtlNullAnswer {
++  ArtMethod* method;
++  ArtField* field;
++};
++static thread_local AtlNullAnswer gAtlNullAnswer;
++
++template <bool kEnableIndexIds>
++ALWAYS_INLINE static ObjPtr<mirror::Object> AtlNoteMethod(ObjPtr<mirror::Object> o, jmethodID mid)
++    REQUIRES_SHARED(Locks::mutator_lock_) {
++  if (UNLIKELY(o == nullptr)) {
++    gAtlNullAnswer = {jni::DecodeArtMethod<kEnableIndexIds>(mid), nullptr};
++  }
++  return o;
++}
++
++ALWAYS_INLINE static ObjPtr<mirror::Object> AtlNoteField(ObjPtr<mirror::Object> o, ArtField* f)
++    REQUIRES_SHARED(Locks::mutator_lock_) {
++  if (UNLIKELY(o == nullptr)) {
++    gAtlNullAnswer = {nullptr, f};
++  }
++  return o;
++}
++
++// One line for the first null jstring per (remembered member, function), then at powers of two.
++// Names only, never a string's text.
++NO_INLINE static void AtlReportNullString(JNIEnv* env, const char* function) {
++  ScopedObjectAccess soa(env);
++  const AtlNullAnswer last = gAtlNullAnswer;
++  const void* member = last.method != nullptr ? static_cast<const void*>(last.method)
++                                              : static_cast<const void*>(last.field);
++  static std::mutex lock;
++  static std::map<std::pair<const void*, const char*>, uint64_t> counts;
++  uint64_t count;
++  {
++    std::lock_guard<std::mutex> guard(lock);
++    count = ++counts[{member, function}];
++  }
++  if (!IsPowerOfTwo(count)) {
++    return;
++  }
++  std::string thread;
++  soa.Self()->GetThreadName(thread);
++  LOG(WARNING) << "ATL jni: thread \"" << thread << "\": " << function
++               << "(null jstring); last null answer of this thread: "
++               << (last.method != nullptr ? last.method->PrettyMethod()
++                   : last.field != nullptr ? last.field->PrettyField()
++                                           : std::string("none"))
++               << " (count " << count << ")";
++}
++
+ template <bool kEnableIndexIds>
+ class JNI {
+  public:
+@@ -1017,7 +1073,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeVirtualOrInterfaceWithVarArgs(soa, obj, mid, ap));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallObjectMethodV(JNIEnv* env, jobject obj, jmethodID mid, va_list args) {
+@@ -1025,7 +1081,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeVirtualOrInterfaceWithVarArgs(soa, obj, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallObjectMethodA(JNIEnv* env, jobject obj, jmethodID mid, const jvalue* args) {
+@@ -1033,7 +1089,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeVirtualOrInterfaceWithJValues(soa, obj, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jboolean CallBooleanMethod(JNIEnv* env, jobject obj, jmethodID mid, ...) {
+@@ -1268,7 +1324,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithVarArgs(soa, obj, mid, ap));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallNonvirtualObjectMethodV(JNIEnv* env, jobject obj, jclass, jmethodID mid,
+@@ -1277,7 +1333,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithVarArgs(soa, obj, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallNonvirtualObjectMethodA(JNIEnv* env, jobject obj, jclass, jmethodID mid,
+@@ -1286,7 +1342,7 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithJValues(soa, obj, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jboolean CallNonvirtualBooleanMethod(JNIEnv* env, jobject obj, jclass, jmethodID mid,
+@@ -1556,7 +1612,7 @@ class JNI {
+     ArtField* f = jni::DecodeArtField<kEnableIndexIds>(fid);
+     NotifyGetField(f, obj);
+     ObjPtr<mirror::Object> o = soa.Decode<mirror::Object>(obj);
+-    return soa.AddLocalReference<jobject>(f->GetObject(o));
++    return soa.AddLocalReference<jobject>(AtlNoteField(f->GetObject(o), f));
+   }
+ 
+   static jobject GetStaticObjectField(JNIEnv* env, jclass, jfieldID fid) {
+@@ -1564,7 +1620,7 @@ class JNI {
+     ScopedObjectAccess soa(env);
+     ArtField* f = jni::DecodeArtField<kEnableIndexIds>(fid);
+     NotifyGetField(f, nullptr);
+-    return soa.AddLocalReference<jobject>(f->GetObject(f->GetDeclaringClass()));
++    return soa.AddLocalReference<jobject>(AtlNoteField(f->GetObject(f->GetDeclaringClass()), f));
+   }
+ 
+   static void SetObjectField(JNIEnv* env, jobject java_object, jfieldID fid, jobject java_value) {
+@@ -1754,21 +1810,21 @@ class JNI {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithVarArgs(soa, nullptr, mid, ap));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallStaticObjectMethodV(JNIEnv* env, jclass, jmethodID mid, va_list args) {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithVarArgs(soa, nullptr, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jobject CallStaticObjectMethodA(JNIEnv* env, jclass, jmethodID mid, const jvalue* args) {
+     CHECK_NON_NULL_ARGUMENT(mid);
+     ScopedObjectAccess soa(env);
+     JValue result(InvokeWithJValues(soa, nullptr, mid, args));
+-    return soa.AddLocalReference<jobject>(result.GetL());
++    return soa.AddLocalReference<jobject>(AtlNoteMethod<kEnableIndexIds>(result.GetL(), mid));
+   }
+ 
+   static jboolean CallStaticBooleanMethod(JNIEnv* env, jclass, jmethodID mid, ...) {
+@@ -2215,7 +2271,8 @@ class JNI {
+   }
+ 
+   static const char* GetStringUTFChars(JNIEnv* env, jstring java_string, jboolean* is_copy) {
+-    if (java_string == nullptr) {
++    if (UNLIKELY(java_string == nullptr)) {
++      AtlReportNullString(env, __FUNCTION__);
+       return nullptr;
+     }
+     if (is_copy != nullptr) {

@@ -25,6 +25,7 @@ mod maxal;
 mod native_activity;
 mod ndk;
 mod netdb;
+pub(crate) mod null_returns;
 pub mod objects;
 /// `eglGetProcAddress` (GS2.2 G1): a row's guest address, or a host answer bound by its descriptor.
 pub mod proc;

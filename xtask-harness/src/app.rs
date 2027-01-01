@@ -309,7 +309,7 @@ const NULL_SERVICES: &str = "adb advanced_protection ambient_context app_functio
 /// sharedlibs: Main.sharedLibraries: the manifest's optional `<uses-library>` com.android.location.provider is on the class path (the jar and permission file are in every run).
 /// bigquery: Main.bigQuery: six services with 12000-character meta-data -> BaseParceledListSlice splits the reply and the app fetches the rest from its binder.
 /// channelgroups: Main.channelGroups: createNotificationChannelGroup (GMS's first notification call; the list slice's element class was refused, so the app got IllegalArgumentException), a channel naming the group,
-/// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel.
+/// the group read back with that one channel, a channel naming an unknown group refused (PreferencesHelper.createNotificationChannel :1093), and deleting the group deleting the channel; a channel with a vibration pattern (so a VibrationEffect) is created and read back.
 /// netdeath: Main.netDeath: two processes of the app in turn register 60 network callbacks and are killed holding them; a uid may hold 99, so the second gets all of its 60 only if the death released the first's.
 /// restrictions: Main.restrictions, an app with nothing stored: UserManager.getApplicationRestrictions (own package, so getApplicationRestrictionsForUser of the own user), RestrictionsManager.getApplicationRestrictions and UserManager.getUserRestrictions each a non-null EMPTY Bundle (size 0; -1 = null, -2 = threw), no restrictions provider. AOSP never returns null for these (UserManagerService reads an empty Bundle for a package without a file); a null made gms's addAccount NPE.
 /// crossprofileapps: Main.crossProfile on the one user without profiles: no target user, nothing allowed across profiles; startMainActivity even into the own user is "cannot access unrelated user".
@@ -424,7 +424,7 @@ const SERVICE_LINES: [(&str, &str, Option<&str>); 55] = [
         "notification",
         "AtlTest: channelgroups: ",
         Some(
-            "name=ATL group channels=1 groups=1 unknown=IllegalArgumentException after=0 channel=gone",
+            "name=ATL group channels=1 groups=1 unknown=IllegalArgumentException after=0 channel=gone vibration=[0, 100, 50, 200]",
         ),
     ),
     (
@@ -2248,6 +2248,8 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
     ),
     // atl_jni_test.c attachedExit: AttachCurrentThread JNI_OK (0), the thread dump over, the dead thread still in ART's list once, as on a device; its dump entry: [`attached_exit_why`]
     (ATTACHED_EXIT, "attach 0 dumped 1 listed 1"),
+    // atl_jni_test.c nullString: GetStringUTFChars(null) answers NULL (ART's jni_internal.cc); the lines naming the answer: [`NULL_STRING_LINES`]
+    ("nullString", "method 1 field 1"),
     ("errnoRoundTrip", "2"),
     ("cppThrowCatch", "1"),
     ("dlopenSibling", "42"),
@@ -2369,6 +2371,17 @@ const FIRST_CONFIG: &str = "firstConfig";
 /// A driver lists only configs that map to an Android format (real Android drivers do the same). RGBA_FP16 (0x16) is out: the row's request omits EGL_COLOR_COMPONENT_TYPE_EXT, whose default is FIXED, so its first config is never a float one.
 const FIXED_FORMATS: [i32; 4] = [0x1, 0x2, 0x4, 0x2B];
 /// The line atl_jni_test.c `guestLog` writes through the guest's liblog, as the launcher's logdw receiver records it (`<W> liblog/<tag>: <text>`, log.rs `format`): priority, tag and text all checked.
+/// ART's PrettyMethod / PrettyField of the two null answers atl_jni_test.c nullString passes on.
+const NULL_STRING_LINES: [&str; 2] = [
+    "java.lang.String atl.bridge1.testlib.AtlJniTest.nullName()",
+    "java.lang.String atl.bridge1.testlib.AtlJniTest.nullField",
+];
+/// The fatal-signal report of the fault in atl_jni_test.c sigsegvRecover names that thread's path calls that answered NULL (ENOENT = 2).
+const NULL_RETURN_LINES: [&str; 3] = [
+    "atl-native-bridge: null return: fopen errno 2 path \"/atl-null-probe-fopen\"",
+    "atl-native-bridge: null return: opendir errno 2 path \"/atl-null-probe-opendir\"",
+    "atl-native-bridge: null return: realpath errno 2 path \"/atl-null-probe-realpath\"",
+];
 const GUEST_LOG: &str = " W liblog/AtlJniGuest: guest liblog 42";
 /// The NativeBridge core's line at each thread's detach (atl-native-bridge engine/thread.rs `detach`): `attached A, detached D`. By the run's end every thread that ran guest code has exited except the main thread and, once a guest data source was closed, AOSP's `mediaCloser`.
 const BRIDGE1_DETACH: &str = "atl-native-bridge: thread detached (attached ";
@@ -2756,6 +2769,23 @@ fn bridge1_call_failures(
     }
     if !deferred.contains(&"guestLog") && !app.lines().any(|l| l.ends_with(GUEST_LOG)) {
         whys.push(format!("guest liblog: no line ending {GUEST_LOG:?}"));
+    }
+    if !deferred.contains(&"sigsegvRecover") {
+        for want in NULL_RETURN_LINES {
+            if !app.lines().any(|l| l.ends_with(want)) {
+                whys.push(format!("null path return: no line ending {want:?}"));
+            }
+        }
+    }
+    if !deferred.contains(&"nullString") {
+        for member in NULL_STRING_LINES {
+            let want = format!(
+                "ATL jni: thread \"atl-null-string\": GetStringUTFChars(null jstring); last null answer of this thread: {member} (count 1)"
+            );
+            if !app.lines().any(|l| l.ends_with(&want)) {
+                whys.push(format!("null jstring: no line ending {want:?}"));
+            }
+        }
     }
     if !deferred.contains(&ATTACHED_EXIT)
         && let Some(why) = attached_exit_why(app)

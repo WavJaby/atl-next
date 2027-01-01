@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! android.app.NotificationChannel (app/NotificationChannel.java writeToParcel :439-506, NotificationChannel(Parcel) :357-437), field for field. `writeByte` is writeInt, so the presence bytes and the
 //! byte booleans are int32 words. Reading trims as the Java reader does: the strings and the sound's string to MAX_TEXT_LENGTH UTF-16 units, the vibration pattern to MAX_VIBRATION_LENGTH.
-//! The trailing VibrationEffect slot exists because `Flags.notificationChannelVibrationEffectApi()` is a READ_ONLY true flag in every release config (build/release/aconfig/*/android.app); VibrationEffect
-//! has no codec, so a non-null one (setVibrationPattern / setVibrationEffect make one) is refused and counted, and only null is written.
+//! The trailing VibrationEffect slot exists because `Flags.notificationChannelVibrationEffectApi()` is a READ_ONLY true flag in every release config (build/release/aconfig/*/android.app);
+//! setVibrationPattern / setVibrationEffect fill it. AOSP's server-side crop of an oversized effect is not repeated: the app's setters already crop.
 
 use crate::codecs::android::media::AudioAttributes::AudioAttributes;
 use crate::codecs::android::net::Uri::Uri;
+use crate::codecs::android::os::VibrationEffect::VibrationEffect;
 use crate::parcel::*;
 use crate::parts::*;
 
@@ -43,6 +44,7 @@ pub struct NotificationChannel {
     pub deleted_time: i64,
     pub importance_locked_default_app: bool,
     pub vibration_pattern: Option<Vec<i64>>,
+    pub vibration_effect: Option<VibrationEffect>,
 }
 
 /// getTrimmedString: Java's `substring(0, MAX_TEXT_LENGTH)` counts UTF-16 units; a surrogate pair across the cut is dropped whole here, where Java would keep its lone high half.
@@ -107,8 +109,7 @@ impl Part for NotificationChannel {
         w_i64(p, self.deleted_time)?;
         w_bool(p, self.importance_locked_default_app)?;
         w_i64_array(p, &self.vibration_pattern)?;
-        // the VibrationEffect slot: only null is modelled
-        w_present(p, false)
+        w_typed(p, &self.vibration_effect)
     }
 
     fn read(p: &In<'_>) -> Result<Self> {
@@ -124,7 +125,7 @@ impl Part for NotificationChannel {
         } else {
             None
         };
-        let channel = NotificationChannel {
+        Ok(NotificationChannel {
             id,
             name,
             desc,
@@ -154,13 +155,8 @@ impl Part for NotificationChannel {
                 v.truncate(MAX_VIBRATION_LENGTH);
                 v
             }),
-        };
-        if r_present(p)? {
-            return Err(crate::refuse(
-                "android.app.NotificationChannel (VibrationEffect)",
-            ));
-        }
-        Ok(channel)
+            vibration_effect: r_typed(p)?,
+        })
     }
 }
 

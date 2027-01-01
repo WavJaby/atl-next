@@ -153,6 +153,7 @@ pub mod android {
         pub mod Messenger;
         pub mod ResultReceiver;
         pub mod UserHandle;
+        pub mod VibrationEffect;
         pub mod WorkSource;
         pub mod health {
             pub mod HealthStatsParceler;

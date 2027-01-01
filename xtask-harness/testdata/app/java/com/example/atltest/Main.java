@@ -1962,7 +1962,7 @@ public class Main extends Activity {
     }
 
     /**
-     * "name=<group name> channels=<n> groups=<n> unknown=<exception> after=<n> channel=<gone|kept>": GMS's first NotificationManager call is createNotificationChannelGroup; the group lists the
+     * "name=<group name> channels=<n> groups=<n> unknown=<exception> after=<n> channel=<gone|kept> vibration=<pattern>": GMS's first NotificationManager call is createNotificationChannelGroup; the group lists the
      * channel that names it, a channel naming an unknown group is IllegalArgumentException, and deleting the group deletes its channel.
      */
     private String channelGroups() {
@@ -1974,6 +1974,18 @@ public class Main extends Activity {
                     "atl.grouped", "Grouped", android.app.NotificationManager.IMPORTANCE_LOW);
             in.setGroup("atl.group");
             nm.createNotificationChannel(in);
+            // setVibrationPattern also parcels a VibrationEffect (Plants vs. Zombies' channel)
+            android.app.NotificationChannel buzz = new android.app.NotificationChannel(
+                    "atl.buzz", "Buzz", android.app.NotificationManager.IMPORTANCE_DEFAULT);
+            buzz.setVibrationPattern(new long[] {0, 100, 50, 200});
+            nm.createNotificationChannel(buzz);
+            // read back through the list: the getNotificationChannel count is fixed (app.rs FORCED_TOTAL)
+            String vibration = "none";
+            for (android.app.NotificationChannel c : nm.getNotificationChannels()) {
+                if ("atl.buzz".equals(c.getId())) {
+                    vibration = java.util.Arrays.toString(c.getVibrationPattern());
+                }
+            }
             android.app.NotificationChannelGroup g = nm.getNotificationChannelGroup("atl.group");
             int groups = nm.getNotificationChannelGroups().size();
             android.app.NotificationChannel stray = new android.app.NotificationChannel(
@@ -1994,7 +2006,8 @@ public class Main extends Activity {
                 }
             }
             return "name=" + (g == null ? "none" : g.getName()) + " channels=" + (g == null ? -1 : g.getChannels().size())
-                    + " groups=" + groups + " unknown=" + unknown + " after=" + nm.getNotificationChannelGroups().size() + " channel=" + channel;
+                    + " groups=" + groups + " unknown=" + unknown + " after=" + nm.getNotificationChannelGroups().size() + " channel=" + channel
+                    + " vibration=" + vibration;
         } catch (Throwable t) {
             return "threw " + t;
         }
@@ -4220,6 +4233,7 @@ public class Main extends Activity {
         bridge1Call(jni, "keyDtorDetachExit", "keyDtorDetach", 1);
         bridge1Call(jni, "keyDtorAttach", "keyDtorDetach", 2);
         bridge1Call(jni, "attachedExit", "attachedExit");
+        bridge1Call(jni, "nullString", "nullString");
         // tr-first blocker 5: (a) on this thread inside the call; then a fresh thread arms the main looper for (b), read in onActivityResult
         bridge1Call(jni, "looperNow", "looperNow");
         bridge1Call(jni, "vsyncFrames", "vsyncFrames", (int) (1e9 / getWindowManager().getDefaultDisplay().getRefreshRate()));
