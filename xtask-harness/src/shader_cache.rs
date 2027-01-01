@@ -186,6 +186,19 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let read = atl_diag::logfiles::read;
     let mut checks: Vec<(String, bool)> = Vec::new();
     for first in [true, false] {
+        // ART saves into the same file at each start, clearing it first: the earlier start's profile would pass the wait below while the new one is half written
+        if !first {
+            for name in NAMES {
+                let prof = atl_data_root::profile_cur_dir(
+                    &atl_data_root::cache_root(&data_root),
+                    &package(name),
+                )
+                .join("primary.prof");
+                if prof.exists() {
+                    std::fs::remove_file(&prof)?;
+                }
+            }
+        }
         let run = Run {
             root: work.join("root"),
             scratch: work.join("scratch"),
