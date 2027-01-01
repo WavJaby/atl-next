@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 19:46:25 +0800
+Subject: [PATCH] tcg: plain loads and stores without the untag on riscv64
+ (user)
+
+A riscv64 address with a non-zero top byte is not canonical on Sv39,
+Sv48 or Sv57, so a tagged pointer faults before the access has an
+effect.  Plain inline A64 loads and stores therefore take the guest
+address as it is.  The first fault of such a guest insn learns it as a
+site and translates it again with the untag (the site set, drop path and
+restart of the exact untag); whatever stays faults as before.  The
+address of an exclusive, an atomic, a compare or a helper argument is
+untagged as before.  Every insn is learned at most once per reason,
+also on a true fault: a host need not report the top bits of an address
+that is not canonical.  Other hosts emit the same code as before.
+
+Upstream-Status: Inappropriate [speed of the linux-user untag on riscv64]
+Patch-Reason: the untag is emitted by the translator; no launcher, loader or environment setting removes it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ accel/tcg/user-exec.c          | 51 +++++++++++++++++---
+ include/tcg/tcg.h              |  1 +
+ include/user/cpu_loop.h        | 21 ++++----
+ linux-user/signal.c            |  8 ++--
+ target/arm/tcg/translate-a64.c | 87 ++++++++++++++++++++++++++--------
+ 5 files changed, 127 insertions(+), 41 deletions(-)
+
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index 33b3dbb4a25cbe6cd1be96642ccc16a564c26855..243e4f8a7101b3ac32127e58ab7561dc458deb43 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -194,6 +194,27 @@ void tcg_site_drop(vaddr start, vaddr last)
+     }
+ }
+ 
++/*
++ * Sites learned with TCG_SITE_UNTAG, under mmap_lock.  A line at 16, 32, 64
++ * ... and every 256th: an app process is killed, not exited.  Fewer sites cost
++ * nothing worth a line, and a program that only faults stays silent.
++ */
++static void untag_site_count(void)
++{
++    static unsigned count;
++    char line[64];
++    int len;
++
++    count++;
++    if (count >= 16 && (is_power_of_2(count) || count % 256 == 0)) {
++        len = snprintf(line, sizeof(line),
++                       "atl-engine: untag sites learned %u\n", count);
++        if (write(STDERR_FILENO, line, len) != len) {
++            /* Only a report. */
++        }
++    }
++}
++
+ /*
+  * Translate the insn at @pc again with @flag: its TBs are invalidated and
+  * the site keeps its other reasons.  True: retry the insn.  False: the site
+@@ -217,6 +238,9 @@ static bool tcg_site_learn(CPUState *cpu, vaddr pc, unsigned flag,
+     s->itree.start = s->itree.last = pc;
+     s->flags = flags | flag;
+     interval_tree_insert(&s->itree, &site_root);
++    if (flag == TCG_SITE_UNTAG) {
++        untag_site_count();
++    }
+     return true;
+ }
+ 
+@@ -246,17 +270,23 @@ bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)
+     cpu_loop_exit_noexc(cpu);
+ }
+ 
+-bool tcg_exact_untag_refused(CPUState *cpu, vaddr addr,
+-                             MMUAccessType access_type, uintptr_t ra)
++bool tcg_untag_refused(CPUState *cpu, vaddr addr,
++                       MMUAccessType access_type, uintptr_t ra)
+ {
++    /* The 2-insn untag keeps bit 55: only an address with it set can differ. */
++    bool inexact = addr & (1ULL << 55);
+     TranslationBlock *tb;
+     vaddr pc;
+-    bool retry;
++    bool retry = false;
+ 
+-    /* The 2-insn untag keeps bit 55: only an address with it set can differ. */
+-    if (access_type == MMU_INST_FETCH || !(addr & (1ULL << 55))) {
++    if (access_type == MMU_INST_FETCH) {
++        return false;
++    }
++#ifndef __riscv
++    if (!inexact) {
+         return false;
+     }
++#endif
+ 
+     mmap_lock();
+     tb = ra ? tcg_tb_lookup(ra) : NULL;
+@@ -266,7 +296,16 @@ bool tcg_exact_untag_refused(CPUState *cpu, vaddr addr,
+     }
+     cpu_restore_state_from_tb(cpu, tb, ra);
+     pc = cpu->cc->get_pc(cpu);
+-    retry = tcg_site_learn(cpu, pc, TCG_SITE_EXACT_UNTAG, tb);
++#ifdef __riscv
++    /*
++     * Whatever @addr says: a host need not report the top bits of an address
++     * that is not canonical, so every insn gets this once.
++     */
++    retry = tcg_site_learn(cpu, pc, TCG_SITE_UNTAG, tb);
++#endif
++    if (!retry && inexact) {
++        retry = tcg_site_learn(cpu, pc, TCG_SITE_EXACT_UNTAG, tb);
++    }
+     mmap_unlock();
+ 
+     if (!retry) {
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index fffd6b50ea925bdfa343d83a234c8915c348f62b..e169a9ee14274d6a12a324a11d2e6489b1319809 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -506,6 +506,7 @@ static inline bool temp_readonly(TCGTemp *ts)
+  */
+ #define TCG_SITE_SPLIT        (1u << 0)  /* accesses split by alignment */
+ #define TCG_SITE_EXACT_UNTAG  (1u << 1)  /* pointer untag in 3 insns, not 2 */
++#define TCG_SITE_UNTAG        (1u << 2)  /* riscv64: plain accesses untag */
+ 
+ extern __thread TCGContext *tcg_ctx;
+ extern const void *tcg_code_gen_epilogue;
+diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
+index a797e1a55c3f2711520bb035c9ebe311b55f881d..972bfe0ea063249327dc757c04d7f1ee34721f6e 100644
+--- a/include/user/cpu_loop.h
++++ b/include/user/cpu_loop.h
+@@ -70,22 +70,23 @@ void atl_pinned_from_signal(CPUState *cpu, void *puc);
+ bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc);
+ 
+ /**
+- * tcg_exact_untag_refused:
++ * tcg_untag_refused:
+  * @cpu: the cpu context
+- * @addr: the guest address of the fault, untagged
++ * @addr: the guest address of the fault, as the host reports it
+  * @access_type: read/write
+  * @ra: host pc of the fault, adjusted for the signal, or a helper's GETPC()
+  *
+- * A SIGSEGV or SIGBUS at @addr with bit 55 set may come from an insn whose address the
+- * 2-insn untag changed (it clears bits 63:56, the 3-insn form keeps them).
+- * Restore the insn at @ra and retranslate it exact, so that its access
+- * faults with the same address as before.
++ * A SIGSEGV or SIGBUS of translated code may come from the untag the insn was
++ * translated with: none (riscv64 plain accesses, a tagged address faults), or
++ * the 2-insn one (@addr with bit 55 set: it clears bits 63:56, the 3-insn
++ * form keeps them).  Restore the insn at @ra and retranslate it one step
++ * nearer the exact form, so that a fault that stays has the same address.
+  *
+- * Return false if that cannot help: @ra is not in a TB, @addr has no bit 55
+- * set, or the insn is exact already.  Otherwise does not return.
++ * Return false if that cannot help: @ra is not in a TB, or the insn has the
++ * step already.  Otherwise does not return.
+  */
+-bool tcg_exact_untag_refused(CPUState *cpu, vaddr addr,
+-                             MMUAccessType access_type, uintptr_t ra);
++bool tcg_untag_refused(CPUState *cpu, vaddr addr,
++                       MMUAccessType access_type, uintptr_t ra);
+ 
+ /**
+  * cpu_loop_exit_sigsegv:
+diff --git a/linux-user/signal.c b/linux-user/signal.c
+index d5e5deefc78d2e9869d87bd718a04baa568d7a26..8d83390d8e6e6a9d04633db6666c49d20d349572 100644
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -757,8 +757,8 @@ void cpu_loop_exit_sigsegv(CPUState *cpu, vaddr addr,
+ {
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-    /* Does not return if the insn is retried exact (2-insn untag). */
+-    tcg_exact_untag_refused(cpu, addr, access_type, ra);
++    /* Does not return if the insn is retried with more of the untag. */
++    tcg_untag_refused(cpu, addr, access_type, ra);
+ 
+     if (tcg_ops->record_sigsegv) {
+         tcg_ops->record_sigsegv(cpu, addr, access_type, maperr, ra);
+@@ -776,8 +776,8 @@ void cpu_loop_exit_sigbus(CPUState *cpu, vaddr addr,
+ {
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-    /* As above: the alignment check of the access saw the 2-insn address. */
+-    tcg_exact_untag_refused(cpu, addr, access_type, ra);
++    /* As above: the alignment check of the access saw that address. */
++    tcg_untag_refused(cpu, addr, access_type, ra);
+ 
+     if (tcg_ops->record_sigbus) {
+         tcg_ops->record_sigbus(cpu, addr, access_type, ra);
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 275a35cc1024b5372ff676ed6c6a6a4c4e43f173..35bdd7f49bcff4aadf4aefd7b409007e2fc50638 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -293,7 +293,7 @@ TCGv_i64 clean_data_tbi(DisasContext *s, TCGv_i64 addr)
+         /*
+          * Two insns, the same as the three of gen_top_byte_ignore for every
+          * address but one with bit 55 set: that fault restarts the insn exact
+-         * (tcg_exact_untag_refused).  Residual: a 57-bit VA host that maps
++         * (tcg_untag_refused).  Residual: a 57-bit VA host that maps
+          * 2^55 on a hint faults nowhere; no start-up probe, accepted.
+          */
+         tcg_gen_extract_i64(clean, addr, 0, 56);
+@@ -306,6 +306,26 @@ TCGv_i64 clean_data_tbi(DisasContext *s, TCGv_i64 addr)
+     return clean;
+ }
+ 
++/*
++ * The address of a plain inline load or store.  A riscv64 host takes the
++ * guest address as it is: a non-zero top byte is not canonical on Sv39/48/57,
++ * so a tagged pointer faults before any effect and the insn is translated
++ * again with the untag (tcg_untag_refused).  Not for an address that is
++ * compared, hashed or handed to a helper.
++ */
++static TCGv_i64 plain_data_tbi(DisasContext *s, TCGv_i64 addr)
++{
++#if defined(CONFIG_USER_ONLY) && defined(__riscv)
++    if (!(tcg_ctx->insn_site & TCG_SITE_UNTAG)) {
++        TCGv_i64 clean = tcg_temp_new_i64();
++
++        tcg_gen_mov_i64(clean, addr);
++        return clean;
++    }
++#endif
++    return clean_data_tbi(s, addr);
++}
++
+ /* Insert a zero tag into src, with the result at dst. */
+ static void gen_address_with_allocation_tag0(TCGv_i64 dst, TCGv_i64 src)
+ {
+@@ -330,7 +350,7 @@ static void gen_probe_access(DisasContext *s, TCGv_i64 ptr,
+ static TCGv_i64 gen_mte_check1_mmuidx(DisasContext *s, TCGv_i64 addr,
+                                       bool is_write, bool tag_checked,
+                                       MemOp memop, bool is_unpriv,
+-                                      int core_idx)
++                                      int core_idx, bool plain)
+ {
+     if (tag_checked && s->mte_active[is_unpriv] &&
+         (is_write || !s->mte_store_only[is_unpriv])) {
+@@ -350,21 +370,30 @@ static TCGv_i64 gen_mte_check1_mmuidx(DisasContext *s, TCGv_i64 addr,
+ 
+         return ret;
+     }
+-    return clean_data_tbi(s, addr);
++    return plain ? plain_data_tbi(s, addr) : clean_data_tbi(s, addr);
+ }
+ 
+ TCGv_i64 gen_mte_check1(DisasContext *s, TCGv_i64 addr, bool is_write,
+                         bool tag_checked, MemOp memop)
+ {
+     return gen_mte_check1_mmuidx(s, addr, is_write, tag_checked, memop,
+-                                 false, get_mem_index(s));
++                                 false, get_mem_index(s), false);
++}
++
++/* gen_mte_check1 for a plain access: see plain_data_tbi. */
++static TCGv_i64 gen_mte_plain1(DisasContext *s, TCGv_i64 addr, bool is_write,
++                               bool tag_checked, MemOp memop)
++{
++    return gen_mte_check1_mmuidx(s, addr, is_write, tag_checked, memop,
++                                 false, get_mem_index(s), true);
+ }
+ 
+ /*
+  * For MTE, check multiple logical sequential accesses.
+  */
+-TCGv_i64 gen_mte_checkN(DisasContext *s, TCGv_i64 addr, bool is_write,
+-                        bool tag_checked, int total_size, MemOp single_mop)
++static TCGv_i64 mte_checkN(DisasContext *s, TCGv_i64 addr, bool is_write,
++                           bool tag_checked, int total_size,
++                           MemOp single_mop, bool plain)
+ {
+     if (tag_checked && s->mte_active[0] &&
+         (is_write || !s->mte_store_only[0])) {
+@@ -384,7 +413,23 @@ TCGv_i64 gen_mte_checkN(DisasContext *s, TCGv_i64 addr, bool is_write,
+ 
+         return ret;
+     }
+-    return clean_data_tbi(s, addr);
++    return plain ? plain_data_tbi(s, addr) : clean_data_tbi(s, addr);
++}
++
++TCGv_i64 gen_mte_checkN(DisasContext *s, TCGv_i64 addr, bool is_write,
++                        bool tag_checked, int total_size, MemOp single_mop)
++{
++    return mte_checkN(s, addr, is_write, tag_checked, total_size,
++                      single_mop, false);
++}
++
++/* gen_mte_checkN for plain accesses: see plain_data_tbi. */
++static TCGv_i64 gen_mte_plainN(DisasContext *s, TCGv_i64 addr, bool is_write,
++                               bool tag_checked, int total_size,
++                               MemOp single_mop)
++{
++    return mte_checkN(s, addr, is_write, tag_checked, total_size,
++                      single_mop, true);
+ }
+ 
+ /*
+@@ -3783,7 +3828,7 @@ static bool trans_STLR(DisasContext *s, arg_stlr *a)
+     }
+     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
+     memop = check_ordered_align(s, a->rn, 0, true, a->sz);
+-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
++    clean_addr = gen_mte_plain1(s, cpu_reg_sp(s, a->rn),
+                                 true, a->rn != 31, memop);
+     do_gpr_st(s, cpu_reg(s, a->rt), clean_addr, memop, true, a->rt,
+               iss_sf, a->lasr);
+@@ -3812,7 +3857,7 @@ static bool trans_LDAR(DisasContext *s, arg_stlr *a)
+         gen_check_sp_alignment(s);
+     }
+     memop = check_ordered_align(s, a->rn, 0, false, a->sz);
+-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn),
++    clean_addr = gen_mte_plain1(s, cpu_reg_sp(s, a->rn),
+                                 false, a->rn != 31, memop);
+     do_gpr_ld(s, cpu_reg(s, a->rt), clean_addr, memop, false, true,
+               a->rt, iss_sf, a->lasr);
+@@ -3908,7 +3953,7 @@ static void op_addr_ldstpair_pre(DisasContext *s, arg_ldstpair *a,
+         tcg_gen_addi_i64(*dirty_addr, *dirty_addr, offset);
+     }
+ 
+-    *clean_addr = gen_mte_checkN(s, *dirty_addr, is_store,
++    *clean_addr = gen_mte_plainN(s, *dirty_addr, is_store,
+                                  (a->w || a->rn != 31), 2 << a->sz, mop);
+ }
+ 
+@@ -4137,7 +4182,7 @@ static void op_addr_ldst_imm_pre(DisasContext *s, arg_ldst_imm *a,
+     memidx = core_a64_user_mem_index(s, a->unpriv);
+     *clean_addr = gen_mte_check1_mmuidx(s, *dirty_addr, is_store,
+                                         a->w || a->rn != 31,
+-                                        mop, a->unpriv, memidx);
++                                        mop, a->unpriv, memidx, true);
+ }
+ 
+ static void op_addr_ldst_imm_post(DisasContext *s, arg_ldst_imm *a,
+@@ -4232,7 +4277,7 @@ static void op_addr_ldst_pre(DisasContext *s, arg_ldst *a,
+     ext_and_shift_reg(tcg_rm, tcg_rm, a->opt, a->s ? a->sz : 0);
+ 
+     tcg_gen_add_i64(*dirty_addr, *dirty_addr, tcg_rm);
+-    *clean_addr = gen_mte_check1(s, *dirty_addr, is_store, true, memop);
++    *clean_addr = gen_mte_plain1(s, *dirty_addr, is_store, true, memop);
+ }
+ 
+ static bool trans_LDR(DisasContext *s, arg_ldst *a)
+@@ -4425,7 +4470,7 @@ static bool trans_LDAPR(DisasContext *s, arg_LDAPR *a)
+         gen_check_sp_alignment(s);
+     }
+     mop = check_ordered_align(s, a->rn, 0, false, a->sz);
+-    clean_addr = gen_mte_check1(s, cpu_reg_sp(s, a->rn), false,
++    clean_addr = gen_mte_plain1(s, cpu_reg_sp(s, a->rn), false,
+                                 a->rn != 31, mop);
+     /*
+      * LDAPR* are a special case because they are a simple load, not a
+@@ -4470,7 +4515,7 @@ static bool trans_LDRA(DisasContext *s, arg_LDRA *a)
+     memop = finalize_memop(s, MO_64);
+ 
+     /* Note that "clean" and "dirty" here refer to TBI not PAC.  */
+-    clean_addr = gen_mte_check1(s, dirty_addr, false,
++    clean_addr = gen_mte_plain1(s, dirty_addr, false,
+                                 a->w || a->rn != 31, memop);
+ 
+     tcg_rt = cpu_reg(s, a->rt);
+@@ -4501,7 +4546,7 @@ static bool trans_LDAPR_i(DisasContext *s, arg_ldapr_stlr_i *a)
+     mop = check_ordered_align(s, a->rn, a->imm, false, mop);
+     dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
+     tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
+-    clean_addr = clean_data_tbi(s, dirty_addr);
++    clean_addr = plain_data_tbi(s, dirty_addr);
+ 
+     /*
+      * Load-AcquirePC semantics; we implement as the slightly more
+@@ -4532,7 +4577,7 @@ static bool trans_STLR_i(DisasContext *s, arg_ldapr_stlr_i *a)
+     mop = check_ordered_align(s, a->rn, a->imm, true, mop);
+     dirty_addr = read_cpu_reg_sp(s, a->rn, 1);
+     tcg_gen_addi_i64(dirty_addr, dirty_addr, a->imm);
+-    clean_addr = clean_data_tbi(s, dirty_addr);
++    clean_addr = plain_data_tbi(s, dirty_addr);
+ 
+     /* Store-Release semantics */
+     tcg_gen_mb(TCG_MO_ALL | TCG_BAR_STRL);
+@@ -4620,7 +4665,7 @@ static bool trans_LD_mult(DisasContext *s, arg_ldst_mult *a)
+      * Issue the MTE check vs the logical repeat count, before we
+      * promote consecutive little-endian elements below.
+      */
+-    clean_addr = gen_mte_checkN(s, tcg_rn, false, a->p || a->rn != 31, total,
++    clean_addr = gen_mte_plainN(s, tcg_rn, false, a->p || a->rn != 31, total,
+                                 finalize_memop_asimd(s, size));
+ 
+     /*
+@@ -4711,7 +4756,7 @@ static bool trans_ST_mult(DisasContext *s, arg_ldst_mult *a)
+      * Issue the MTE check vs the logical repeat count, before we
+      * promote consecutive little-endian elements below.
+      */
+-    clean_addr = gen_mte_checkN(s, tcg_rn, true, a->p || a->rn != 31, total,
++    clean_addr = gen_mte_plainN(s, tcg_rn, true, a->p || a->rn != 31, total,
+                                 finalize_memop_asimd(s, size));
+ 
+     /*
+@@ -4773,7 +4818,7 @@ static bool trans_ST_single(DisasContext *s, arg_ldst_single *a)
+     tcg_rn = cpu_reg_sp(s, a->rn);
+ 
+     mop = finalize_memop_asimd(s, a->scale);
+-    clean_addr = gen_mte_checkN(s, tcg_rn, true, a->p || a->rn != 31,
++    clean_addr = gen_mte_plainN(s, tcg_rn, true, a->p || a->rn != 31,
+                                 total, mop);
+ 
+     tcg_ebytes = tcg_constant_i64(1 << a->scale);
+@@ -4813,7 +4858,7 @@ static bool trans_LD_single(DisasContext *s, arg_ldst_single *a)
+     tcg_rn = cpu_reg_sp(s, a->rn);
+ 
+     mop = finalize_memop_asimd(s, a->scale);
+-    clean_addr = gen_mte_checkN(s, tcg_rn, false, a->p || a->rn != 31,
++    clean_addr = gen_mte_plainN(s, tcg_rn, false, a->p || a->rn != 31,
+                                 total, mop);
+ 
+     tcg_ebytes = tcg_constant_i64(1 << a->scale);
+@@ -4853,7 +4898,7 @@ static bool trans_LD_single_repl(DisasContext *s, arg_LD_single_repl *a)
+     tcg_rn = cpu_reg_sp(s, a->rn);
+ 
+     mop = finalize_memop_asimd(s, a->scale);
+-    clean_addr = gen_mte_checkN(s, tcg_rn, false, a->p || a->rn != 31,
++    clean_addr = gen_mte_plainN(s, tcg_rn, false, a->p || a->rn != 31,
+                                 total, mop);
+ 
+     tcg_ebytes = tcg_constant_i64(1 << a->scale);

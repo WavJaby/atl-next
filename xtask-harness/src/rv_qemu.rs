@@ -21,6 +21,7 @@
 //! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp and casp of 16 bytes, for which this host stops all other threads or, with `-atl-cas16-lock`, takes a lock (run both ways; the engine line is required with the flag and refused without it), lose no plain 8- or 4-byte store and no 8-byte atomic into the same 16 bytes, write nothing when the compare fails or the value stays, wait for no thread asleep in a syscall, and drop the stop or the lock when the access faults; on all cores, then with more threads than cores (QEMU patches `16-byte cmpxchg in place, others stopped` and `16-byte cmpxchg under a hashed lock`).
 //! 12. atomics (testdata/qemu/atomics.c, baseline): 4- and 8-byte atomics of several threads, translated inline (QEMU patch `inline 32- and 64-bit cmpxchg and fetch-and-op`); then `a64int` of `test qemu`.
 //! 13. pinned (testdata/rv-qemu/tcg_pinned.c, baseline): a fault sees every general register as the faulting insn does and the handler's changes reach the code, on this host, which keeps some in host registers across blocks (QEMU patch `guest registers in host registers`).
+//! 14. untag (testdata/rv-qemu/tcg_untag.c, baseline): tagged pointers on every load and store form give the values and writeback of untagged ones, a true fault keeps its signal, code and si_addr with and without a tag, and the engine reports learned sites: plain accesses are translated without the untag here (QEMU patch `plain loads and stores without the untag`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -237,6 +238,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .static_exe(&[&fx.join("tcg_exclusive.c")], &work.join("tcg_exclusive"))?;
     let pinned = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_pinned.c")], &work.join("tcg_pinned"))?;
+    let untag = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_untag.c")], &work.join("tcg_untag"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -307,6 +310,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
                 check("tbinval", run.tbinval(model, &engine, &tbinval)?);
                 check("atomics", run.atomics(model, &engine, &atomics, &work)?);
                 check("pinned", run.pinned(model, &engine, &pinned)?);
+                check("untag", run.untag(model, &engine, &untag)?);
                 let guest = || {
                     let mut cmd = run.command(model, None);
                     cmd.arg(&engine);
@@ -824,6 +828,32 @@ impl Runner {
                 text.lines().next().unwrap_or("no output")
             ))
         })
+    }
+
+    /// Check 14: the fixture judges itself; the engine line shows a site was learned, so the plain accesses ran untagged first.
+    fn untag(&self, model: &Model, engine: &Path, guest: &Path) -> Result<Result<String, String>> {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
+        let inner = self.command(model, None);
+        cmd.arg(inner.get_program()).args(inner.get_args());
+        cmd.arg(engine).arg(guest);
+        let output = self.output(cmd, "the untag check")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let learned =
+            String::from_utf8_lossy(&output.stderr).contains("atl-engine: untag sites learned");
+        Ok(
+            match (output.status.success() && text == "tcg_untag ok\n", learned) {
+                (true, true) => {
+                    Ok("tagged and true faults on every form, racing threads".to_owned())
+                }
+                (true, false) => Err("no site learned: the accesses were not untagged".to_owned()),
+                (false, _) => Err(format!(
+                    "{}: {}",
+                    output.status,
+                    text.lines().next().unwrap_or("no output")
+                )),
+            },
+        )
     }
 
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
