@@ -19,6 +19,8 @@
 #define ATL_HOST_CAS16_LOCK 0x1u
 /* atl_host.flags: guest float may differ in NaN payloads, cumulative flags and estimates, for speed; A64 guest on a riscv64 host, no effect elsewhere. */
 #define ATL_HOST_RELAXED_FLOAT 0x2u
+/* atl_host.flags: the engine clears its translated code once, when the guest has translated much and then little new for a while. */
+#define ATL_HOST_CODE_CLEAR 0x4u
 
 /* Bytes between two of the guest's V registers as an entry sees them (atl_entry_fn): the low 64 bits of v<i> are at byte i * ATL_VREG_STRIDE. */
 #define ATL_VREG_STRIDE 16

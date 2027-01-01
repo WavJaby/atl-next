@@ -18,6 +18,10 @@ pub const CAS16_LOCK_ENV: &str = "ATL_CAS16_LOCK";
 pub const HOST_RELAXED_FLOAT: u32 = 0x2;
 /// `1` in a process's environment asks its engine for [`HOST_RELAXED_FLOAT`], like [`CAS16_LOCK_ENV`].
 pub const RELAXED_FLOAT_ENV: &str = "ATL_RELAXED_FLOAT";
+/// `ATL_HOST_CODE_CLEAR` ([`AtlHost::flags`]): the engine clears its translated code once, when the guest has translated much and then little new for a while.
+pub const HOST_CODE_CLEAR: u32 = 0x4;
+/// `1` in a process's environment asks its engine for [`HOST_CODE_CLEAR`], like [`CAS16_LOCK_ENV`].
+pub const CODE_CLEAR_ENV: &str = "ATL_CODE_CLEAR";
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 8;

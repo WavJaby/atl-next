@@ -389,7 +389,12 @@ mod target;
 #[cfg(feature = "engine-so")]
 pub(crate) use target::guest_cpu;
 
-/// The engine `.so`'s start (C ABI `create`): QEMU is linked into this object, so the helper runs its `main` on this object's own symbols. The command line is the engine's: `-B 0` is identity addresses (guest = host, the ABI's `map`), the target's [`guest_cpu`], `-atl-cas16-lock` when the host asked for it, `-atl-relaxed-float` likewise on a riscv64 host with an A64 guest alone, and the host names only `boot_exe`. QEMU's `QEMU_*` option variables are not read (QEMU patch 0003): argv is the whole configuration.
+/// `-atl-code-clear BLOCKS,MS,FEW` (QEMU patch 0046) of a host that asked for the clear: after 50,000 translated blocks, the first 5 s or more with fewer than 300 new ones per 5 s.
+/// Measured on Temple Run, riscv64: its load translates about 250,000 blocks and almost nothing new from there on; 50,000 is well into the load and far past what an idle start translates, and this rule cleared at 54 to 56 s, in the load's tail, 5 % of the code still to come.
+#[cfg(feature = "engine-so")]
+const CODE_CLEAR_WHEN: &str = "50000,5000,300";
+
+/// The engine `.so`'s start (C ABI `create`): QEMU is linked into this object, so the helper runs its `main` on this object's own symbols. The command line is the engine's: `-B 0` is identity addresses (guest = host, the ABI's `map`), the target's [`guest_cpu`], `-atl-cas16-lock` when the host asked for it, `-atl-relaxed-float` likewise on a riscv64 host with an A64 guest alone, `-atl-code-clear` [`CODE_CLEAR_WHEN`] when the host asked for it, and the host names only `boot_exe`. QEMU's `QEMU_*` option variables are not read (QEMU patch 0003): argv is the whole configuration.
 /// RCU: QEMU's constructor (util/rcu.c `rcu_init`) registers the thread that ran it -- in a QEMU executable the thread that runs `main`, here the host's loading thread ([`on_loader_thread`]). That thread is moved to the helper: unregistered here, registered there before `main`, as the spike's helper is. Left registered, a later attach on the loading thread registers it twice, the registry becomes a cycle, the next grace period never ends, and QEMU's prefork handler blocks every fork in the process.
 /// Call on the loading thread ([`on_loader_thread`]; C ABI `create` refuses any other).
 #[cfg(feature = "engine-so")]
@@ -401,11 +406,18 @@ pub(crate) fn start_linked(
     let cas16_lock = host_flags & atl_engine_api::HOST_CAS16_LOCK != 0;
     let relaxed_float = cfg!(all(target_arch = "riscv64", not(atl_qe_guest = "arm")))
         && host_flags & atl_engine_api::HOST_RELAXED_FLOAT != 0;
+    let code_clear = host_flags & atl_engine_api::HOST_CODE_CLEAR != 0;
     let argv: Vec<&str> = [target::ARGV0, "-B", "0"]
         .into_iter()
         .chain(guest_cpu().into_iter().flat_map(|cpu| ["-cpu", cpu]))
         .chain(cas16_lock.then_some("-atl-cas16-lock"))
         .chain(relaxed_float.then_some("-atl-relaxed-float"))
+        .chain(
+            code_clear
+                .then_some(["-atl-code-clear", CODE_CLEAR_WHEN])
+                .into_iter()
+                .flatten(),
+        )
         .chain([boot_exe])
         .collect();
     let args = c_args(&argv)?;

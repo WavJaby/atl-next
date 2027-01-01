@@ -1745,13 +1745,23 @@ const HOST_MODE_ENV: &str = "ATL_SPIKE_HOST";
 /// What the engine prints when `-atl-relaxed-float` is in effect.
 const RELAXED_FLOAT_LINE: &str = "atl-engine: relaxed float";
 
-/// The `atl_host.flags` rows of the boot probe (spike.rs `host_mode`): each switch's engine line shows iff the host asked for it and the engine has it: both on a `riscv` host (this gate's guest is A64; elsewhere never, by design). `run` gives the probe with the mode's variable set.
+/// What the engine prints when `-atl-code-clear` is in effect.
+const CODE_CLEAR_LINE: &str = "atl-engine: code clear armed";
+
+/// The `atl_host.flags` rows of the boot probe (spike.rs `host_mode`): each switch's engine line shows iff the host asked for it and the engine has it: the first two on a `riscv` host only (this gate's guest is A64; elsewhere never, by design), the code clear on every host. `run` gives the probe with the mode's variable set.
 fn host_flags_gate(dir: &Path, riscv: bool, run: &dyn Fn(Option<&str>) -> Command) -> Result<()> {
     let switches = [
         ("lock", CAS16_LOCK_LINE, riscv),
         ("relaxed", RELAXED_FLOAT_LINE, riscv),
+        ("clear", CODE_CLEAR_LINE, true),
     ];
-    for mode in [None, Some("lock"), Some("relaxed"), Some("old")] {
+    for mode in [
+        None,
+        Some("lock"),
+        Some("relaxed"),
+        Some("clear"),
+        Some("old"),
+    ] {
         let name = mode.unwrap_or("plain");
         let o = run(mode).output().context("running the host-flags probe")?;
         let log = dir.join(format!("host-flags-{name}.log"));

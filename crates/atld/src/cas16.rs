@@ -21,12 +21,12 @@ impl Cas16 {
         category: i32,
         flags: i32,
     ) -> (Option<(OsString, OsString)>, String) {
-        let (lock, why) = match self {
-            Self::Lock => (true, "--cas16 lock".to_owned()),
-            Self::Stop => (false, "--cas16 stop".to_owned()),
-            Self::Auto => crate::game::game(category, flags),
+        let decided = match self {
+            Self::Lock => Some((true, "--cas16 lock".to_owned())),
+            Self::Stop => Some((false, "--cas16 stop".to_owned())),
+            Self::Auto => None,
         };
-        (lock.then(|| (CAS16_LOCK_ENV.into(), "1".into())), why)
+        crate::game::entry(CAS16_LOCK_ENV, decided, category, flags)
     }
 }
 

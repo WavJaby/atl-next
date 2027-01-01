@@ -2096,8 +2096,8 @@ mod engine_so {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-        AtlStack, AtlTrap, HOST_CAS16_LOCK, HOST_RELAXED_FLOAT, PROT_READ, PROT_WRITE, TrapKind,
-        check_engine_table,
+        AtlStack, AtlTrap, HOST_CAS16_LOCK, HOST_CODE_CLEAR, HOST_RELAXED_FLOAT, PROT_READ,
+        PROT_WRITE, TrapKind, check_engine_table,
     };
 
     /// The auxv pointer BOOT delivered (x0), written by the host trap on the boot helper.
@@ -2199,15 +2199,16 @@ mod engine_so {
         std::env::var(name).map_err(|_| format!("{name} unset"))
     }
 
-    /// `atl_host` `size` and `flags` by `ATL_SPIKE_HOST` (xtask judges the engine lines of each): unset = no switch, `lock` = `HOST_CAS16_LOCK`, `relaxed` = `HOST_RELAXED_FLOAT`, `old` = a 7.0 host, whose `size` ends before `flags`, with every bit set behind it.
+    /// `atl_host` `size` and `flags` by `ATL_SPIKE_HOST` (xtask judges the engine lines of each): unset = no switch, `lock` = `HOST_CAS16_LOCK`, `relaxed` = `HOST_RELAXED_FLOAT`, `clear` = `HOST_CODE_CLEAR`, `old` = a 7.0 host, whose `size` ends before `flags`, with every bit set behind it.
     fn host_mode() -> Result<(u32, u32), String> {
         let full = std::mem::size_of::<AtlHost>() as u32;
         match std::env::var("ATL_SPIKE_HOST").ok().as_deref() {
             None => Ok((full, 0)),
             Some("lock") => Ok((full, HOST_CAS16_LOCK)),
             Some("relaxed") => Ok((full, HOST_RELAXED_FLOAT)),
+            Some("clear") => Ok((full, HOST_CODE_CLEAR)),
             Some("old") => Ok((std::mem::offset_of!(AtlHost, flags) as u32, u32::MAX)),
-            Some(m) => Err(format!("ATL_SPIKE_HOST {m}: lock, relaxed or old")),
+            Some(m) => Err(format!("ATL_SPIKE_HOST {m}: lock, relaxed, clear or old")),
         }
     }
 

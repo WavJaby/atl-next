@@ -10,7 +10,7 @@ use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use atl_launch::{Gpu, RelaxedFloat, Settings, argv, exec};
+use atl_launch::{AutoSwitch, Gpu, Settings, argv, exec};
 use atl_platform_host::{LauncherEntries, LauncherPrefs, PlatformLauncherEntries, user_config_dir};
 use atl_platform_types::app_id;
 use atl_system_import::GOOGLE_SIGNERS;
@@ -55,7 +55,7 @@ enum Command {
         file: SettingsFile,
         package: String,
         #[arg(value_enum)]
-        value: RelaxedFloat,
+        value: AutoSwitch,
     },
     /// User-supplied Google apps (uncertified): the guided setup, or import a GApps package you already have, show it, or remove it. Nothing is downloaded.
     GoogleApps {

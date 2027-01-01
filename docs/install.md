@@ -86,6 +86,8 @@ With the installed apps' launcher entries, ATL adds "ATL (background)" (`atl sta
 
 Per app, `apps.toml` holds `[apps."<package>"]` keys, each written by `atl-launch`: `gpu` (`set-gpu`), `desktop_entry` (`set-desktop-entry`) and `relaxed_float` (`set-relaxed-float <package> auto|on|off`). Relaxed float (riscv64 hosts, arm64 apps; no effect elsewhere) is faster float whose NaN payloads, flags and estimates may differ from a device's: on for games, off for other apps, unless the key says otherwise. A change applies to app processes started afterwards.
 
+Games also get one clear of their translated code once their load has gone quiet, so that code only the load used does not sit beside the code of play; `atld --code-clear on|off` decides it for every app.
+
 ## Host setup by hand
 
 Most desktops need nothing beyond the build packages. The rows below need action on some hosts. Each feature that can run at a lower level prints a `tier` line in the logs; the lower tier still works, at the cost named.

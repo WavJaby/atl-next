@@ -112,6 +112,8 @@ mod abi_check {
     const _: () = assert!(
         atl_engine_api::HOST_RELAXED_FLOAT as u64 == l::ATL_VALUE_HOST_RELAXED_FLOAT as u64
     );
+    const _: () =
+        assert!(atl_engine_api::HOST_CODE_CLEAR as u64 == l::ATL_VALUE_HOST_CODE_CLEAR as u64);
     const _: () = assert!(size_of::<AtlEntry>() as u64 == l::ATL_SIZEOF_ENTRY);
     const _: () = assert!(offset_of!(AtlEntry, function) as u64 == l::ATL_OFFSET_ENTRY_FN);
     const _: () = assert!(offset_of!(AtlEntry, target) as u64 == l::ATL_OFFSET_ENTRY_TARGET);

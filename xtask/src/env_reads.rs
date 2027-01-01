@@ -45,6 +45,12 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "the engine switch the parent resolved for this process (atld, then the zygote child), read before its engine boots",
     ),
     (
+        "crates/atl-native-bridge/src/engine/qemu/mod.rs",
+        "ATL_CODE_CLEAR",
+        Class::Handoff,
+        "the engine switch the parent resolved for this process (atld, then the zygote child), read before its engine boots",
+    ),
+    (
         "crates/atl-android-runtime/src/zygote.rs",
         "format!(\"{ANDROID_SOCKET_ENV_PREFIX}{name}\")",
         Class::Handoff,

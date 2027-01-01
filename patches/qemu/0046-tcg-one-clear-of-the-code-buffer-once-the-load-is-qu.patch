@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 2 Jan 2027 05:06:38 +0800
+Subject: [PATCH] tcg: one clear of the code buffer once the load is quiet
+ (user)
+
+-atl-code-clear BLOCKS,MS,FEW: after BLOCKS translations, the first span
+of MS or more that brought fewer than FEW new blocks per MS clears the
+code buffer, once per process, by the full buffer's way out of
+tb_gen_code. Code that only the load used is then not beside the code of
+play. Nothing after a clear that a full buffer already made. Off, and
+after the clear, one predictable test per translation.
+
+Upstream-Status: Inappropriate [speed of linux-user, opt-in]
+Patch-Reason: only the translator can drop its code; nothing outside QEMU reaches it
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later
+ accel/tcg/translate-all.c | 72 ++++++++++++++++++++++++++++++++++++++-
+ include/user/cpu_loop.h   |  7 ++++
+ linux-user/main.c         | 15 ++++++++
+ 3 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index d33cc27516a9f3d52cc9f3b96ae83fb545f9265d..8e4e6ee302e311b8ea3ad65c52ebfcb2e3a2c9a3 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -37,9 +37,71 @@
+ #include "internal-common.h"
+ #include "tcg/perf.h"
+ #include "tcg/insn-start-words.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#ifdef CONFIG_USER_ONLY
++#include "user/cpu_loop.h"
++#endif
+ 
+ TBContext tb_ctx;
+ 
++/*
++ * ATL: -atl-code-clear. One clear of the code buffer per process, at the first
++ * quiet span after much code: what only the load used then is not beside the
++ * code of play. Only touched under mmap_lock (tb_gen_code): no atomics.
++ */
++static struct {
++    bool armed;
++    unsigned blocks, min_blocks, few, span_blocks;
++    int64_t start, span_start, span_ns;
++} atl_clear;
++
++#ifdef CONFIG_USER_ONLY
++void atl_code_clear_enable(unsigned min_blocks, unsigned span_ms, unsigned few)
++{
++    atl_clear.min_blocks = min_blocks;
++    atl_clear.span_ns = span_ms * (int64_t)SCALE_MS;
++    atl_clear.few = few;
++    atl_clear.start = get_clock();
++    atl_clear.armed = true;
++    fputs("atl-engine: code clear armed\n", stderr);
++}
++#endif
++
++/*
++ * One more block: is this the clear? After min_blocks, the first span of
++ * span_ns or more (ended by a translation) that brought fewer than few blocks
++ * per span_ns.
++ */
++static bool atl_clear_due(void)
++{
++    int64_t now, elapsed;
++    bool quiet;
++
++    if (++atl_clear.blocks < atl_clear.min_blocks) {
++        return false;
++    }
++    now = get_clock();
++    elapsed = now - atl_clear.span_start;
++    if (atl_clear.blocks == atl_clear.min_blocks) {
++        quiet = false;
++    } else if (elapsed < atl_clear.span_ns) {
++        return false;
++    } else {
++        quiet = (atl_clear.blocks - atl_clear.span_blocks) * atl_clear.span_ns
++                < atl_clear.few * elapsed;
++    }
++    atl_clear.span_start = now;
++    atl_clear.span_blocks = atl_clear.blocks;
++    if (!quiet) {
++        return false;
++    }
++    fprintf(stderr, "atl-engine: code cleared at %.1f s: %u blocks, %zu MB\n",
++            (now - atl_clear.start) / (double)NANOSECONDS_PER_SECOND,
++            atl_clear.blocks, tcg_code_size() / MiB);
++    return true;
++}
++
+ /*
+  * Encode VAL as a signed leb128 sequence at P.
+  * Return P incremented past the encoded value.
+@@ -287,13 +349,21 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+ 
+  buffer_overflow:
+     assert_no_pages_locked();
+-    tb = tcg_tb_alloc(tcg_ctx, overflow);
++    /* ATL: the one clear takes the full buffer's way out */
++    tb = unlikely(atl_clear.armed) && !overflow && phys_pc != -1
++         && atl_clear_due() ? NULL : tcg_tb_alloc(tcg_ctx, overflow);
+     if (unlikely(!tb)) {
+         /*
+          * Flush must be done.  Always exit the cpu loop so that the
+          * last_tb linkage within the inner cpu loop does not apply.
+          */
+         trace_tb_gen_code_buffer_overflow("tcg_tb_alloc");
++        /*
++         * ATL: the one clear, or a full buffer before it: either way the load
++         * is paid again once. Not tb_flush_count: the first guest thread
++         * flushes too (CF_PARALLEL).
++         */
++        atl_clear.armed = false;
+         queue_tb_flush(cpu);
+         mmap_unlock();
+         /* Make the execution loop process the flush as soon as possible.  */
+diff --git a/include/user/cpu_loop.h b/include/user/cpu_loop.h
+index 972bfe0ea063249327dc757c04d7f1ee34721f6e..b8f745b46e098a53894da9d712910407b80918be 100644
+--- a/include/user/cpu_loop.h
++++ b/include/user/cpu_loop.h
+@@ -128,6 +128,13 @@ void atl_cas16_enable(void);
+ /* Drop the lock this thread's cmpxchg holds, if any: after a longjmp */
+ void atl_cas16_release(void);
+ 
++/*
++ * ATL: -atl-code-clear. The code buffer is cleared once per process, after
++ * min_blocks translations and then a span of span_ms with fewer than few new
++ * ones (translate-all.c). Set before the first guest code runs.
++ */
++void atl_code_clear_enable(unsigned min_blocks, unsigned span_ms, unsigned few);
++
+ /*
+  * ATL P1: the embedder sees each svc before the syscall path.
+  * Return <0: not taken, the syscall runs; 0: handled, resume at env->pc
+diff --git a/linux-user/main.c b/linux-user/main.c
+index 3d906d5bd2a3959b43be482e685729d6f9e15f73..c2bc7ef4565ac7e175aa0e6baf366b67aeca5221 100644
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -424,6 +424,18 @@ static void handle_arg_atl_relaxed_float(const char *arg)
+     fputs("atl-engine: relaxed float\n", stderr);
+ }
+ 
++static void handle_arg_atl_code_clear(const char *arg)
++{
++    unsigned blocks, span_ms, few;
++    char end;
++
++    if (sscanf(arg, "%u,%u,%u%c", &blocks, &span_ms, &few, &end) != 3
++        || !blocks) {
++        usage(EXIT_FAILURE);
++    }
++    atl_code_clear_enable(blocks, span_ms, few);
++}
++
+ static void handle_arg_one_insn_per_tb(const char *arg)
+ {
+     opt_one_insn_per_tb = true;
+@@ -527,6 +539,9 @@ static const struct qemu_argument arg_table[] = {
+      "",           "16-byte cmpxchg takes a lock, the other cpus keep running"},
+     {"atl-relaxed-float", "",        false, handle_arg_atl_relaxed_float,
+      "",           "float may differ in NaN payloads, flags and estimates"},
++    {"atl-code-clear", "",           true,  handle_arg_atl_code_clear,
++     "blocks,ms,few",
++     "clear the code once: after blocks, a span of ms with under few new"},
+     {"one-insn-per-tb",
+                    "QEMU_ONE_INSN_PER_TB",  false, handle_arg_one_insn_per_tb,
+      "",           "run with one guest instruction per emulated TB"},

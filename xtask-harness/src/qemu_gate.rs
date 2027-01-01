@@ -32,6 +32,11 @@ const HELLO_SRC: &str = "xtask-harness/testdata/qemu/hello.c";
 /// The translation-cache fixture (aarch64): mprotect, munmap, remap and rewrite of code pages.
 pub(crate) const TBINVAL_SRC: &str = "xtask-harness/testdata/qemu/tbinval.c";
 pub(crate) const TBINVAL_OK: &str = "tbinval: ok\n";
+/// The one clear of the code buffer (`-atl-code-clear`, aarch64).
+const CODE_CLEAR_SRC: &str = "xtask-harness/testdata/qemu/code_clear.c";
+const CODE_CLEAR_OK: &str = "code-clear: ok\n";
+/// Small thresholds for the check: the clear after 1000 blocks, at a span of 500 ms with under 100 new.
+const CODE_CLEAR_WHEN: &str = "1000,500,100";
 pub(crate) const ATOMICS_SRC: &str = "xtask-harness/testdata/qemu/atomics.c";
 pub(crate) const ATOMICS_OK: &str = "atomics: ok\n";
 /// madvise on a host mapping under identity mapping.
@@ -154,9 +159,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let gate = b.dir.join("gate");
     std::fs::create_dir_all(&gate).with_context(|| format!("creating {}", gate.display()))?;
     let mut fails = Vec::new();
-    // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen, a64int and rvc where the target has them, and each smoke program
+    // the version check (qemu::execute), the hello program, fpcall, fpsr, tbinval, madvise, procmaps, procstat, untag, vlen, a64int, rvc and code-clear where the target has them, and each smoke program
     let aarch64 = b.target == "aarch64";
-    let checks = 4 + 9 * usize::from(aarch64) + tcg_set.smoke.len();
+    let checks = 4 + 10 * usize::from(aarch64) + tcg_set.smoke.len();
     if let Err(e) = hello(root, &b, &exe, &gate) {
         fails.push(Failure::step("hello", format!("{e:#}")));
     }
@@ -169,6 +174,9 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     if aarch64 {
         if let Err(e) = tbinval_run(root, &b, &exe, &gate) {
             fails.push(Failure::step("tbinval", format!("{e:#}")));
+        }
+        if let Err(e) = code_clear(root, &b, &exe, &gate) {
+            fails.push(Failure::step("code-clear", format!("{e:#}")));
         }
         match qemu_rvc::run(root, &b, &gate) {
             Ok(line) => println!("rvc: {line}"),
@@ -253,6 +261,52 @@ fn tbinval_run(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
         got == TBINVAL_OK,
         "-tb-size 4: stdout {got:?}, expected {TBINVAL_OK:?}"
     );
+    Ok(())
+}
+
+/// `CODE_CLEAR_SRC`, whose load is followed by quiet twice: the code buffer is cleared at the first quiet and never again, and every call still answers its number. With a buffer the load overflows, a full buffer has cleared already and the quiet brings no clear.
+fn code_clear(root: &Path, b: &Build, exe: &Path, gate: &Path) -> Result<()> {
+    let bin = build_guest(root, b, gate, CODE_CLEAR_SRC, "code-clear")?;
+    for (tb_size, load, clears) in [(None, "3000", 1), (Some("4"), "20000", 0)] {
+        let mut cmd = small_pids();
+        cmd.args(["timeout", "--signal=KILL", "120"])
+            .arg(exe)
+            .args(["-atl-code-clear", CODE_CLEAR_WHEN]);
+        if let Some(mib) = tb_size {
+            cmd.args(["-tb-size", mib]);
+        }
+        let out = cmd
+            .arg(&bin)
+            .arg(load)
+            .output()
+            .with_context(|| format!("running {cmd:?}"))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.success() && out.stdout == CODE_CLEAR_OK.as_bytes(),
+            "{cmd:?}: {}, stdout {:?}, stderr {err:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // the clear line, its numbers aside, and where it falls among the guest's marks
+        let got: Vec<&str> = err
+            .lines()
+            .map(|l| match l.split_once(" at ") {
+                Some((head, _)) if head == "atl-engine: code cleared" => head,
+                _ => l,
+            })
+            .collect();
+        let mut want = vec![
+            "atl-engine: code clear armed",
+            "load",
+            "quiet",
+            "play",
+            "end",
+        ];
+        if clears == 1 {
+            want.insert(3, "atl-engine: code cleared");
+        }
+        ensure!(got == want, "{cmd:?}: stderr {got:?}, expected {want:?}");
+    }
     Ok(())
 }
 

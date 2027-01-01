@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atl_engine_api::{
     ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-    AtlStack, AtlTrap, CAS16_LOCK_ENV, HOST_CAS16_LOCK, HOST_RELAXED_FLOAT, LANE_STACK, PROT_EXEC,
-    PROT_READ, PROT_WRITE, RELAXED_FLOAT_ENV, TrapKind, check_engine_table,
+    AtlStack, AtlTrap, CAS16_LOCK_ENV, CODE_CLEAR_ENV, HOST_CAS16_LOCK, HOST_CODE_CLEAR,
+    HOST_RELAXED_FLOAT, LANE_STACK, PROT_EXEC, PROT_READ, PROT_WRITE, RELAXED_FLOAT_ENV, TrapKind,
+    check_engine_table,
 };
 
 use super::image::Image;
@@ -142,6 +143,7 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
         flags: host_flags(
             std::env::var_os(CAS16_LOCK_ENV).as_deref(),
             std::env::var_os(RELAXED_FLOAT_ENV).as_deref(),
+            std::env::var_os(CODE_CLEAR_ENV).as_deref(),
         ),
     };
     let mut engine = std::ptr::null_mut();
@@ -159,11 +161,16 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
     place::init_pool(arch)
 }
 
-/// `atl_host.flags` of this process, from the values of its [`CAS16_LOCK_ENV`] and [`RELAXED_FLOAT_ENV`].
-fn host_flags(cas16_lock: Option<&OsStr>, relaxed_float: Option<&OsStr>) -> u32 {
+/// `atl_host.flags` of this process, from the values of its [`CAS16_LOCK_ENV`], [`RELAXED_FLOAT_ENV`] and [`CODE_CLEAR_ENV`].
+fn host_flags(
+    cas16_lock: Option<&OsStr>,
+    relaxed_float: Option<&OsStr>,
+    code_clear: Option<&OsStr>,
+) -> u32 {
     [
         (cas16_lock, HOST_CAS16_LOCK),
         (relaxed_float, HOST_RELAXED_FLOAT),
+        (code_clear, HOST_CODE_CLEAR),
     ]
     .into_iter()
     .filter(|(v, _)| v.is_some_and(|v| v == "1"))
@@ -673,12 +680,16 @@ mod tests {
     #[test]
     fn engine_env_sets_the_host_flags() {
         let on = Some(OsStr::new("1"));
-        assert_eq!(host_flags(on, None), HOST_CAS16_LOCK);
-        assert_eq!(host_flags(None, on), HOST_RELAXED_FLOAT);
-        assert_eq!(host_flags(on, on), HOST_CAS16_LOCK | HOST_RELAXED_FLOAT);
+        assert_eq!(host_flags(on, None, None), HOST_CAS16_LOCK);
+        assert_eq!(host_flags(None, on, None), HOST_RELAXED_FLOAT);
+        assert_eq!(host_flags(None, None, on), HOST_CODE_CLEAR);
+        assert_eq!(
+            host_flags(on, on, on),
+            HOST_CAS16_LOCK | HOST_RELAXED_FLOAT | HOST_CODE_CLEAR
+        );
         for off in [None, Some(""), Some("0"), Some("10")] {
             let off = off.map(OsStr::new);
-            assert_eq!(host_flags(off, off), 0, "{off:?}");
+            assert_eq!(host_flags(off, off, off), 0, "{off:?}");
         }
     }
 

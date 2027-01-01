@@ -269,8 +269,11 @@ struct Args {
     #[arg(long, value_enum, default_value_t = cas16::Cas16::Auto)]
     cas16: cas16::Cas16,
     /// Whether a translated app's float may differ from a device's in NaN payloads, flags and estimates, for speed (A64 guest on a riscv64 host; no effect elsewhere): `auto` takes the app's `apps.toml` `relaxed_float`, else on for games (ApplicationInfo's category), `on` / `off` for every app.
-    #[arg(long, value_enum, default_value_t = atl_launch::RelaxedFloat::Auto)]
-    relaxed_float: atl_launch::RelaxedFloat,
+    #[arg(long, value_enum, default_value_t = atl_launch::AutoSwitch::Auto)]
+    relaxed_float: atl_launch::AutoSwitch,
+    /// Whether a translated app's engine clears its translated code once, when the load has gone quiet, so that code only the load used is not beside the code of play: `auto` for games (ApplicationInfo's category), `on` / `off` for every app.
+    #[arg(long, value_enum, default_value_t = atl_launch::AutoSwitch::Auto)]
+    code_clear: atl_launch::AutoSwitch,
     /// Test only: each render-path candidate (atl-broker gpu::RENDER_PATHS) is probed without its device nodes, the deliberate break of the render-path choice: the run must fall back to the baseline, naming the probe failure.
     #[arg(long)]
     break_render_path: bool,
@@ -2632,7 +2635,9 @@ struct Host {
     /// `--cas16`.
     cas16: cas16::Cas16,
     /// `--relaxed-float`.
-    relaxed_float: atl_launch::RelaxedFloat,
+    relaxed_float: atl_launch::AutoSwitch,
+    /// `--code-clear`.
+    code_clear: atl_launch::AutoSwitch,
     /// The guest cpuinfo of each translated ISA (`--cpuinfo-probe`): bound over /proc/cpuinfo of that ISA's app processes ([`cpuinfo_mount`]).
     cpuinfo: BTreeMap<String, PathBuf>,
     /// installd's role: the sessions' files, the installer, what is staged and installed (an app process mounts its package's own directories, package_mounts).
@@ -3128,6 +3133,13 @@ impl Host {
             req.flags,
         );
         let relaxed_mode = if relaxed.is_some() { "on" } else { "off" };
+        let (clear, clear_why) = game::entry(
+            atl_engine_api::CODE_CLEAR_ENV,
+            game::forced(self.code_clear, "--code-clear"),
+            req.category,
+            req.flags,
+        );
+        let clear_mode = if clear.is_some() { "on" } else { "off" };
         let app = AppSpawn {
             uid: req.uid,
             nice_name: name.clone(),
@@ -3159,6 +3171,7 @@ impl Host {
                 .filter(|(k, _)| *k != self.lib.0)
                 .chain(cas16_lock)
                 .chain(relaxed)
+                .chain(clear)
                 .chain(self.app_env.iter().cloned())
                 .collect(),
             app_id: Some(app_id),
@@ -3188,6 +3201,7 @@ impl Host {
         log(format_args!(
             "relaxed-float {relaxed_mode} {name}: {relaxed_why}"
         ));
+        log(format_args!("code-clear {clear_mode} {name}: {clear_why}"));
         Ok(pid)
     }
 
@@ -5064,6 +5078,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         app_env,
         cas16: a.cas16,
         relaxed_float: a.relaxed_float,
+        code_clear: a.code_clear,
         app_devices,
         cpuinfo,
         broker,

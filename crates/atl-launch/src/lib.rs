@@ -170,10 +170,10 @@ impl Default for AppSettings {
     }
 }
 
-/// `auto` / `on` / `off`, as atld's `--relaxed-float` and `atl-launch set-relaxed-float` take it.
+/// `auto` / `on` / `off` of a per-app engine switch, as atld's `--relaxed-float` and `--code-clear` and `atl-launch set-relaxed-float` take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum RelaxedFloat {
-    /// By what is more specific: the app's setting, else on for games.
+pub enum AutoSwitch {
+    /// By what is more specific: the app's setting where one is stored, else on for games.
     Auto,
     On,
     Off,
@@ -234,14 +234,14 @@ impl Settings {
         self.apps.get(package).and_then(|a| a.relaxed_float)
     }
 
-    pub fn set_relaxed_float(&mut self, package: &str, value: RelaxedFloat) {
+    pub fn set_relaxed_float(&mut self, package: &str, value: AutoSwitch) {
         self.apps
             .entry(package.to_owned())
             .or_default()
             .relaxed_float = match value {
-            RelaxedFloat::Auto => None,
-            RelaxedFloat::On => Some(true),
-            RelaxedFloat::Off => Some(false),
+            AutoSwitch::Auto => None,
+            AutoSwitch::On => Some(true),
+            AutoSwitch::Off => Some(false),
         };
     }
 }
@@ -345,13 +345,9 @@ mod tests {
     fn relaxed_float_setting_round_trips_and_a_default_is_not_stored() {
         let mut s = Settings::default();
         for (value, stored, line) in [
-            (RelaxedFloat::On, Some(true), Some("relaxed_float = true")),
-            (
-                RelaxedFloat::Off,
-                Some(false),
-                Some("relaxed_float = false"),
-            ),
-            (RelaxedFloat::Auto, None, None),
+            (AutoSwitch::On, Some(true), Some("relaxed_float = true")),
+            (AutoSwitch::Off, Some(false), Some("relaxed_float = false")),
+            (AutoSwitch::Auto, None, None),
         ] {
             s.set_relaxed_float("com.example.game", value);
             let text = toml::to_string(&s).unwrap();
