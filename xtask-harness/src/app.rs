@@ -6206,15 +6206,17 @@ fn block_rows<'a>(atld_log: &'a str, prefix: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// atld's `--cas16 auto` routing: the peer fixture (appCategory game) starts with the lock, the app under test (no category) without. atld's line is its spawn's `ATL_CAS16_LOCK` entry; the engine line it causes exists on riscv64 hosts only (`qemu-spike`).
+/// atld's `--cas16 auto` and `--relaxed-float auto` routing: the peer fixture (appCategory game) starts with both switches, the app under test (no category) with neither. atld's lines are its spawn's `ATL_CAS16_LOCK` and `ATL_RELAXED_FLOAT` entries; the engine lines they cause exist on riscv64 hosts only (`qemu-spike`).
 fn cas16_failures(atld: &str) -> Vec<String> {
     [
         format!("cas16 lock {XPKG_PACKAGE}: category Game"),
         format!("cas16 stop {FIXTURE_PACKAGE}: category undefined"),
+        format!("relaxed-float on {XPKG_PACKAGE}: category Game"),
+        format!("relaxed-float off {FIXTURE_PACKAGE}: category undefined"),
     ]
     .into_iter()
     .filter(|want| !atld.lines().any(|l| l.ends_with(want.as_str())))
-    .map(|want| format!("cas16: atld logged no {want:?}"))
+    .map(|want| format!("engine switch: atld logged no {want:?}"))
     .collect()
 }
 

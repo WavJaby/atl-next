@@ -2,7 +2,6 @@
 //! `--cas16`: how a translated app's 16-byte cmpxchg runs on a host CPU without one (the engine's [`atl_engine_api::HOST_CAS16_LOCK`]).
 
 use atl_engine_api::CAS16_LOCK_ENV;
-use atl_platform_host::{AppCategory, app_category};
 use std::ffi::OsString;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -25,14 +24,7 @@ impl Cas16 {
         let (lock, why) = match self {
             Self::Lock => (true, "--cas16 lock".to_owned()),
             Self::Stop => (false, "--cas16 stop".to_owned()),
-            Self::Auto => {
-                let c = app_category(category, flags.cast_unsigned());
-                let why = c.map_or_else(
-                    || "category undefined".into(),
-                    |c| format!("category {c:?}"),
-                );
-                (c == Some(AppCategory::Game), why)
-            }
+            Self::Auto => crate::game::game(category, flags),
         };
         (lock.then(|| (CAS16_LOCK_ENV.into(), "1".into())), why)
     }

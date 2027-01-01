@@ -39,6 +39,7 @@ const FACTS: &[(&str, &str)] = &[
     ("ATL_OFFSET_HOST_ENTRY", "offsetof(atl_host, entry)"),
     ("ATL_OFFSET_HOST_FLAGS", "offsetof(atl_host, flags)"),
     ("ATL_VALUE_HOST_CAS16_LOCK", "ATL_HOST_CAS16_LOCK"),
+    ("ATL_VALUE_HOST_RELAXED_FLOAT", "ATL_HOST_RELAXED_FLOAT"),
     ("ATL_SIZEOF_ENTRY", "sizeof(atl_entry)"),
     ("ATL_OFFSET_ENTRY_FN", "offsetof(atl_entry, fn)"),
     ("ATL_OFFSET_ENTRY_TARGET", "offsetof(atl_entry, target)"),

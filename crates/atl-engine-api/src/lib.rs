@@ -14,6 +14,10 @@ pub const ABI_MINOR: u32 = 1;
 pub const HOST_CAS16_LOCK: u32 = 0x1;
 /// `1` in a process's environment asks its engine for [`HOST_CAS16_LOCK`]: how the parent that decided tells a child before its runtime starts.
 pub const CAS16_LOCK_ENV: &str = "ATL_CAS16_LOCK";
+/// `ATL_HOST_RELAXED_FLOAT` ([`AtlHost::flags`]): guest float may differ in NaN payloads, cumulative flags and estimates, for speed; A64 guest on a riscv64 host, no effect elsewhere.
+pub const HOST_RELAXED_FLOAT: u32 = 0x2;
+/// `1` in a process's environment asks its engine for [`HOST_RELAXED_FLOAT`], like [`CAS16_LOCK_ENV`].
+pub const RELAXED_FLOAT_ENV: &str = "ATL_RELAXED_FLOAT";
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 8;

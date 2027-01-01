@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use atl_engine_api::{
     ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-    AtlStack, AtlTrap, CAS16_LOCK_ENV, HOST_CAS16_LOCK, LANE_STACK, PROT_EXEC, PROT_READ,
-    PROT_WRITE, TrapKind, check_engine_table,
+    AtlStack, AtlTrap, CAS16_LOCK_ENV, HOST_CAS16_LOCK, HOST_RELAXED_FLOAT, LANE_STACK, PROT_EXEC,
+    PROT_READ, PROT_WRITE, RELAXED_FLOAT_ENV, TrapKind, check_engine_table,
 };
 
 use super::image::Image;
@@ -139,7 +139,10 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
         trap_ex: Some(host_trap_ex),
         fault_report: Some(host_fault_report),
         entry: Some(host_entry),
-        flags: host_flags(std::env::var_os(CAS16_LOCK_ENV).as_deref()),
+        flags: host_flags(
+            std::env::var_os(CAS16_LOCK_ENV).as_deref(),
+            std::env::var_os(RELAXED_FLOAT_ENV).as_deref(),
+        ),
     };
     let mut engine = std::ptr::null_mut();
     // SAFETY: host and exe live for the call (the ABI); engine is an out parameter. create returns after BOOT answered.
@@ -156,13 +159,15 @@ pub fn boot(arch: Arch, library: &Path, boot_exe: &Path, on_trap: OnTrap) -> Res
     place::init_pool(arch)
 }
 
-/// `atl_host.flags` of this process, from the value of its [`CAS16_LOCK_ENV`].
-fn host_flags(cas16_lock: Option<&OsStr>) -> u32 {
-    if cas16_lock.is_some_and(|v| v == "1") {
-        HOST_CAS16_LOCK
-    } else {
-        0
-    }
+/// `atl_host.flags` of this process, from the values of its [`CAS16_LOCK_ENV`] and [`RELAXED_FLOAT_ENV`].
+fn host_flags(cas16_lock: Option<&OsStr>, relaxed_float: Option<&OsStr>) -> u32 {
+    [
+        (cas16_lock, HOST_CAS16_LOCK),
+        (relaxed_float, HOST_RELAXED_FLOAT),
+    ]
+    .into_iter()
+    .filter(|(v, _)| v.is_some_and(|v| v == "1"))
+    .fold(0, |flags, (_, bit)| flags | bit)
 }
 
 /// `atl_host.fault_report`: the engine is about to hand a guest fault to QEMU, which then takes the guest's action (handler or default) -> report first, as identity does before a guest handler. Signal context.
@@ -664,12 +669,16 @@ mod tests {
     use crate::engine::dispatch::call_binding;
     use crate::engine::objects::{Class, Sig};
 
-    /// Only `1` asks the engine for the lock.
+    /// Only `1` asks the engine for a switch, each by its own variable.
     #[test]
-    fn cas16_lock_env_sets_the_host_flag() {
-        assert_eq!(host_flags(Some(OsStr::new("1"))), HOST_CAS16_LOCK);
+    fn engine_env_sets_the_host_flags() {
+        let on = Some(OsStr::new("1"));
+        assert_eq!(host_flags(on, None), HOST_CAS16_LOCK);
+        assert_eq!(host_flags(None, on), HOST_RELAXED_FLOAT);
+        assert_eq!(host_flags(on, on), HOST_CAS16_LOCK | HOST_RELAXED_FLOAT);
         for off in [None, Some(""), Some("0"), Some("10")] {
-            assert_eq!(host_flags(off.map(OsStr::new)), 0, "{off:?}");
+            let off = off.map(OsStr::new);
+            assert_eq!(host_flags(off, off), 0, "{off:?}");
         }
     }
 

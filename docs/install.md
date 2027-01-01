@@ -84,6 +84,8 @@ A running ATL holds the data root: installing an APK, the start settings (`--lan
 
 With the installed apps' launcher entries, ATL adds "ATL (background)" (`atl start`) and "Stop ATL" (`atl stop`); the switch that turns the apps' entries off (`[desktop] entries = false` in `apps.toml`) removes them at the next start.
 
+Per app, `apps.toml` holds `[apps."<package>"]` keys, each written by `atl-launch`: `gpu` (`set-gpu`), `desktop_entry` (`set-desktop-entry`) and `relaxed_float` (`set-relaxed-float <package> auto|on|off`). Relaxed float (riscv64 hosts, arm64 apps; no effect elsewhere) is faster float whose NaN payloads, flags and estimates may differ from a device's: on for games, off for other apps, unless the key says otherwise. A change applies to app processes started afterwards.
+
 ## Host setup by hand
 
 Most desktops need nothing beyond the build packages. The rows below need action on some hosts. Each feature that can run at a lower level prints a `tier` line in the logs; the lower tier still works, at the cost named.

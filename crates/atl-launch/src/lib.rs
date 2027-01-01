@@ -78,7 +78,7 @@ pub fn exec(argv: &[OsString]) -> LaunchError {
     }
 }
 
-/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`, `desktop_entry = false`; and `[desktop] entries = false` for all apps. A package not listed runs on `default` and gets a launcher entry.
+/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`, `desktop_entry = false`, `relaxed_float = true`; and `[desktop] entries = false` for all apps. A package not listed runs on `default`, gets a launcher entry and has relaxed float if it is a game.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -155,6 +155,9 @@ pub struct AppSettings {
     /// This app's launcher entry; false = none for this app. Stored only when false.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub desktop_entry: bool,
+    /// This app's relaxed float; absent = by its category (on for games). Stored only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaxed_float: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -162,8 +165,18 @@ impl Default for AppSettings {
         Self {
             gpu: Gpu::Default,
             desktop_entry: true,
+            relaxed_float: None,
         }
     }
+}
+
+/// `auto` / `on` / `off`, as atld's `--relaxed-float` and `atl-launch set-relaxed-float` take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RelaxedFloat {
+    /// By what is more specific: the app's setting, else on for games.
+    Auto,
+    On,
+    Off,
 }
 
 fn yes() -> bool {
@@ -214,6 +227,22 @@ impl Settings {
             .entry(package.to_owned())
             .or_default()
             .desktop_entry = on;
+    }
+
+    /// `package`'s own relaxed float setting; None: by its category.
+    pub fn relaxed_float(&self, package: &str) -> Option<bool> {
+        self.apps.get(package).and_then(|a| a.relaxed_float)
+    }
+
+    pub fn set_relaxed_float(&mut self, package: &str, value: RelaxedFloat) {
+        self.apps
+            .entry(package.to_owned())
+            .or_default()
+            .relaxed_float = match value {
+            RelaxedFloat::Auto => None,
+            RelaxedFloat::On => Some(true),
+            RelaxedFloat::Off => Some(false),
+        };
     }
 }
 
@@ -310,6 +339,30 @@ mod tests {
                 .unwrap()
                 .contains("idle_exit = \"never\"")
         );
+    }
+
+    #[test]
+    fn relaxed_float_setting_round_trips_and_a_default_is_not_stored() {
+        let mut s = Settings::default();
+        for (value, stored, line) in [
+            (RelaxedFloat::On, Some(true), Some("relaxed_float = true")),
+            (
+                RelaxedFloat::Off,
+                Some(false),
+                Some("relaxed_float = false"),
+            ),
+            (RelaxedFloat::Auto, None, None),
+        ] {
+            s.set_relaxed_float("com.example.game", value);
+            let text = toml::to_string(&s).unwrap();
+            match line {
+                Some(line) => assert!(text.contains(line), "{text}"),
+                None => assert!(!text.contains("relaxed_float"), "{text}"),
+            }
+            let read: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(read.relaxed_float("com.example.game"), stored, "{text}");
+            assert_eq!(read.relaxed_float("com.example.other"), None);
+        }
     }
 
     #[test]

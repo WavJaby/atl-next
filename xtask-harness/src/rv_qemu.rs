@@ -15,6 +15,7 @@
 //! 7. guest-cpu: the engine `.so` of that PIC build boots through its C ABI (atl-qemu-engine tests/spike.rs `--engine-so`, gates q, z, r) and its guest has the hwcaps of the tier the build calls for (qemu_spike.rs `cpu_tier`). The inverted tier is qemu-spike's, on the build machine.
 //! 8. vreg-reach: a fixed loop of scalar and vector loads, stores and arithmetic (testdata/rv-qemu/tcg_vreg.c) under the same `qemu-aarch64`: its host code reaches the V registers, the float status and the thread pointer by the 12-bit offset off env (no `add` of env and a built offset; QEMU patch `V registers within 12-bit reach`).
 //! 9. fp2: scalar float operations translated to the host FPU (testdata/rv-qemu/tcg_fp2.c, QEMU patches `guarded f32 ... on the host FPU` and `inline float compare and conversions`): bits and FPSR equal the engine's own helper over operand classes, rounding modes, FZ and DN; and with plain operands no block of those helpers runs, read from the host blocks qemu-user translates.
+//! 10. relaxed-float: testdata/rv-qemu/tcg_relaxed.c without and with `-atl-relaxed-float`: equal result bits over ordinary operands, every rounding mode and FZ; estimates within 2^-8.
 //! 10. tbinval: the guest program of `test qemu` (testdata/qemu/tbinval.c: translated code follows changes to the guest's pages; return stack cases) under the same `qemu-aarch64`, on the baseline model alone (the return stack has no V code; about a minute a model). The only gate with a host that has the return stack: on x86_64 the `ret-` cases prove the expected results alone.
 //!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
 //! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp and casp of 16 bytes, for which this host stops all other threads or, with `-atl-cas16-lock`, takes a lock (run both ways; the engine line is required with the flag and refused without it), lose no plain 8- or 4-byte store and no 8-byte atomic into the same 16 bytes, write nothing when the compare fails or the value stays, wait for no thread asleep in a syscall, and drop the stop or the lock when the access faults; on all cores, then with more threads than cores (QEMU patches `16-byte cmpxchg in place, others stopped` and `16-byte cmpxchg under a hashed lock`).
@@ -227,6 +228,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
         .static_exe(&[&fx.join("tcg_vreg.c")], &work.join("tcg_vreg"))?;
     let fp2 = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_fp2.c")], &work.join("tcg_fp2"))?;
+    let relaxed = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_relaxed.c")], &work.join("tcg_relaxed"))?;
     let tbinval = qemu_gate::build_guest(root, &build, &work, qemu_gate::TBINVAL_SRC, "tbinval")?;
     let atomics = qemu_gate::build_guest(root, &build, &work, qemu_gate::ATOMICS_SRC, "atomics")?;
     let exclusive = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
@@ -296,6 +299,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             );
             check("vreg-reach", run.vreg_reach(model, &engine, &vreg, &work)?);
             check("fp2", run.fp2(model, &engine, &fp2, &work)?);
+            check("relaxed-float", run.relaxed(model, &engine, &relaxed)?);
             if model.baseline {
                 check("tbinval", run.tbinval(model, &engine, &tbinval)?);
                 check("atomics", run.atomics(model, &engine, &atomics, &work)?);
@@ -687,6 +691,23 @@ impl Runner {
         Ok(fp2_result(&cases, &plain, &asm))
     }
 
+    fn relaxed(
+        &self,
+        model: &Model,
+        engine: &Path,
+        guest: &Path,
+    ) -> Result<Result<String, String>> {
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine).args(["-cpu", "cortex-a76"]).arg(guest);
+        let exact = self.output(cmd, "the exact float run")?;
+        let mut cmd = self.command(model, None);
+        cmd.arg(engine)
+            .args(["-cpu", "cortex-a76", "-atl-relaxed-float"])
+            .arg(guest);
+        let relaxed = self.output(cmd, "the relaxed float run")?;
+        Ok(relaxed_result(&exact, &relaxed))
+    }
+
     fn tbinval(
         &self,
         model: &Model,
@@ -990,6 +1011,32 @@ fn vreg_result(output: &Output, asm: &str) -> Result<String, String> {
     Ok(format!(
         "{insns} guest instructions, {direct} accesses by immediate offset off env, none built in a register"
     ))
+}
+
+/// Check 10: both runs end in `relaxed ok` (estimates within their bound) and print the same hash lines.
+fn relaxed_result(exact: &Output, relaxed: &Output) -> Result<String, String> {
+    let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    let (want, got) = (text(exact), text(relaxed));
+    for (run, out, o) in [("exact", &want, exact), ("relaxed", &got, relaxed)] {
+        let last = out.lines().last().unwrap_or("no output");
+        if !o.status.success() || last != "relaxed ok" {
+            return Err(format!("{run} run: {}: {last}", o.status));
+        }
+    }
+    let differ: Vec<&str> = want
+        .lines()
+        .zip(got.lines())
+        .filter(|(w, g)| w != g)
+        .map(|(_, g)| g)
+        .collect();
+    if !differ.is_empty() || want.lines().count() != got.lines().count() {
+        return Err(format!(
+            "{} lines differ with -atl-relaxed-float: {}",
+            differ.len(),
+            differ.join("; ")
+        ));
+    }
+    Ok(format!("{} lines equal", want.lines().count() - 1))
 }
 
 /// Check 9: every case agrees with the helper; `asm` (host blocks of the plain run) names no helper of an inline operation, and names the division helper the program calls, else the log would prove nothing.

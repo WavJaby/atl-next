@@ -970,11 +970,11 @@ fn engine_so(
     let tier = cpu_tier(b)?;
     let native = |mode: Option<&str>| {
         let mut cmd = boot_probe_cmd(root, b, &out, &so, &boot, entry, Some(tier));
-        cmd.envs(mode.map(|m| (CAS16_MODE_ENV, m)));
+        cmd.envs(mode.map(|m| (HOST_MODE_ENV, m)));
         cmd
     };
-    if let Err(e) = cas16_gate(&out, cfg!(target_arch = "riscv64"), &native) {
-        fails.push(Failure::step("engine-so cas16", format!("{e:#}")));
+    if let Err(e) = host_flags_gate(&out, cfg!(target_arch = "riscv64"), &native) {
+        fails.push(Failure::step("engine-so host-flags", format!("{e:#}")));
     }
     if no_breaks {
         return Ok(());
@@ -1130,8 +1130,8 @@ fn cross_engine_so(root: &Path, b: &Build, c: &qemu::Cross) -> Result<ExitCode> 
                 c.host,
                 bin.display()
             );
-            if let Err(e) = cross_cas16_gate(root, b, c, &bin, &so, &out) {
-                fails.push(Failure::step("engine-so cas16", format!("{e:#}")));
+            if let Err(e) = cross_host_flags_gate(root, b, c, &bin, &so, &out) {
+                fails.push(Failure::step("engine-so host-flags", format!("{e:#}")));
             }
         }
         Err(e) => fails.push(Failure::step("spike harness build", format!("{e:#}"))),
@@ -1174,8 +1174,8 @@ fn user_qemu(root: &Path, c: &qemu::Cross) -> Result<impl Fn(u32) -> Command + S
     })
 }
 
-/// [`cas16_gate`] on the cross build: the spike harness under qemu-user, where a riscv64 engine has the mode.
-fn cross_cas16_gate(
+/// [`host_flags_gate`] on the cross build: the spike harness under qemu-user, where a riscv64 engine has the modes.
+fn cross_host_flags_gate(
     root: &Path,
     b: &Build,
     c: &qemu::Cross,
@@ -1198,7 +1198,7 @@ fn cross_cas16_gate(
             cmd.args(["-E", &format!("{k}={v}")]);
         }
         if let Some(m) = mode {
-            cmd.args(["-E", &format!("{CAS16_MODE_ENV}={m}")]);
+            cmd.args(["-E", &format!("{HOST_MODE_ENV}={m}")]);
         }
         cmd.arg(bin).arg("--engine-so");
         cmd
@@ -1206,7 +1206,7 @@ fn cross_cas16_gate(
     let riscv = cross::cargo_target(root, &c.host)?
         .triple
         .starts_with("riscv64");
-    cas16_gate(out, riscv, &run)
+    host_flags_gate(out, riscv, &run)
 }
 
 /// tests/refused.rs under qemu-user on the host row's baseline CPU: a range that refuses misaligned accesses (testdata/qemu-spike/refused.c is the guest side), every gate on `so`, then each of [`REFUSED_BREAKS`]. The runs are independent processes and run side by side.
@@ -1739,33 +1739,49 @@ fn boot_probe_cmd(
     cmd
 }
 
-/// The environment variable [`cas16_gate`] picks the probe's host with.
-const CAS16_MODE_ENV: &str = "ATL_SPIKE_CAS16";
+/// The environment variable [`host_flags_gate`] picks the probe's host with.
+const HOST_MODE_ENV: &str = "ATL_SPIKE_HOST";
 
-/// The `atl_host.flags` rows of the boot probe (spike.rs `host_mode`): the engine says [`CAS16_LOCK_LINE`] iff the host asked for the lock and `has_mode` (a riscv64 host; elsewhere never, by design). `run` gives the probe with the mode's variable set.
-fn cas16_gate(dir: &Path, has_mode: bool, run: &dyn Fn(Option<&str>) -> Command) -> Result<()> {
-    for mode in [None, Some("lock"), Some("old")] {
+/// What the engine prints when `-atl-relaxed-float` is in effect.
+const RELAXED_FLOAT_LINE: &str = "atl-engine: relaxed float";
+
+/// The `atl_host.flags` rows of the boot probe (spike.rs `host_mode`): each switch's engine line shows iff the host asked for it and the engine has it: both on a `riscv` host (this gate's guest is A64; elsewhere never, by design). `run` gives the probe with the mode's variable set.
+fn host_flags_gate(dir: &Path, riscv: bool, run: &dyn Fn(Option<&str>) -> Command) -> Result<()> {
+    let switches = [
+        ("lock", CAS16_LOCK_LINE, riscv),
+        ("relaxed", RELAXED_FLOAT_LINE, riscv),
+    ];
+    for mode in [None, Some("lock"), Some("relaxed"), Some("old")] {
         let name = mode.unwrap_or("plain");
-        let o = run(mode).output().context("running the cas16 probe")?;
-        let log = dir.join(format!("cas16-{name}.log"));
+        let o = run(mode).output().context("running the host-flags probe")?;
+        let log = dir.join(format!("host-flags-{name}.log"));
         std::fs::write(&log, [o.stdout.as_slice(), o.stderr.as_slice()].concat())?;
         let booted = String::from_utf8_lossy(&o.stdout)
             .lines()
             .any(|l| l == "spike: (q) ok");
-        let said = String::from_utf8_lossy(&o.stderr)
-            .lines()
-            .any(|l| l == CAS16_LOCK_LINE);
-        let want = has_mode && mode == Some("lock");
-        let line = |p: bool| if p { "printed" } else { "absent" };
+        let err = String::from_utf8_lossy(&o.stderr);
         ensure!(
-            o.status.success() && booted && said == want,
-            "cas16 {name}: {}, engine line {} (expected {}), log {}",
+            o.status.success() && booted,
+            "host-flags {name}: {}, booted {booted}, log {}",
             o.status,
-            line(said),
-            line(want),
             log.display()
         );
-        println!("qemu-spike: cas16 {name}: engine line {}", line(said));
+        for (switch, engine_line, has) in switches {
+            let said = err.lines().any(|l| l == engine_line);
+            let want = has && mode == Some(switch);
+            let line = |p: bool| if p { "printed" } else { "absent" };
+            ensure!(
+                said == want,
+                "host-flags {name}: `{engine_line}` {} (expected {}), log {}",
+                line(said),
+                line(want),
+                log.display()
+            );
+            println!(
+                "qemu-spike: host-flags {name}: `{engine_line}` {}",
+                line(said)
+            );
+        }
     }
     Ok(())
 }

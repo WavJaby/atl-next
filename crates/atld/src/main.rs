@@ -92,11 +92,13 @@ mod exit;
 mod idle_dexopt;
 use exit::{IdleClock, Usage};
 mod cas16;
+mod game;
 mod host_props;
 mod inherit;
 mod installed_code;
 mod package_cache;
 mod processes;
+mod relaxed_float;
 mod scan_pool;
 mod usage;
 use processes::Processes;
@@ -266,6 +268,9 @@ struct Args {
     /// How a translated app's 16-byte cmpxchg runs on a host CPU without such an instruction (riscv64; no effect elsewhere): `auto` takes a hashed lock for games (ApplicationInfo's category), `lock` for every app, `stop` stops the other threads, the exact behaviour.
     #[arg(long, value_enum, default_value_t = cas16::Cas16::Auto)]
     cas16: cas16::Cas16,
+    /// Whether a translated app's float may differ from a device's in NaN payloads, flags and estimates, for speed (A64 guest on a riscv64 host; no effect elsewhere): `auto` takes the app's `apps.toml` `relaxed_float`, else on for games (ApplicationInfo's category), `on` / `off` for every app.
+    #[arg(long, value_enum, default_value_t = atl_launch::RelaxedFloat::Auto)]
+    relaxed_float: atl_launch::RelaxedFloat,
     /// Test only: each render-path candidate (atl-broker gpu::RENDER_PATHS) is probed without its device nodes, the deliberate break of the render-path choice: the run must fall back to the baseline, naming the probe failure.
     #[arg(long)]
     break_render_path: bool,
@@ -2626,6 +2631,8 @@ struct Host {
     app_env: Vec<(OsString, OsString)>,
     /// `--cas16`.
     cas16: cas16::Cas16,
+    /// `--relaxed-float`.
+    relaxed_float: atl_launch::RelaxedFloat,
     /// The guest cpuinfo of each translated ISA (`--cpuinfo-probe`): bound over /proc/cpuinfo of that ISA's app processes ([`cpuinfo_mount`]).
     cpuinfo: BTreeMap<String, PathBuf>,
     /// installd's role: the sessions' files, the installer, what is staged and installed (an app process mounts its package's own directories, package_mounts).
@@ -3114,6 +3121,13 @@ impl Host {
         let (stdout, stderr) = self.bounded_log(name)?;
         let (cas16_lock, cas16_why) = self.cas16.resolve(req.category, req.flags);
         let cas16_mode = if cas16_lock.is_some() { "lock" } else { "stop" };
+        let (relaxed, relaxed_why) = relaxed_float::resolve(
+            self.relaxed_float,
+            self.desktop.settings()?.relaxed_float(&req.package),
+            req.category,
+            req.flags,
+        );
+        let relaxed_mode = if relaxed.is_some() { "on" } else { "off" };
         let app = AppSpawn {
             uid: req.uid,
             nice_name: name.clone(),
@@ -3144,6 +3158,7 @@ impl Host {
                 .into_iter()
                 .filter(|(k, _)| *k != self.lib.0)
                 .chain(cas16_lock)
+                .chain(relaxed)
                 .chain(self.app_env.iter().cloned())
                 .collect(),
             app_id: Some(app_id),
@@ -3170,6 +3185,9 @@ impl Host {
             req.process_name, req.package, req.uid
         ));
         log(format_args!("cas16 {cas16_mode} {name}: {cas16_why}"));
+        log(format_args!(
+            "relaxed-float {relaxed_mode} {name}: {relaxed_why}"
+        ));
         Ok(pid)
     }
 
@@ -5045,6 +5063,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         seapp: load_seapp(&placed)?,
         app_env,
         cas16: a.cas16,
+        relaxed_float: a.relaxed_float,
         app_devices,
         cpuinfo,
         broker,

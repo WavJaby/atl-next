@@ -1,0 +1,884 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Fri, 1 Jan 2027 08:29:50 +0800
+Subject: [PATCH] tcg: relaxed guest float with -atl-relaxed-float (riscv64,
+ A64)
+
+Drop the guards that only keep NaN payloads and cumulative flags, and
+inline fmadd, fmla, fdiv, fsqrt, the reciprocal estimates (as 1/x and
+1/sqrt(x)) and their Newton steps. The FPCR state check stays.
+
+Upstream-Status: Inappropriate
+Patch-Reason: the code is generated inside the translator; no launcher or environment setting reaches it.
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT
+ include/tcg/tcg.h                |  21 +++
+ linux-user/main.c                |   9 ++
+ target/arm/tcg/helper-a64-defs.h |   2 +
+ target/arm/tcg/helper-a64.c      |  54 ++++++++
+ target/arm/tcg/translate-a64.c   | 151 ++++++++++++++++++++-
+ tcg/riscv64/tcg-target.c.inc     | 216 +++++++++++++++++++++++++++----
+ tcg/tcg-op.c                     |   4 +
+ 7 files changed, 426 insertions(+), 31 deletions(-)
+
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 9023db8a7576a9ba941b4d343082a0f82b9d34e4..da0ce1f56ffa1feb6b45e7b60b829b8e774b5fdc 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -825,6 +825,17 @@ typedef enum TCGFpHost {
+     TCG_FP_CMEQ,            /* f32 lanes: all ones if a == b, else 0 */
+     TCG_FP_CMGE,
+     TCG_FP_CMGT,
++    /* RELAXED only, f32 on env lanes: see tcg_gen_fp_host_vec */
++    TCG_FP_DIV,             /* a / b */
++    TCG_FP_SQRT,            /* of a */
++    TCG_FP_MADD,            /* c + a * b, fused */
++    TCG_FP_MSUB,            /* c - a * b */
++    TCG_FP_NMADD,           /* -c - a * b */
++    TCG_FP_NMSUB,           /* -c + a * b */
++    TCG_FP_RECPE,           /* 1 / a */
++    TCG_FP_RSQRTE,          /* 1 / sqrt(a) */
++    TCG_FP_RECPS,           /* 2 - a * b, fused; NaN lanes: helper */
++    TCG_FP_RSQRTS,          /* (3 - a * b) / 2; NaN lanes: helper */
+     TCG_FP_KIND = 0xff,
+ 
+     TCG_FP_SRC64 = 0x100,
+@@ -834,8 +845,18 @@ typedef enum TCGFpHost {
+     TCG_FP_LANES4 = 0x10000,    /* fp_host_vec: 4 lanes, else 2 */
+     TCG_FP_BY_ELEM = 0x20000,   /* fp_host_vec: one b for all lanes */
+     TCG_FP_PAIRWISE = 0x40000,  /* fp_host_vec: adjacent lanes of a, b */
++    /*
++     * Guards that only protect NaN payloads and cumulative flags are left
++     * out.  Values, rounding and flushing stay as the guest set them.
++     */
++    TCG_FP_RELAXED = 0x80000,
++    TCG_FP_SCALAR = 0x100000,   /* fp_host_vec: lane 0, the rest zeroed */
++    TCG_FP_C_SHIFT = 21,        /* fp_host_vec MADD..NMSUB: env offset of c */
+ } TCGFpHost;
+ 
++/* Set before the first translation (-atl-relaxed-float). */
++extern bool tcg_fp_relaxed;
++
+ /* The order of softfloat's FloatRoundMode, so that a helper can take it. */
+ typedef enum TCGFpRound {
+     TCG_FP_RNE,             /* to nearest, ties to even */
+diff --git a/linux-user/main.c b/linux-user/main.c
+index 3d3cc888acefda47f53575a430ce5545e31e7968..3d906d5bd2a3959b43be482e685729d6f9e15f73 100644
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -46,6 +46,7 @@
+ #include "gdbstub/user.h"
+ #include "accel/accel-ops.h"
+ #include "tcg/startup.h"
++#include "tcg/tcg.h"
+ #include "qemu/timer.h"
+ #include "qemu/envlist.h"
+ #include "qemu/guest-random.h"
+@@ -417,6 +418,12 @@ static void handle_arg_atl_cas16_lock(const char *arg)
+     atl_cas16_enable();
+ }
+ 
++static void handle_arg_atl_relaxed_float(const char *arg)
++{
++    tcg_fp_relaxed = true;
++    fputs("atl-engine: relaxed float\n", stderr);
++}
++
+ static void handle_arg_one_insn_per_tb(const char *arg)
+ {
+     opt_one_insn_per_tb = true;
+@@ -518,6 +525,8 @@ static const struct qemu_argument arg_table[] = {
+      "logfile",     "write logs to 'logfile' (default stderr)"},
+     {"atl-cas16-lock", "",           false, handle_arg_atl_cas16_lock,
+      "",           "16-byte cmpxchg takes a lock, the other cpus keep running"},
++    {"atl-relaxed-float", "",        false, handle_arg_atl_relaxed_float,
++     "",           "float may differ in NaN payloads, flags and estimates"},
+     {"one-insn-per-tb",
+                    "QEMU_ONE_INSN_PER_TB",  false, handle_arg_one_insn_per_tb,
+      "",           "run with one guest instruction per emulated TB"},
+diff --git a/target/arm/tcg/helper-a64-defs.h b/target/arm/tcg/helper-a64-defs.h
+index 1367d7bf09ac94035550d58ef70c8e194266e2e4..5fb740d0be8cba1c7d91d92f80d466dfb8eed640 100644
+--- a/target/arm/tcg/helper-a64-defs.h
++++ b/target/arm/tcg/helper-a64-defs.h
+@@ -35,6 +35,8 @@ DEF_HELPER_FLAGS_3(neon_ceq_f64, TCG_CALL_NO_RWG, i64, i64, i64, fpst)
+ DEF_HELPER_FLAGS_3(neon_cge_f64, TCG_CALL_NO_RWG, i64, i64, i64, fpst)
+ DEF_HELPER_FLAGS_3(neon_cgt_f64, TCG_CALL_NO_RWG, i64, i64, i64, fpst)
+ DEF_HELPER_FLAGS_3(recpsf_f16, TCG_CALL_NO_RWG, f16, f16, f16, fpst)
++DEF_HELPER_FLAGS_6(relaxed_fp_s, TCG_CALL_NO_RWG, void,
++                   ptr, ptr, ptr, ptr, fpst, i32)
+ DEF_HELPER_FLAGS_3(recpsf_f32, TCG_CALL_NO_RWG, f32, f32, f32, fpst)
+ DEF_HELPER_FLAGS_3(recpsf_f64, TCG_CALL_NO_RWG, f64, f64, f64, fpst)
+ DEF_HELPER_FLAGS_3(recpsf_ah_f16, TCG_CALL_NO_RWG, f16, f16, f16, fpst)
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index 4bfbbc149711279d7ddade66036173c6f2ef228a..9f5a60adf3373591c65a06507a39d6be7e05519c 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -1920,3 +1920,57 @@ void HELPER(atl_call)(CPUARMState *env, void *fn, uint64_t target)
+     atl_svc_back(env, next, gen, ended);
+ }
+ #endif
++
++/*
++ * Out of line for the relaxed inline ops that have no vector helper of this
++ * shape: the scalar ones and fsqrt.  data: TCGFpHost kind, 0x100 for lane 0
++ * only.  Arm's behaviour in full, whatever the state.
++ */
++void HELPER(relaxed_fp_s)(void *vd, void *vn, void *vm, void *va,
++                          float_status *s, uint32_t desc)
++{
++    unsigned kind = simd_data(desc) & TCG_FP_KIND;
++    int i, lanes = simd_data(desc) & 0x100 ? 1 : simd_oprsz(desc) / 4;
++    float32 *d = vd, *n = vn, *m = vm, *a = va, r[4];
++
++    for (i = 0; i < lanes; i++) {
++        switch (kind) {
++        case TCG_FP_DIV:
++            r[i] = float32_div(n[i], m[i], s);
++            break;
++        case TCG_FP_SQRT:
++            r[i] = float32_sqrt(n[i], s);
++            break;
++        case TCG_FP_MADD:
++            r[i] = float32_muladd(n[i], m[i], a[i], 0, s);
++            break;
++        case TCG_FP_MSUB:
++            r[i] = float32_muladd(float32_chs(n[i]), m[i], a[i], 0, s);
++            break;
++        case TCG_FP_NMADD:
++            r[i] = float32_muladd(float32_chs(n[i]), m[i],
++                                  float32_chs(a[i]), 0, s);
++            break;
++        case TCG_FP_NMSUB:
++            r[i] = float32_muladd(n[i], m[i], float32_chs(a[i]), 0, s);
++            break;
++        case TCG_FP_RECPE:
++            r[i] = HELPER(recpe_f32)(n[i], s);
++            break;
++        case TCG_FP_RSQRTE:
++            r[i] = HELPER(rsqrte_f32)(n[i], s);
++            break;
++        case TCG_FP_RECPS:
++            r[i] = HELPER(recpsf_f32)(n[i], m[i], s);
++            break;
++        case TCG_FP_RSQRTS:
++            r[i] = HELPER(rsqrtsf_f32)(n[i], m[i], s);
++            break;
++        default:
++            g_assert_not_reached();
++        }
++    }
++    /* After the loop: d may be a source. */
++    memcpy(d, r, lanes * 4);
++    memset((char *)d + lanes * 4, 0, simd_maxsz(desc) - lanes * 4);
++}
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 5cdaf005396a62af8722b918691da4557730dc13..ca858347e1f3d5846830ab9f48b3726523ec4b83 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -5973,6 +5973,8 @@ typedef struct FPScalar {
+     /* gen_s inline: the operation and the helper that gen_s calls */
+     TCGFpHost op_s;
+     dh_ctype_f32 (*helper_s)(dh_ctype_f32, dh_ctype_f32, dh_ctype_fpst);
++    /* f32 inline only relaxed, through env */
++    TCGFpHost relaxed;
+ } FPScalar;
+ 
+ /*
+@@ -5987,6 +5989,15 @@ static TCGv_i32 fp_host_slow(DisasContext *s)
+         uint32_t mask, value;
+ 
+         float_status_host_fpu(&mask, &value);
++        if (tcg_fp_relaxed) {
++            /* Flags are not kept: a clear inexact does not matter. */
++            float_status f = { .float_exception_flags = float_flag_inexact };
++            uint32_t w;
++
++            memcpy(&w, &f, sizeof(w));
++            mask &= ~w;
++            value &= ~w;
++        }
+         s->fp_slow = tcg_temp_new_i32();
+         s->fp_slow_labels = tcg_ctx->nb_labels;
+         tcg_gen_ld_i32(s->fp_slow, tcg_env,
+@@ -6011,6 +6022,47 @@ static void gen_fp_host(DisasContext *s, unsigned op, TCGTemp *ret,
+                     offsetof(CPUARMState, vfp.fp_status[FPST_A64]));
+ }
+ 
++/* The kinds with no exact inline form, into scalar or vector registers. */
++static bool fp_relaxed_ok(DisasContext *s)
++{
++    return tcg_fp_relaxed && fp_host_ok(s) && vec_full_reg_size(s) == 16;
++}
++
++/*
++ * f32 @kind of vn, vm (and va: the MADD kinds) to vd, @lanes 1 (the rest
++ * zeroed), 2 or 4.  @helper: (d, a, [b, [c,]] status, desc), see
++ * tcg_out_fp_vec_slow_path.  @elem: lane of vm for all lanes, or -1.
++ */
++static void gen_fp_relaxed(DisasContext *s, unsigned kind, const void *helper,
++                           int lanes, int rd, int rn, int rm, int ra,
++                           int elem)
++{
++    unsigned op = kind | (lanes == 4 ? TCG_FP_LANES4 : 0) |
++                  (lanes == 1 ? TCG_FP_SCALAR : 0) |
++                  (elem >= 0 ? TCG_FP_BY_ELEM : 0) |
++                  vec_full_reg_offset(s, ra) << TCG_FP_C_SHIFT;
++    /* The scalar and sqrt helper takes the kind from the data. */
++    int data = elem >= 0 ? elem :
++               lanes == 1 ? kind | 0x100 :
++               kind == TCG_FP_SQRT ? kind : 0;
++
++    tcg_gen_fp_host_vec(op, fp_host_slow(s), helper,
++                        vec_full_reg_offset(s, rd),
++                        vec_full_reg_offset(s, rn),
++                        vec_full_reg_offset(s, rm),
++                        offsetof(CPUARMState, vfp.fp_status[FPST_A64]),
++                        simd_desc(lanes == 4 ? 16 : 8, 16, data));
++}
++
++static bool do_relaxed_scalar(DisasContext *s, unsigned kind,
++                              int rd, int rn, int rm, int ra)
++{
++    if (fp_access_check(s)) {
++        gen_fp_relaxed(s, kind, HELPER(relaxed_fp_s), 1, rd, rn, rm, ra, -1);
++    }
++    return true;
++}
++
+ static void gen_fp3_s(DisasContext *s, const FPScalar *f, TCGv_i32 d,
+                       TCGv_i32 n, TCGv_i32 m, ARMFPStatusFlavour fpsttype)
+ {
+@@ -6037,6 +6089,10 @@ static bool do_fp3_scalar_with_fpsttype(DisasContext *s, arg_rrr_e *a,
+         }
+         break;
+     case MO_32:
++        if (f->relaxed && fpsttype == FPST_A64 && !s->fpcr_nep &&
++            fp_relaxed_ok(s)) {
++            return do_relaxed_scalar(s, f->relaxed, a->rd, a->rn, a->rm, 0);
++        }
+         if (fp_access_check(s)) {
+             TCGv_i32 t0 = read_fp_sreg(s, a->rn);
+             TCGv_i32 t1 = read_fp_sreg(s, a->rm);
+@@ -6106,6 +6162,7 @@ static const FPScalar f_scalar_fdiv = {
+     gen_helper_vfp_divh,
+     gen_helper_vfp_divs,
+     gen_helper_vfp_divd,
++    .relaxed = TCG_FP_DIV,
+ };
+ TRANS(FDIV_s, do_fp3_scalar, a, &f_scalar_fdiv, a->rn)
+ 
+@@ -6297,6 +6354,7 @@ static const FPScalar f_scalar_frecps = {
+     gen_helper_recpsf_f16,
+     gen_helper_recpsf_f32,
+     gen_helper_recpsf_f64,
++    .relaxed = TCG_FP_RECPS,
+ };
+ static const FPScalar f_scalar_ah_frecps = {
+     gen_helper_recpsf_ah_f16,
+@@ -6310,6 +6368,7 @@ static const FPScalar f_scalar_frsqrts = {
+     gen_helper_rsqrtsf_f16,
+     gen_helper_rsqrtsf_f32,
+     gen_helper_rsqrtsf_f64,
++    .relaxed = TCG_FP_RSQRTS,
+ };
+ static const FPScalar f_scalar_ah_frsqrts = {
+     gen_helper_rsqrtsf_ah_f16,
+@@ -6686,6 +6745,30 @@ static bool do_fp3_vector_ah_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+                                        select_ah_fpst(s, a->esz));
+ }
+ 
++/*
++ * @kind inline when relaxed (@helper: the function behind @fnormal[1]), else
++ * as do_fp3_vector_2fn, with @ah_fpst as do_fp3_vector_ah_2fn.
++ */
++static bool do_fp3_vector_relaxed(DisasContext *s, arg_qrrr_e *a,
++                                  unsigned kind, const void *helper,
++                                  gen_helper_gvec_3_ptr * const fnormal[3],
++                                  gen_helper_gvec_3_ptr * const fah[3],
++                                  bool ah_fpst)
++{
++    int check;
++
++    if (!tcg_fp_relaxed || !fp_host_vec_ok(s, a->esz)) {
++        return ah_fpst ? do_fp3_vector_ah_2fn(s, a, 0, fnormal, fah)
++                       : do_fp3_vector_2fn(s, a, 0, fnormal, fah);
++    }
++    check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    if (check > 0) {
++        gen_fp_relaxed(s, kind, helper, a->q ? 4 : 2,
++                       a->rd, a->rn, a->rm, a->rd, -1);
++    }
++    return check >= 0;
++}
++
+ static gen_helper_gvec_3_ptr * const f_vector_fadd[3] = {
+     gen_helper_gvec_fadd_h,
+     gen_helper_gvec_fadd_s,
+@@ -6707,7 +6790,8 @@ static gen_helper_gvec_3_ptr * const f_vector_fdiv[3] = {
+     gen_helper_gvec_fdiv_s,
+     gen_helper_gvec_fdiv_d,
+ };
+-TRANS(FDIV_v, do_fp3_vector, a, 0, f_vector_fdiv)
++TRANS(FDIV_v, do_fp3_vector_relaxed, a, TCG_FP_DIV, HELPER(gvec_fdiv_s),
++      f_vector_fdiv, f_vector_fdiv, false)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmul[3] = {
+     gen_helper_gvec_fmul_h,
+@@ -6771,7 +6855,8 @@ static gen_helper_gvec_3_ptr * const f_vector_fmla[3] = {
+     gen_helper_gvec_vfma_s,
+     gen_helper_gvec_vfma_d,
+ };
+-TRANS(FMLA_v, do_fp3_vector, a, 0, f_vector_fmla)
++TRANS(FMLA_v, do_fp3_vector_relaxed, a, TCG_FP_MADD, HELPER(gvec_vfma_s),
++      f_vector_fmla, f_vector_fmla, false)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fmls[3] = {
+     gen_helper_gvec_vfms_h,
+@@ -6783,7 +6868,8 @@ static gen_helper_gvec_3_ptr * const f_vector_fmls_ah[3] = {
+     gen_helper_gvec_ah_vfms_s,
+     gen_helper_gvec_ah_vfms_d,
+ };
+-TRANS(FMLS_v, do_fp3_vector_2fn, a, 0, f_vector_fmls, f_vector_fmls_ah)
++TRANS(FMLS_v, do_fp3_vector_relaxed, a, TCG_FP_MSUB, HELPER(gvec_vfms_s),
++      f_vector_fmls, f_vector_fmls_ah, false)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_fcmeq[3] = {
+     gen_helper_gvec_fceq_h,
+@@ -6845,7 +6931,8 @@ static gen_helper_gvec_3_ptr * const f_vector_ah_frecps[3] = {
+     gen_helper_gvec_ah_recps_s,
+     gen_helper_gvec_ah_recps_d,
+ };
+-TRANS(FRECPS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frecps, f_vector_ah_frecps)
++TRANS(FRECPS_v, do_fp3_vector_relaxed, a, TCG_FP_RECPS, HELPER(gvec_recps_s),
++      f_vector_frecps, f_vector_ah_frecps, true)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_frsqrts[3] = {
+     gen_helper_gvec_rsqrts_h,
+@@ -6857,7 +6944,8 @@ static gen_helper_gvec_3_ptr * const f_vector_ah_frsqrts[3] = {
+     gen_helper_gvec_ah_rsqrts_s,
+     gen_helper_gvec_ah_rsqrts_d,
+ };
+-TRANS(FRSQRTS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frsqrts, f_vector_ah_frsqrts)
++TRANS(FRSQRTS_v, do_fp3_vector_relaxed, a, TCG_FP_RSQRTS,
++      HELPER(gvec_rsqrts_s), f_vector_frsqrts, f_vector_ah_frsqrts, true)
+ 
+ static gen_helper_gvec_3_ptr * const f_vector_faddp[3] = {
+     gen_helper_gvec_faddp_h,
+@@ -7740,6 +7828,12 @@ static bool do_fmla_vector_idx(DisasContext *s, arg_qrrx_e *a, bool neg)
+         return check == 0;
+     }
+ 
++    if (tcg_fp_relaxed && fp_host_vec_ok(s, esz)) {
++        gen_fp_relaxed(s, neg ? TCG_FP_MSUB : TCG_FP_MADD,
++                       neg ? HELPER(gvec_fmls_idx_s) : HELPER(gvec_fmla_idx_s),
++                       a->q ? 4 : 2, a->rd, a->rn, a->rm, a->rd, a->idx);
++        return true;
++    }
+     gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd,
+                       esz == MO_16 ? FPST_A64_F16 : FPST_A64,
+                       a->idx, fns[neg ? 1 + s->fpcr_ah : 0][esz - 1]);
+@@ -8154,6 +8248,12 @@ static bool do_fmadd(DisasContext *s, arg_rrrr_e *a, bool neg_a, bool neg_n)
+         break;
+ 
+     case MO_32:
++        if (!s->fpcr_nep && fp_relaxed_ok(s)) {
++            return do_relaxed_scalar(s, neg_a ? (neg_n ? TCG_FP_NMADD
++                                                        : TCG_FP_NMSUB)
++                                        : neg_n ? TCG_FP_MSUB : TCG_FP_MADD,
++                                     a->rd, a->rn, a->rm, a->ra);
++        }
+         if (fp_access_check(s)) {
+             TCGv_i32 tn = read_fp_sreg(s, a->rn);
+             TCGv_i32 tm = read_fp_sreg(s, a->rm);
+@@ -9878,6 +9978,8 @@ typedef struct FPScalar1 {
+     void (*gen_h)(TCGv_i32, TCGv_i32, TCGv_ptr);
+     void (*gen_s)(TCGv_i32, TCGv_i32, TCGv_ptr);
+     void (*gen_d)(TCGv_i64, TCGv_i64, TCGv_ptr);
++    /* f32 inline only relaxed, through env */
++    TCGFpHost relaxed;
+ } FPScalar1;
+ 
+ static bool do_fp1_scalar_with_fpsttype(DisasContext *s, arg_rr_e *a,
+@@ -9894,6 +9996,13 @@ static bool do_fp1_scalar_with_fpsttype(DisasContext *s, arg_rr_e *a,
+         return check == 0;
+     }
+ 
++    if (a->esz == MO_32 && f->relaxed && rmode < 0 && fpsttype == FPST_A64 &&
++        !s->fpcr_nep && fp_relaxed_ok(s)) {
++        gen_fp_relaxed(s, f->relaxed, HELPER(relaxed_fp_s), 1,
++                       a->rd, a->rn, a->rn, 0, -1);
++        return true;
++    }
++
+     fpst = fpstatus_ptr(fpsttype);
+     if (rmode >= 0) {
+         tcg_rmode = gen_set_rmode(rmode, fpst);
+@@ -9943,6 +10052,7 @@ static const FPScalar1 f_scalar_fsqrt = {
+     gen_helper_vfp_sqrth,
+     gen_helper_vfp_sqrts,
+     gen_helper_vfp_sqrtd,
++    .relaxed = TCG_FP_SQRT,
+ };
+ TRANS(FSQRT_s, do_fp1_scalar, a, &f_scalar_fsqrt, -1)
+ 
+@@ -10009,6 +10119,7 @@ static const FPScalar1 f_scalar_frecpe = {
+     gen_helper_recpe_f16,
+     gen_helper_recpe_f32,
+     gen_helper_recpe_f64,
++    .relaxed = TCG_FP_RECPE,
+ };
+ static const FPScalar1 f_scalar_frecpe_rpres = {
+     gen_helper_recpe_f16,
+@@ -10030,6 +10141,7 @@ static const FPScalar1 f_scalar_frsqrte = {
+     gen_helper_rsqrte_f16,
+     gen_helper_rsqrte_f32,
+     gen_helper_rsqrte_f64,
++    .relaxed = TCG_FP_RSQRTE,
+ };
+ static const FPScalar1 f_scalar_frsqrte_rpres = {
+     gen_helper_rsqrte_f16,
+@@ -11026,6 +11138,13 @@ static bool do_fp1_vector(DisasContext *s, arg_qrr_e *a,
+         return check == 0;
+     }
+ 
++    if (f->relaxed && rmode < 0 && tcg_fp_relaxed &&
++        fp_host_vec_ok(s, a->esz)) {
++        gen_fp_relaxed(s, f->relaxed, HELPER(relaxed_fp_s), a->q ? 4 : 2,
++                       a->rd, a->rn, a->rn, 0, -1);
++        return true;
++    }
++
+     fpst = fpstatus_ptr(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64);
+     if (rmode >= 0) {
+         tcg_rmode = gen_set_rmode(rmode, fpst);
+@@ -11226,7 +11345,25 @@ static gen_helper_gvec_2_ptr * const f_frecpe_rpres[] = {
+     gen_helper_gvec_frecpe_rpres_s,
+     gen_helper_gvec_frecpe_d,
+ };
+-TRANS(FRECPE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++/* FRECPE, FRSQRTE: relaxed, the exact value in place of Arm's estimate. */
++static bool do_estimate_v(DisasContext *s, arg_qrr_e *a, unsigned kind,
++                          const void *helper,
++                          gen_helper_gvec_2_ptr * const fns[3])
++{
++    int check;
++
++    if (!tcg_fp_relaxed || !fp_host_vec_ok(s, a->esz)) {
++        return do_gvec_op2_ah_fpst(s, a->esz, a->q, a->rd, a->rn, 0, fns);
++    }
++    check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    if (check > 0) {
++        gen_fp_relaxed(s, kind, helper, a->q ? 4 : 2,
++                       a->rd, a->rn, a->rn, 0, -1);
++    }
++    return check >= 0;
++}
++
++TRANS(FRECPE_v, do_estimate_v, a, TCG_FP_RECPE, HELPER(gvec_frecpe_s),
+       s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frecpe_rpres : f_frecpe)
+ 
+ static gen_helper_gvec_2_ptr * const f_frsqrte[] = {
+@@ -11239,7 +11376,7 @@ static gen_helper_gvec_2_ptr * const f_frsqrte_rpres[] = {
+     gen_helper_gvec_frsqrte_rpres_s,
+     gen_helper_gvec_frsqrte_d,
+ };
+-TRANS(FRSQRTE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++TRANS(FRSQRTE_v, do_estimate_v, a, TCG_FP_RSQRTE, HELPER(gvec_frsqrte_s),
+       s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frsqrte_rpres : f_frsqrte)
+ 
+ static bool trans_FCVTL_v(DisasContext *s, arg_qrr_e *a)
+diff --git a/tcg/riscv64/tcg-target.c.inc b/tcg/riscv64/tcg-target.c.inc
+index 4255582351ecf571c00058629c87f654b94974e1..8cbd425664745bfae6e6fe5b5b02371ecc3c0156 100644
+--- a/tcg/riscv64/tcg-target.c.inc
++++ b/tcg/riscv64/tcg-target.c.inc
+@@ -249,6 +249,12 @@ typedef enum {
+     OPC_FADD_S = 0x00000053,
+     OPC_FSUB_S = 0x08000053,
+     OPC_FMUL_S = 0x10000053,
++    OPC_FDIV_S = 0x18000053,
++    OPC_FSQRT_S = 0x58000053,
++    OPC_FMADD_S = 0x43,             /* R4: rs3 in bits 31:27 */
++    OPC_FMSUB_S = 0x47,
++    OPC_FNMSUB_S = 0x4b,
++    OPC_FNMADD_S = 0x4f,
+     OPC_FMV_X_W = 0xe0000053,
+     OPC_FMV_W_X = 0xf0000053,
+     OPC_FMV_X_D = 0xe2000053,
+@@ -1872,6 +1878,23 @@ static bool fp_host_src64(unsigned op)
+     return (op & TCG_FP_SRC64) || (op & TCG_FP_KIND) == TCG_FP_FROM_INT;
+ }
+ 
++/* The TCGFpRound of a TO_INT op; flags lie above it. */
++static unsigned fp_round(unsigned op)
++{
++    return op >> TCG_FP_ROUND_SHIFT & 7;
++}
++
++static bool fp_vec_unary(unsigned kind)
++{
++    return kind == TCG_FP_SQRT || kind == TCG_FP_RECPE ||
++           kind == TCG_FP_RSQRTE;
++}
++
++static bool fp_vec_fused(unsigned kind)
++{
++    return kind >= TCG_FP_MADD && kind <= TCG_FP_NMSUB;
++}
++
+ /*
+  * Keep biased exponents 2 to 254 of the f32 @ret.  0: zero or subnormal;
+  * 255: inf or NaN; 1: may have been rounded up from a subnormal, for which a
+@@ -1902,7 +1925,7 @@ static void tcg_out_fp_to_int(TCGContext *s, TCGLabelFp *l, unsigned op,
+     int sel = (dst64 ? 2 : 0) + uns;
+ 
+     tcg_out_opc_reg(s, (op & TCG_FP_SRC64 ? OPC_FCVT_INT_D : OPC_FCVT_INT_S)
+-                       | rm[op >> TCG_FP_ROUND_SHIFT] << 12, ret, FP2_A, sel);
++                       | rm[fp_round(op)] << 12, ret, FP2_A, sel);
+     if (uns) {
+         /* 0 or all ones: ret + 1 is 1 or 0 */
+         tcg_out_opc_imm(s, dst64 ? OPC_ADDI : OPC_ADDIW, TCG_REG_TMP0, ret, 1);
+@@ -1947,6 +1970,9 @@ static void tgen_fp_host(TCGContext *s, unsigned op, TCGReg ret,
+         tcg_out_opc_reg(s, kind == TCG_FP_ADD ? OPC_FADD_S : OPC_FSUB_S,
+                         FP2_RET, FP2_A, FP2_B);
+         tcg_out_opc_reg(s, OPC_FMV_X_W, ret, FP2_RET, 0);
++        if (op & TCG_FP_RELAXED) {
++            break;
++        }
+         /*
+          * Keep finite results: a subnormal or zero sum is exact and raises
+          * nothing.  Both sides are sign-extended 32-bit values.
+@@ -1959,7 +1985,9 @@ static void tgen_fp_host(TCGContext *s, unsigned op, TCGReg ret,
+     case TCG_FP_MUL:
+         tcg_out_opc_reg(s, OPC_FMUL_S, FP2_RET, FP2_A, FP2_B);
+         tcg_out_opc_reg(s, OPC_FMV_X_W, ret, FP2_RET, 0);
+-        tcg_out_fp_tiny_guard(s, l, ret);
++        if (!(op & TCG_FP_RELAXED)) {
++            tcg_out_fp_tiny_guard(s, l, ret);
++        }
+         break;
+     case TCG_FP_CMP:
+         /* A NaN operand, quiet or signalling, goes to the helper. */
+@@ -1991,12 +2019,16 @@ static void tgen_fp_host(TCGContext *s, unsigned op, TCGReg ret,
+         if (op & TCG_FP_SRC64) {
+             tcg_out_opc_reg(s, OPC_FCVT_S_D, FP2_RET, FP2_A, 1);
+             tcg_out_opc_reg(s, OPC_FMV_X_W, ret, FP2_RET, 0);
+-            tcg_out_fp_tiny_guard(s, l, ret);
++            if (!(op & TCG_FP_RELAXED)) {
++                tcg_out_fp_tiny_guard(s, l, ret);
++            }
+         } else {
+             /* Exact, except for NaNs. */
+-            tcg_out_opc_reg(s, OPC_FEQ_S, TCG_REG_TMP0, FP2_A, FP2_A);
+-            l->guard_ptr = s->code_ptr;
+-            tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++            if (!(op & TCG_FP_RELAXED)) {
++                tcg_out_opc_reg(s, OPC_FEQ_S, TCG_REG_TMP0, FP2_A, FP2_A);
++                l->guard_ptr = s->code_ptr;
++                tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++            }
+             tcg_out_opc_reg(s, OPC_FCVT_D_S, FP2_RET, FP2_A, 0);
+             tcg_out_opc_reg(s, OPC_FMV_X_D, ret, FP2_RET, 0);
+         }
+@@ -2106,10 +2138,12 @@ static void tcg_out_fp_vec_from_int(TCGContext *s, unsigned op, int n,
+  * FCM{EQ,GE,GT} of the lanes in FPV_A, FPV_B to masks in FPV_R.  A NaN
+  * operand (invalid for some of them) goes to the helper: T0 nonzero.
+  */
+-static void tcg_out_fp_vec_cmp(TCGContext *s, unsigned kind, int n)
++static void tcg_out_fp_vec_cmp(TCGContext *s, unsigned kind, int n, bool guard)
+ {
+-    tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP0, TCG_REG_ZERO, 1);
+-    for (int i = 0; i < n; i++) {
++    if (guard) {
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_TMP0, TCG_REG_ZERO, 1);
++    }
++    for (int i = 0; guard && i < n; i++) {
+         tcg_out_opc_reg(s, OPC_FEQ_S, TCG_REG_TMP1, FPV_A + i, FPV_A + i);
+         tcg_out_opc_reg(s, OPC_AND, TCG_REG_TMP0, TCG_REG_TMP0, TCG_REG_TMP1);
+         tcg_out_opc_reg(s, OPC_FEQ_S, TCG_REG_TMP1, FPV_B + i, FPV_B + i);
+@@ -2126,13 +2160,116 @@ static void tcg_out_fp_vec_cmp(TCGContext *s, unsigned kind, int n)
+         tcg_out_opc_reg(s, OPC_SUB, TCG_REG_TMP1, TCG_REG_ZERO, TCG_REG_TMP1);
+         tcg_out_opc_reg(s, OPC_FMV_W_X, FPV_R + i, TCG_REG_TMP1, 0);
+     }
+-    tcg_out_opc_imm(s, OPC_XORI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
++    if (guard) {
++        tcg_out_opc_imm(s, OPC_XORI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
++    }
+ }
+ 
+ /*
+  * f32 add, sub, mul, min, max of the lanes in FPV_A, FPV_B to FPV_R; T0
+  * nonzero if any lane needs the helper.
+  */
++static void tcg_out_fp_const(TCGContext *s, int fd, uint32_t bits)
++{
++    tcg_debug_assert(!(bits & 0xfff));
++    tcg_out_opc_upper(s, OPC_LUI, TCG_REG_TMP1, (int32_t)bits);
++    tcg_out_opc_reg(s, OPC_FMV_W_X, fd, TCG_REG_TMP1, 0);
++}
++
++/* rd = (+/-)(rs1 * rs2) (+/-) rs3, rounded once to nearest even */
++static void tcg_out_fp_fused(TCGContext *s, uint32_t opc, int rd,
++                             int rs1, int rs2, int rs3)
++{
++    tcg_out32(s, opc | rd << 7 | rs1 << 15 | rs2 << 20 | (uint32_t)rs3 << 27);
++}
++
++/*
++ * The kinds that only exist relaxed, lanes of FPV_A, FPV_B (c of MADD..NMSUB
++ * in FPV_T) to FPV_R.  Free to use any caller-saved f register: the slow path
++ * reads env.  RECPS, RSQRTS: T0 nonzero if a lane is a NaN, as Arm gives a
++ * number for 0 * inf.  True if T0 holds such a guard.
++ */
++static bool tcg_out_fp_vec_relaxed(TCGContext *s, unsigned op, int n)
++{
++    enum { K0 = 14, K1 = 15 };
++    unsigned kind = op & TCG_FP_KIND;
++    bool elem = op & TCG_FP_BY_ELEM;
++    int i;
++
++    if (kind == TCG_FP_RECPE || kind == TCG_FP_RSQRTE) {
++        tcg_out_fp_const(s, K0, 0x3f800000);        /* 1.0 */
++    } else if (kind == TCG_FP_RECPS) {
++        tcg_out_fp_const(s, K0, 0x40000000);        /* 2.0 */
++    } else if (kind == TCG_FP_RSQRTS) {
++        tcg_out_fp_const(s, K0, 0x40400000);        /* 3.0 */
++        tcg_out_fp_const(s, K1, 0x3f000000);        /* 0.5 */
++    }
++    for (i = 0; i < n; i++) {
++        int r = FPV_R + i, a = FPV_A + i, c = FPV_T + i;
++        int b = FPV_B + (elem ? 0 : i);
++
++        switch (kind) {
++        case TCG_FP_DIV:
++            tcg_out_opc_reg(s, OPC_FDIV_S, r, a, b);
++            break;
++        case TCG_FP_SQRT:
++            tcg_out_opc_reg(s, OPC_FSQRT_S, r, a, 0);
++            break;
++        case TCG_FP_MADD:
++            tcg_out_fp_fused(s, OPC_FMADD_S, r, a, b, c);
++            break;
++        case TCG_FP_MSUB:
++            tcg_out_fp_fused(s, OPC_FNMSUB_S, r, a, b, c);
++            break;
++        case TCG_FP_NMADD:
++            tcg_out_fp_fused(s, OPC_FNMADD_S, r, a, b, c);
++            break;
++        case TCG_FP_NMSUB:
++            tcg_out_fp_fused(s, OPC_FMSUB_S, r, a, b, c);
++            break;
++        case TCG_FP_RECPE:
++            tcg_out_opc_reg(s, OPC_FDIV_S, r, K0, a);
++            break;
++        case TCG_FP_RSQRTE:
++            tcg_out_opc_reg(s, OPC_FSQRT_S, c, a, 0);
++            tcg_out_opc_reg(s, OPC_FDIV_S, r, K0, c);
++            break;
++        case TCG_FP_RECPS:
++            tcg_out_fp_fused(s, OPC_FNMSUB_S, r, a, b, K0);
++            break;
++        case TCG_FP_RSQRTS:
++            /* Fused, then halved: rounds once, the half is exact. */
++            tcg_out_fp_fused(s, OPC_FNMSUB_S, r, a, b, K0);
++            tcg_out_opc_reg(s, OPC_FMUL_S, r, r, K1);
++            break;
++        default:
++            g_assert_not_reached();
++        }
++    }
++    if (kind != TCG_FP_RECPS && kind != TCG_FP_RSQRTS) {
++        return false;
++    }
++    for (i = 0; i < n; i++) {
++        int r = FPV_R + i;
++        TCGReg ok = i ? TCG_REG_TMP1 : TCG_REG_TMP0;
++
++        if (kind == TCG_FP_RSQRTS) {
++            /*
++             * 3 - a * b overflows where the half does not: infinities to the
++             * helper too.  r - r is a NaN for both.
++             */
++            tcg_out_opc_reg(s, OPC_FSUB_S, FPV_T + i, r, r);
++            r = FPV_T + i;
++        }
++        tcg_out_opc_reg(s, OPC_FEQ_S, ok, r, r);
++        if (i) {
++            tcg_out_opc_reg(s, OPC_AND, TCG_REG_TMP0, TCG_REG_TMP0, ok);
++        }
++    }
++    tcg_out_opc_imm(s, OPC_XORI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
++    return true;
++}
++
+ static void tcg_out_fp_vec_arith(TCGContext *s, unsigned op, int n)
+ {
+     unsigned kind = op & TCG_FP_KIND;
+@@ -2165,6 +2302,10 @@ static void tcg_out_fp_vec_arith(TCGContext *s, unsigned op, int n)
+     for (i = 0; i < n; i++) {
+         tcg_out_opc_reg(s, insn, FPV_R + i, FPV_A + i, FPV_B + (elem ? 0 : i));
+     }
++    /* Min and max keep the guard: the host returns a number for a NaN. */
++    if ((op & TCG_FP_RELAXED) && !minmax) {
++        return;
++    }
+ 
+     /* One guard over all lanes: T0 nonzero if any lane needs the helper. */
+     if (minmax) {
+@@ -2224,10 +2365,13 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+     unsigned kind = op & TCG_FP_KIND;
+     bool elem = op & TCG_FP_BY_ELEM;
+     bool from_int = kind == TCG_FP_FROM_INT;
+-    int i, n = op & TCG_FP_LANES4 ? 4 : 2;
++    bool scalar = op & TCG_FP_SCALAR;
++    bool unary = fp_vec_unary(kind);
++    int i, n = scalar ? 1 : op & TCG_FP_LANES4 ? 4 : 2;
+     intptr_t dofs = ofs[0], aofs = ofs[1], bofs = ofs[2];
++    TCGReg bad = TCG_REG_TMP0;
+     tcg_insn_unit *over;
+-    bool ok;
++    bool ok, guard = true;
+ 
+     /* The V registers are within the 12-bit offset of env: see cpu.h. */
+     tcg_debug_assert(dofs + 15 < 2048 && aofs + 15 < 2048 && bofs + 15 < 2048);
+@@ -2242,9 +2386,13 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+             b = a + 4;
+         }
+         tcg_out_opc_imm(s, OPC_FLW, FPV_A + i, TCG_AREG0, a);
+-        if (!elem) {
++        if (!elem && !unary) {
+             tcg_out_opc_imm(s, OPC_FLW, FPV_B + i, TCG_AREG0, b);
+         }
++        if (fp_vec_fused(kind)) {
++            tcg_out_opc_imm(s, OPC_FLW, FPV_T + i, TCG_AREG0,
++                            (op >> TCG_FP_C_SHIFT) + 4 * i);
++        }
+     }
+     if (elem) {
+         tcg_out_opc_imm(s, OPC_FLW, FPV_B, TCG_AREG0,
+@@ -2253,16 +2401,24 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+ 
+     if (from_int) {
+         tcg_out_fp_vec_from_int(s, op, n, aofs);
++    } else if (kind >= TCG_FP_DIV) {
++        guard = tcg_out_fp_vec_relaxed(s, op, n);
+     } else if (kind >= TCG_FP_CMEQ) {
+-        tcg_out_fp_vec_cmp(s, kind, n);
++        guard = !(op & TCG_FP_RELAXED);
++        tcg_out_fp_vec_cmp(s, kind, n, guard);
+     } else {
+         tcg_out_fp_vec_arith(s, op, n);
++        guard = !(op & TCG_FP_RELAXED) || kind >= TCG_FP_MAX;
+     }
+     /* The state too: the host operations above have no effect on the guest. */
+-    tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, slow);
++    if (guard) {
++        tcg_out_opc_reg(s, OPC_OR, TCG_REG_TMP0, TCG_REG_TMP0, slow);
++    } else {
++        bad = slow;
++    }
+     /* Inverted over a jump: a long block stays in range of its slow paths. */
+     over = s->code_ptr;
+-    tcg_out_opc_branch(s, OPC_BEQ, TCG_REG_TMP0, TCG_REG_ZERO, 0);
++    tcg_out_opc_branch(s, OPC_BEQ, bad, TCG_REG_ZERO, 0);
+     l->guard_ptr = s->code_ptr;
+     tcg_out_opc_jump(s, OPC_JAL, TCG_REG_ZERO, 0);
+     ok = reloc_bimm12(over, tcg_splitwx_to_rx(s->code_ptr));
+@@ -2276,7 +2432,10 @@ static void tgen_fp_host_vec(TCGContext *s, unsigned op, TCGReg slow,
+             tcg_out_opc_store(s, OPC_FSW, TCG_AREG0, FPV_R + i, dofs + 4 * i);
+         }
+     }
+-    if (n == 2 && !(op & TCG_FP_DST64)) {
++    if (scalar) {
++        tcg_out_opc_store(s, OPC_SW, TCG_AREG0, TCG_REG_ZERO, dofs + 4);
++    }
++    if (n <= 2 && !(op & TCG_FP_DST64)) {
+         tcg_out_opc_store(s, OPC_SD, TCG_AREG0, TCG_REG_ZERO, dofs + 8);
+     }
+ 
+@@ -2309,7 +2468,7 @@ static bool tcg_out_fp_vec_slow_path(TCGContext *s, TCGLabelFp *l)
+     if (!reloc_jimm20(l->guard_ptr, tcg_splitwx_to_rx(s->code_ptr))) {
+         return false;
+     }
+-    if (kind == TCG_FP_MUL) {
++    if (kind == TCG_FP_MUL && !(l->op & TCG_FP_RELAXED)) {
+         /* l->ret: the state.  Else some lane: look again. */
+         state = s->code_ptr;
+         tcg_out_opc_branch(s, OPC_BNE, l->ret, TCG_REG_ZERO, 0);
+@@ -2335,10 +2494,19 @@ static bool tcg_out_fp_vec_slow_path(TCGContext *s, TCGLabelFp *l)
+             return false;
+         }
+     }
+-    /* helper(d, a, [b,] status, desc) */
+-    n = kind == TCG_FP_FROM_INT ? 2 : 3;
++    /*
++     * helper(d, a, [b, [c,]] status, desc).  Four vectors: the scalar and
++     * sqrt helper, and fmla by element, whose c is d.
++     */
++    n = (l->op & TCG_FP_SCALAR) || kind == TCG_FP_SQRT ||
++        (fp_vec_fused(kind) && (l->op & TCG_FP_BY_ELEM)) ? 4 :
++        kind == TCG_FP_FROM_INT || fp_vec_unary(kind) ? 2 : 3;
+     for (i = 0; i < n; i++) {
+-        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_A0 + i, TCG_AREG0, l->ofs[i]);
++        /* c of the other kinds: any vector, unread */
++        tcg_out_opc_imm(s, OPC_ADDI, TCG_REG_A0 + i, TCG_AREG0,
++                        i < 3 ? l->ofs[i]
++                        : fp_vec_fused(kind) ? l->op >> TCG_FP_C_SHIFT
++                        : l->ofs[0]);
+     }
+     status = TCG_REG_A0 + n;
+     if (l->status_ofs == sextreg(l->status_ofs, 0, 12)) {
+@@ -2378,7 +2546,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+             return false;
+         }
+     }
+-    if (kind == TCG_FP_CVT && src64) {
++    if (kind == TCG_FP_CVT && src64 && l->guard_ptr) {
+         /* A zero input gives an exact zero: keep it. */
+         tcg_out_opc_reg(s, OPC_FMV_X_D, TCG_REG_TMP0, FP2_A, 0);
+         tcg_out_opc_imm(s, OPC_SLLI, TCG_REG_TMP0, TCG_REG_TMP0, 1);
+@@ -2387,7 +2555,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+             return false;
+         }
+     }
+-    if (kind == TCG_FP_MUL) {
++    if (kind == TCG_FP_MUL && l->guard_ptr) {
+         /*
+          * A zero product of a zero operand is exact: keep it.  Shifted left
+          * by one to drop the sign, both operands are sign-extended 32-bit
+@@ -2420,7 +2588,7 @@ static bool tcg_out_fp_slow_path(TCGContext *s, TCGLabelFp *l)
+     } else {
+         tcg_out_opc_imm(s, OPC_ADDI, a1, TCG_REG_ZERO,
+                         kind == TCG_FP_TO_INT
+-                        ? l->op >> TCG_FP_ROUND_SHIFT : 0);
++                        ? fp_round(l->op) : 0);
+     }
+     if (l->status_ofs == sextreg(l->status_ofs, 0, 12)) {
+         tcg_out_opc_imm(s, OPC_ADDI, a2, TCG_AREG0, l->status_ofs);
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index e40b7a407f937f6df29461e0d93ae027f4e6fa77..98cf502ee5f039949b899eacfd3141d2416a61e9 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -150,11 +150,14 @@ static void DNI tcg_gen_ldst_op_i64(TCGOpcode opc, TCGv_i64 val,
+                 tcgv_ptr_arg(base), offset);
+ }
+ 
++bool tcg_fp_relaxed;
++
+ void tcg_gen_fp_host(unsigned op, TCGTemp *ret, TCGTemp *a, TCGTemp *b,
+                      TCGv_i32 slow, const void *helper, intptr_t status_ofs)
+ {
+     TCGOp *o = tcg_emit_op(INDEX_op_fp_host, 7);
+ 
++    op |= tcg_fp_relaxed ? TCG_FP_RELAXED : 0;
+     TCGOP_TYPE(o) = TCG_TYPE_I32;
+     o->args[0] = temp_arg(ret);
+     o->args[1] = temp_arg(a);
+@@ -171,6 +174,7 @@ void tcg_gen_fp_host_vec(unsigned op, TCGv_i32 slow, const void *helper,
+ {
+     TCGOp *o = tcg_emit_op(INDEX_op_fp_host_vec, 8);
+ 
++    op |= tcg_fp_relaxed ? TCG_FP_RELAXED : 0;
+     TCGOP_TYPE(o) = TCG_TYPE_I32;
+     o->args[0] = tcgv_i32_arg(slow);
+     o->args[1] = op;

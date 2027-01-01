@@ -109,6 +109,9 @@ mod abi_check {
     const _: () = assert!(offset_of!(AtlHost, flags) as u64 == l::ATL_OFFSET_HOST_FLAGS);
     const _: () =
         assert!(atl_engine_api::HOST_CAS16_LOCK as u64 == l::ATL_VALUE_HOST_CAS16_LOCK as u64);
+    const _: () = assert!(
+        atl_engine_api::HOST_RELAXED_FLOAT as u64 == l::ATL_VALUE_HOST_RELAXED_FLOAT as u64
+    );
     const _: () = assert!(size_of::<AtlEntry>() as u64 == l::ATL_SIZEOF_ENTRY);
     const _: () = assert!(offset_of!(AtlEntry, function) as u64 == l::ATL_OFFSET_ENTRY_FN);
     const _: () = assert!(offset_of!(AtlEntry, target) as u64 == l::ATL_OFFSET_ENTRY_TARGET);
@@ -313,7 +316,7 @@ mod capi {
         }
         // SAFETY: out is non-null (checked); the handle is published before QEMU runs, so BOOT's callbacks reach the engine through it.
         unsafe { *out = (&raw const ENGINE).cast_mut().cast() };
-        match start_linked(exe, h.flags & HOST_CAS16_LOCK != 0, host_trap) {
+        match start_linked(exe, h.flags, host_trap) {
             Ok(_) => 0,
             Err(e) => {
                 note(&e);

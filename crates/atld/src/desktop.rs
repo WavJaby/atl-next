@@ -81,7 +81,8 @@ impl Desktop {
         self.writer.is_some()
     }
 
-    fn settings(&self) -> Result<Settings> {
+    /// The user's `apps.toml` as it is now: a change applies to what starts after it.
+    pub fn settings(&self) -> Result<Settings> {
         Ok(match &self.settings {
             Some(p) => Settings::load(p)?,
             None => Settings::default(),

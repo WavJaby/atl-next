@@ -10,7 +10,7 @@ use std::io::{IsTerminal as _, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use atl_launch::{Gpu, Settings, argv, exec};
+use atl_launch::{Gpu, RelaxedFloat, Settings, argv, exec};
 use atl_platform_host::{LauncherEntries, LauncherPrefs, PlatformLauncherEntries, user_config_dir};
 use atl_platform_types::app_id;
 use atl_system_import::GOOGLE_SIGNERS;
@@ -49,6 +49,14 @@ enum Command {
         #[arg(value_enum)]
         state: Switch,
     },
+    /// Store PACKAGE's relaxed float (`[apps."<package>"] relaxed_float = ...`): faster float whose NaN payloads, flags and estimates may differ from a device's (riscv64 hosts; no effect elsewhere). `auto` (on for games) removes the setting. Applies to processes started afterwards.
+    SetRelaxedFloat {
+        #[command(flatten)]
+        file: SettingsFile,
+        package: String,
+        #[arg(value_enum)]
+        value: RelaxedFloat,
+    },
     /// User-supplied Google apps (uncertified): the guided setup, or import a GApps package you already have, show it, or remove it. Nothing is downloaded.
     GoogleApps {
         #[command(subcommand)]
@@ -59,9 +67,8 @@ enum Command {
 /// Where the preferences live and whose launcher entries a change re-renders.
 #[derive(clap::Args)]
 struct Store {
-    /// The settings file (default: `apps.toml` in ATL's config dir, `$XDG_CONFIG_HOME/atl`).
-    #[arg(long)]
-    settings: Option<PathBuf>,
+    #[command(flatten)]
+    file: SettingsFile,
     /// A data root whose entries are re-rendered, repeatable (default: the user's ATL data root and the `google-apps` one).
     #[arg(long)]
     data_root: Vec<PathBuf>,
@@ -73,7 +80,15 @@ enum Switch {
     Off,
 }
 
-impl Store {
+/// Where the preferences live.
+#[derive(clap::Args)]
+struct SettingsFile {
+    /// The settings file (default: `apps.toml` in ATL's config dir, `$XDG_CONFIG_HOME/atl`).
+    #[arg(long)]
+    settings: Option<PathBuf>,
+}
+
+impl SettingsFile {
     fn path(&self) -> Result<PathBuf> {
         match &self.settings {
             Some(p) => Ok(p.clone()),
@@ -82,7 +97,9 @@ impl Store {
                 .join("apps.toml")),
         }
     }
+}
 
+impl Store {
     /// Re-renders PACKAGE's entries in every root that holds a record of it, under `settings`. No data home -> no desktop to write to.
     fn apply(&self, settings: &Settings, package: &str) -> Result<()> {
         let Some(entries) = PlatformLauncherEntries::user() else {
@@ -162,7 +179,7 @@ fn main() -> Result<()> {
             gpu,
         } => {
             app_id(&package)?;
-            let path = store.path()?;
+            let path = store.file.path()?;
             let mut s = Settings::load(&path)?;
             s.set_gpu(&package, gpu);
             s.save(&path)?;
@@ -174,11 +191,22 @@ fn main() -> Result<()> {
             state,
         } => {
             app_id(&package)?;
-            let path = store.path()?;
+            let path = store.file.path()?;
             let mut s = Settings::load(&path)?;
             s.set_desktop_entry(&package, matches!(state, Switch::On));
             s.save(&path)?;
             store.apply(&s, &package)
+        }
+        Command::SetRelaxedFloat {
+            file,
+            package,
+            value,
+        } => {
+            app_id(&package)?;
+            let path = file.path()?;
+            let mut s = Settings::load(&path)?;
+            s.set_relaxed_float(&package, value);
+            s.save(&path)
         }
     }
 }
