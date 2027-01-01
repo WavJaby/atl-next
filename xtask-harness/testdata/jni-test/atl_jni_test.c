@@ -541,6 +541,42 @@ JNI_FN(jstring, guestThreadAttach)(JNIEnv *env, jclass cls)
     return (*env)->NewStringUTF(env, out);
 }
 
+// A guest pthread of its own name takes a null String from a method and from a field into GetStringUTFChars: NULL, and ART names
+// which answer it was (patches/aosp/art). Global class ref and results as guestThreadAttach.
+static volatile int ns_method = -1, ns_field = -1;
+
+static void *ns_thread(void *arg)
+{
+    JNIEnv *env = NULL;
+    JavaVMAttachArgs args = {JNI_VERSION_1_6, "atl-null-string", NULL};
+    if ((*ga_vm)->AttachCurrentThread(ga_vm, &env, &args) != JNI_OK)
+        return NULL;
+    jmethodID name = (*env)->GetStaticMethodID(env, ga_cls, "nullName", "()Ljava/lang/String;");
+    jfieldID field = (*env)->GetStaticFieldID(env, ga_cls, "nullField", "Ljava/lang/String;");
+    if (name != NULL && field != NULL) {
+        jstring s = (*env)->CallStaticObjectMethod(env, ga_cls, name);
+        ns_method = (*env)->GetStringUTFChars(env, s, NULL) == NULL;
+        s = (*env)->GetStaticObjectField(env, ga_cls, field);
+        ns_field = (*env)->GetStringUTFChars(env, s, NULL) == NULL;
+    }
+    (*ga_vm)->DetachCurrentThread(ga_vm);
+    return NULL;
+}
+
+JNI_FN(jstring, nullString)(JNIEnv *env, jclass cls)
+{
+    char out[64];
+    if ((*env)->GetJavaVM(env, &ga_vm) != JNI_OK)
+        return NULL;
+    ga_cls = (*env)->NewGlobalRef(env, cls);
+    pthread_t t;
+    if (pthread_create(&t, NULL, ns_thread, NULL) != 0 || pthread_join(t, NULL) != 0)
+        return NULL;
+    (*env)->DeleteGlobalRef(env, ga_cls);
+    snprintf(out, sizeof out, "method %d field %d", ns_method, ns_field);
+    return (*env)->NewStringUTF(env, out);
+}
+
 JNI_FN(jint, callJavaAdd)(JNIEnv *env, jclass cls, jint a, jint b)
 {
     jmethodID mid = (*env)->GetStaticMethodID(env, cls, "javaAdd", "(II)I");

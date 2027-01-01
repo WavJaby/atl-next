@@ -2248,6 +2248,8 @@ const BRIDGE1_CALLS: &[(&str, &str)] = &[
     ),
     // atl_jni_test.c attachedExit: AttachCurrentThread JNI_OK (0), the thread dump over, the dead thread still in ART's list once, as on a device; its dump entry: [`attached_exit_why`]
     (ATTACHED_EXIT, "attach 0 dumped 1 listed 1"),
+    // atl_jni_test.c nullString: GetStringUTFChars(null) answers NULL (ART's jni_internal.cc); the lines naming the answer: [`NULL_STRING_LINES`]
+    ("nullString", "method 1 field 1"),
     ("errnoRoundTrip", "2"),
     ("cppThrowCatch", "1"),
     ("dlopenSibling", "42"),
@@ -2369,6 +2371,11 @@ const FIRST_CONFIG: &str = "firstConfig";
 /// A driver lists only configs that map to an Android format (real Android drivers do the same). RGBA_FP16 (0x16) is out: the row's request omits EGL_COLOR_COMPONENT_TYPE_EXT, whose default is FIXED, so its first config is never a float one.
 const FIXED_FORMATS: [i32; 4] = [0x1, 0x2, 0x4, 0x2B];
 /// The line atl_jni_test.c `guestLog` writes through the guest's liblog, as the launcher's logdw receiver records it (`<W> liblog/<tag>: <text>`, log.rs `format`): priority, tag and text all checked.
+/// ART's PrettyMethod / PrettyField of the two null answers atl_jni_test.c nullString passes on.
+const NULL_STRING_LINES: [&str; 2] = [
+    "java.lang.String atl.bridge1.testlib.AtlJniTest.nullName()",
+    "java.lang.String atl.bridge1.testlib.AtlJniTest.nullField",
+];
 const GUEST_LOG: &str = " W liblog/AtlJniGuest: guest liblog 42";
 /// The NativeBridge core's line at each thread's detach (atl-native-bridge engine/thread.rs `detach`): `attached A, detached D`. By the run's end every thread that ran guest code has exited except the main thread and, once a guest data source was closed, AOSP's `mediaCloser`.
 const BRIDGE1_DETACH: &str = "atl-native-bridge: thread detached (attached ";
@@ -2756,6 +2763,16 @@ fn bridge1_call_failures(
     }
     if !deferred.contains(&"guestLog") && !app.lines().any(|l| l.ends_with(GUEST_LOG)) {
         whys.push(format!("guest liblog: no line ending {GUEST_LOG:?}"));
+    }
+    if !deferred.contains(&"nullString") {
+        for member in NULL_STRING_LINES {
+            let want = format!(
+                "ATL jni: thread \"atl-null-string\": GetStringUTFChars(null jstring); last null answer of this thread: {member} (count 1)"
+            );
+            if !app.lines().any(|l| l.ends_with(&want)) {
+                whys.push(format!("null jstring: no line ending {want:?}"));
+            }
+        }
     }
     if !deferred.contains(&ATTACHED_EXIT)
         && let Some(why) = attached_exit_why(app)
