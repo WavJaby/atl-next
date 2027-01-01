@@ -161,8 +161,7 @@ mod capi {
 
     use atl_engine_api::{
         ABI_MAJOR, ABI_MINOR, AtlCpu, AtlEngine, AtlEngineHandle, AtlEntry, AtlHost, AtlLanes,
-        AtlStack, EntryQueryFn, HOST_CAS16_LOCK, PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn,
-        TrapFn, TrapKind,
+        AtlStack, EntryQueryFn, PROT_EXEC, PROT_READ, PROT_WRITE, TrapExFn, TrapFn, TrapKind,
     };
     use atl_engine_api::{AtlTrap, LANE_STACK};
 
