@@ -2376,6 +2376,12 @@ const NULL_STRING_LINES: [&str; 2] = [
     "java.lang.String atl.bridge1.testlib.AtlJniTest.nullName()",
     "java.lang.String atl.bridge1.testlib.AtlJniTest.nullField",
 ];
+/// The fatal-signal report of the fault in atl_jni_test.c sigsegvRecover names that thread's path calls that answered NULL (ENOENT = 2).
+const NULL_RETURN_LINES: [&str; 3] = [
+    "atl-native-bridge: null return: fopen errno 2 path \"/atl-null-probe-fopen\"",
+    "atl-native-bridge: null return: opendir errno 2 path \"/atl-null-probe-opendir\"",
+    "atl-native-bridge: null return: realpath errno 2 path \"/atl-null-probe-realpath\"",
+];
 const GUEST_LOG: &str = " W liblog/AtlJniGuest: guest liblog 42";
 /// The NativeBridge core's line at each thread's detach (atl-native-bridge engine/thread.rs `detach`): `attached A, detached D`. By the run's end every thread that ran guest code has exited except the main thread and, once a guest data source was closed, AOSP's `mediaCloser`.
 const BRIDGE1_DETACH: &str = "atl-native-bridge: thread detached (attached ";
@@ -2763,6 +2769,13 @@ fn bridge1_call_failures(
     }
     if !deferred.contains(&"guestLog") && !app.lines().any(|l| l.ends_with(GUEST_LOG)) {
         whys.push(format!("guest liblog: no line ending {GUEST_LOG:?}"));
+    }
+    if !deferred.contains(&"sigsegvRecover") {
+        for want in NULL_RETURN_LINES {
+            if !app.lines().any(|l| l.ends_with(want)) {
+                whys.push(format!("null path return: no line ending {want:?}"));
+            }
+        }
     }
     if !deferred.contains(&"nullString") {
         for member in NULL_STRING_LINES {

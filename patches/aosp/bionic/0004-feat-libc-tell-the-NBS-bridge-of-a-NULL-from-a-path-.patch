@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: WavJaby <WavJaby@gmail.com>
+Date: Sat, 2 Jan 2027 01:31:46 +0800
+Subject: [PATCH] feat(libc): tell the NBS bridge of a NULL from a path call
+
+A native crash on a NULL from realpath, opendir, getcwd or fopen leaves
+no trace of the path. Send each to the host, which prints a thread's last
+few in its fatal-signal report only.
+
+Upstream-Status: Inappropriate [ATL diagnostic]
+Patch-Reason: a libc return value is not visible outside the guest libc
+Signed-off-by: WavJaby <WavJaby@gmail.com>
+---
+SPDX-License-Identifier: BSD-2-Clause AND BSD-3-Clause
+ libc/bionic/dirent.cpp         |  5 ++++-
+ libc/bionic/getcwd.cpp         | 10 +++++++++-
+ libc/bionic/realpath.cpp       |  9 ++++++++-
+ libc/private/atl_null_return.h | 21 +++++++++++++++++++++
+ libc/stdio/stdio.cpp           |  2 ++
+ 5 files changed, 44 insertions(+), 3 deletions(-)
+ create mode 100644 libc/private/atl_null_return.h
+
+diff --git a/libc/bionic/dirent.cpp b/libc/bionic/dirent.cpp
+index 8921ca0dc28e15d65264f8909f06983c0c1224d4..a0914c2a779e85c101ebe2c20d8d018240796b99 100644
+--- a/libc/bionic/dirent.cpp
++++ b/libc/bionic/dirent.cpp
+@@ -41,6 +41,7 @@
+ #include "private/bionic_fortify.h"
+ #include "private/ErrnoRestorer.h"
+ #include "private/ScopedPthreadMutexLocker.h"
++#include "private/atl_null_return.h"
+ 
+ extern "C" int __getdents64(unsigned int, dirent*, unsigned int);
+ 
+@@ -101,7 +102,9 @@ DIR* fdopendir(int fd) {
+ 
+ DIR* opendir(const char* path) {
+   int fd = open(path, O_CLOEXEC | O_DIRECTORY | O_RDONLY);
+-  return (fd != -1) ? __allocate_DIR(fd) : nullptr;
++  DIR* d = (fd != -1) ? __allocate_DIR(fd) : nullptr;
++  if (d == nullptr) atl_null_return(4, path);
++  return d;
+ }
+ 
+ static bool __fill_DIR(DIR* d) {
+diff --git a/libc/bionic/getcwd.cpp b/libc/bionic/getcwd.cpp
+index c42d4d5829d992fc44b91f47cebba58f7b356323..11f4d247c7de3c410a90d236925f7d459a08c9fe 100644
+--- a/libc/bionic/getcwd.cpp
++++ b/libc/bionic/getcwd.cpp
+@@ -31,9 +31,11 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "private/atl_null_return.h"
++
+ extern "C" int __getcwd(char* buf, size_t size);
+ 
+-char* getcwd(char* buf, size_t size) {
++static char* atl_getcwd(char* buf, size_t size) {
+   // You can't specify size 0 unless you're asking us to allocate for you.
+   if (buf != nullptr && size == 0) {
+     errno = EINVAL;
+@@ -75,3 +77,9 @@ char* getcwd(char* buf, size_t size) {
+ 
+   return buf;
+ }
++
++char* getcwd(char* buf, size_t size) {
++  char* cwd = atl_getcwd(buf, size);
++  if (cwd == nullptr) atl_null_return(5, nullptr);
++  return cwd;
++}
+diff --git a/libc/bionic/realpath.cpp b/libc/bionic/realpath.cpp
+index e43d8e2ff0702618e463eb02805e324bb3860446..96df313054c06eb3b2b50f7cdd82ace3ce0a596a 100644
+--- a/libc/bionic/realpath.cpp
++++ b/libc/bionic/realpath.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "private/FdPath.h"
+ #include "private/ScopedFd.h"
++#include "private/atl_null_return.h"
+ 
+ // This function needs a 4KiB (PATH_MAX) buffer.
+ // The alternative is to heap allocate and then trim, but that's 2x the code.
+@@ -43,7 +44,7 @@
+ // you're back needing to trim again.)
+ #pragma GCC diagnostic ignored "-Wframe-larger-than="
+ 
+-char* realpath(const char* path, char* result) {
++static char* atl_realpath(const char* path, char* result) {
+   // Weird special case.
+   if (!path) {
+     errno = EINVAL;
+@@ -76,3 +77,9 @@ char* realpath(const char* path, char* result) {
+ 
+   return result ? strcpy(result, dst) : strdup(dst);
+ }
++
++char* realpath(const char* path, char* result) {
++  char* resolved = atl_realpath(path, result);
++  if (resolved == nullptr) atl_null_return(3, path);
++  return resolved;
++}
+diff --git a/libc/private/atl_null_return.h b/libc/private/atl_null_return.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa887a30648b93a78b9336c5b8594d4d5f178350
+--- /dev/null
++++ b/libc/private/atl_null_return.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#pragma once
++
++#include <errno.h>
++
++// ATL native bridge guest libc: the host hears of a NULL from a path call (op = function | errno << 8, the path) and prints the
++// thread's last few in its fatal-signal report only. Functions: 3 realpath, 4 opendir, 5 getcwd, 6 fopen.
++// NBS stubs define both symbols; every other build (the linker's) leaves them null.
++extern "C" {
++extern int __atl_env_ready __attribute__((weak, visibility("hidden")));
++extern void __atl_env_event(int op, const char* text) __attribute__((weak, visibility("hidden")));
++}
++
++static inline void atl_null_return(int function, const char* path) {
++  const int saved = errno;
++  // EFAULT: the host could not read the path either.
++  if (saved != EFAULT && &__atl_env_ready && __atl_env_ready) {
++    __atl_env_event(function | saved << 8, path != nullptr ? path : "");
++  }
++  errno = saved;
++}
+diff --git a/libc/stdio/stdio.cpp b/libc/stdio/stdio.cpp
+index a5f2f81f44614fa5c7742741dcdd1ffdfe37ac73..de016457b29b2558d7df40b4c3e92b116ede81b6 100644
+--- a/libc/stdio/stdio.cpp
++++ b/libc/stdio/stdio.cpp
+@@ -52,6 +52,7 @@
+ 
+ #include "glue.h"
+ #include "local.h"
++#include "private/atl_null_return.h"
+ #include "private/ErrnoRestorer.h"
+ #include "private/FdPath.h"
+ #include "private/__bionic_get_shell_path.h"
+@@ -251,6 +252,7 @@ FILE* fopen(const char* file, const char* mode) {
+ 
+   int fd = open(file, mode_flags, DEFFILEMODE);
+   if (fd == -1) {
++    atl_null_return(6, file);
+     return nullptr;
+   }
+ 

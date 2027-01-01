@@ -19,6 +19,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -648,6 +649,9 @@ JNI_FN(jint, sigsegvRecover)(JNIEnv *env, jclass cls)
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, NULL) != 0)
         return -1;
+    // a NULL from a path call, for the fatal-signal report of the fault below (app.rs NULL_RETURN_LINES)
+    if (fopen("/atl-null-probe-fopen", "r") != NULL || opendir("/atl-null-probe-opendir") != NULL || realpath("/atl-null-probe-realpath", NULL) != NULL)
+        return -3;
     if (sigsetjmp(segv_env, 1) == 0) {
         segv_armed = 1;
         *(volatile int *)(uintptr_t)16 = 1;

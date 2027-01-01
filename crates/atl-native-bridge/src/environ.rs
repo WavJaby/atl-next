@@ -106,10 +106,17 @@ extern "C" fn host_changed(name: *const c_char) {
     });
 }
 
-/// The guest libc's `__atl_env_event` (patches/aosp/bionic getenv.c, setenv.c): `op` 0 = a `getenv` of `text` found nothing, 1 = `text` (name=value) was set, 2 = `text` was unset.
+/// The guest libc's `__atl_env_event` (patches/aosp/bionic getenv.c, setenv.c): `op` 0 = a `getenv` of `text` found nothing, 1 = `text` (name=value) was set, 2 = `text` was unset; 3.. = a path call on `text` returned NULL ([`crate::engine::null_returns`]).
 pub(crate) extern "C" fn guest_event(op: c_int, text: *const c_char) {
     // SAFETY: the guest passes a NUL-terminated string of its own.
     let text = unsafe { CStr::from_ptr(text) }.to_bytes();
+    // 3..: a NULL from a path call, `function | errno << 8` (atl_null_return.h)
+    if op & 0xff >= 3 {
+        // SAFETY: gettid has no preconditions.
+        let tid = unsafe { libc::gettid() } as u32;
+        crate::engine::null_returns::record(tid, op as u32, text);
+        return;
+    }
     if op == 0 {
         miss(&String::from_utf8_lossy(text));
         return;
