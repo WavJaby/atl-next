@@ -361,6 +361,8 @@ fn split_refused(uc: *mut c_void) {
     let l = lib();
     // SAFETY: this thread's thread_cpu instance (register_thread), a plain pointer word; a Code fault is on a guest thread, its CPU running.
     let cpu = unsafe { *(CPU_SLOT.with(Cell::get) as *const *mut u8) };
+    // SAFETY: this thread's CPU and this delivery's ucontext; both paths below unwind without QEMU's handler, which would do this.
+    unsafe { (l.pinned_from_signal)(cpu, uc) };
     let mut pc = host_pc(uc);
     // SAFETY: QEMU's own pc choice for this fault (fault_host_pc).
     unsafe { (l.adjust_signal_pc)(&mut pc, false) };

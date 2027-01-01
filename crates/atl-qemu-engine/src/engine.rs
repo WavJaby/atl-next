@@ -40,6 +40,8 @@ pub(crate) type MmapLockFn = unsafe extern "C" fn();
 pub(crate) type CpuRestoreStateFn = unsafe extern "C" fn(*mut u8, usize) -> bool;
 /// `MMUAccessType adjust_signal_pc(uintptr_t *pc, bool is_write)` (accel/tcg/user-exec.c): QEMU's choice of the pc for a host fault. Its access-type result is not needed.
 pub(crate) type AdjustSignalPcFn = unsafe extern "C" fn(*mut usize, bool) -> c_int;
+/// `void atl_pinned_from_signal(CPUState *cpu, void *puc)` (linux-user/signal.c, our patch): env gets the guest registers translated code keeps in host registers.
+pub(crate) type PinnedFromSignalFn = unsafe extern "C" fn(*mut u8, *mut c_void);
 /// `bool tcg_split_refused(CPUState *cpu, sigset_t *old_set, uintptr_t host_pc)` (accel/tcg/user-exec.c, our patch): no return when it handled the refusal.
 pub(crate) type SplitRefusedFn = unsafe extern "C" fn(*mut u8, *mut c_void, usize) -> bool;
 #[cfg(feature = "engine-so")]
@@ -106,6 +108,8 @@ pub(crate) struct Lib {
     pub(crate) adjust_signal_pc: AdjustSignalPcFn,
     /// `tcg_split_refused` (accel/tcg/user-exec.c): translate the refused guest insn again with split accesses ([`crate::signal`]).
     pub(crate) split_refused: SplitRefusedFn,
+    /// `atl_pinned_from_signal` (linux-user/signal.c): before a fault path that unwinds without QEMU's own handler ([`crate::signal`]).
+    pub(crate) pinned_from_signal: PinnedFromSignalFn,
     /// `host_to_target_signal` (linux-user/signal.c): a signal number as the guest sees it (ptrace.rs: wait statuses carry these, QEMU translates them).
     pub(crate) host_to_target_signal: SignalMapFn,
     /// `target_to_host_signal` (linux-user/signal.c): the inverse, for a signal the guest hands the kernel (ptrace.rs).
@@ -220,6 +224,7 @@ mod linked_syms {
         pub(super) fn cpu_restore_state();
         pub(super) fn adjust_signal_pc();
         pub(super) fn tcg_split_refused();
+        pub(super) fn atl_pinned_from_signal();
         pub(super) fn host_to_target_signal();
         pub(super) fn target_to_host_signal();
         pub(super) fn atl_trap_enter();
@@ -263,6 +268,7 @@ fn linked(name: &[u8]) -> Option<*mut c_void> {
         b"cpu_restore_state" => s::cpu_restore_state as *const (),
         b"adjust_signal_pc" => s::adjust_signal_pc as *const (),
         b"tcg_split_refused" => s::tcg_split_refused as *const (),
+        b"atl_pinned_from_signal" => s::atl_pinned_from_signal as *const (),
         b"host_to_target_signal" => s::host_to_target_signal as *const (),
         b"target_to_host_signal" => s::target_to_host_signal as *const (),
         b"atl_trap_enter" => s::atl_trap_enter as *const (),
@@ -544,6 +550,7 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
     let cpu_restore_state = sym(handle, c"cpu_restore_state")?;
     let adjust_signal_pc = sym(handle, c"adjust_signal_pc")?;
     let split_refused = sym(handle, c"tcg_split_refused")?;
+    let pinned_from_signal = sym(handle, c"atl_pinned_from_signal")?;
     let host_to_target_signal = sym(handle, c"host_to_target_signal")?;
     let target_to_host_signal = sym(handle, c"target_to_host_signal")?;
     let trap_enter = sym(handle, c"atl_trap_enter")?;
@@ -588,6 +595,10 @@ fn run_main(handle: usize, args: &[CString], on_trap: OnTrap) -> Result<i32, Str
         },
         // SAFETY: `bool tcg_split_refused(CPUState *, sigset_t *, uintptr_t)` (accel/tcg/user-exec.c).
         split_refused: unsafe { std::mem::transmute::<*mut c_void, SplitRefusedFn>(split_refused) },
+        // SAFETY: `void atl_pinned_from_signal(CPUState *, void *)` (linux-user/signal.c).
+        pinned_from_signal: unsafe {
+            std::mem::transmute::<*mut c_void, PinnedFromSignalFn>(pinned_from_signal)
+        },
         // SAFETY: `int host_to_target_signal(int)` (linux-user/signal.c).
         host_to_target_signal: unsafe {
             std::mem::transmute::<*mut c_void, SignalMapFn>(host_to_target_signal)

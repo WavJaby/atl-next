@@ -20,6 +20,7 @@
 //!     Every case but `ret-race`: under two emulators its writer can make 16 rewrites or fewer in its 1.5 s, which the case refuses.
 //! 11. exclusive (testdata/rv-qemu/tcg_exclusive.c under the same `qemu-aarch64`): ldxp/stxp and casp of 16 bytes, for which this host stops all other threads or, with `-atl-cas16-lock`, takes a lock (run both ways; the engine line is required with the flag and refused without it), lose no plain 8- or 4-byte store and no 8-byte atomic into the same 16 bytes, write nothing when the compare fails or the value stays, wait for no thread asleep in a syscall, and drop the stop or the lock when the access faults; on all cores, then with more threads than cores (QEMU patches `16-byte cmpxchg in place, others stopped` and `16-byte cmpxchg under a hashed lock`).
 //! 12. atomics (testdata/qemu/atomics.c, baseline): 4- and 8-byte atomics of several threads, translated inline (QEMU patch `inline 32- and 64-bit cmpxchg and fetch-and-op`); then `a64int` of `test qemu`.
+//! 13. pinned (testdata/rv-qemu/tcg_pinned.c, baseline): a fault sees every general register as the faulting insn does and the handler's changes reach the code, on this host, which keeps some in host registers across blocks (QEMU patch `guest registers in host registers`).
 //!
 //! `--break baseline`: QEMU's default `rv64` replaces the derived baseline; check 1 must turn red (extensions past the row).
 //! Needs: `cargo xtask native --host riscv64 --for rv-qemu`; the `qemu-user` deps row; the host row's sysroot and compilers; the NDK.
@@ -57,7 +58,7 @@ const ATOMIC_INSNS: [&str; 7] = [
     "amoxor.d.aq.rl",
     "amoswap.w.aq.rl",
 ];
-/// Limit of one run of check 11, `timeout` seconds; its two phases take 3 s each.
+/// Limit of one run of check 11 or 13, `timeout` seconds; check 11's two phases take 3 s each, check 13 ends at once.
 const EXCLUSIVE_TIMEOUT_SECS: &str = "60";
 /// What the engine prints when `-atl-cas16-lock` is in effect.
 pub(crate) const CAS16_LOCK_LINE: &str = "atl-engine: cas16 lock";
@@ -234,6 +235,8 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
     let atomics = qemu_gate::build_guest(root, &build, &work, qemu_gate::ATOMICS_SRC, "atomics")?;
     let exclusive = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
         .static_exe(&[&fx.join("tcg_exclusive.c")], &work.join("tcg_exclusive"))?;
+    let pinned = NdkTarget::new(root, &ndk, GUEST, qemu::GUEST_API)?
+        .static_exe(&[&fx.join("tcg_pinned.c")], &work.join("tcg_pinned"))?;
     let slow_unaligned = work.join("slow_unaligned.so");
     tc.compile_c(
         &fx.join("slow_unaligned.c"),
@@ -303,6 +306,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             if model.baseline {
                 check("tbinval", run.tbinval(model, &engine, &tbinval)?);
                 check("atomics", run.atomics(model, &engine, &atomics, &work)?);
+                check("pinned", run.pinned(model, &engine, &pinned)?);
                 let guest = || {
                     let mut cmd = run.command(model, None);
                     cmd.arg(&engine);
@@ -800,6 +804,26 @@ impl Runner {
             }
         }
         Ok(Ok(details.join("; ")))
+    }
+
+    /// Check 13: the fixture judges itself. A register lost at a fault can also loop there: `timeout`.
+    fn pinned(&self, model: &Model, engine: &Path, guest: &Path) -> Result<Result<String, String>> {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["-s", "KILL", EXCLUSIVE_TIMEOUT_SECS]);
+        let inner = self.command(model, None);
+        cmd.arg(inner.get_program()).args(inner.get_args());
+        cmd.arg(engine).arg(guest);
+        let output = self.output(cmd, "the pinned check")?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(if output.status.success() && text == "tcg_pinned ok\n" {
+            Ok("x0-x30, sp at a store, load and fetch fault".to_owned())
+        } else {
+            Err(format!(
+                "{}: {}",
+                output.status,
+                text.lines().next().unwrap_or("no output")
+            ))
+        })
     }
 
     fn guest_cpu(&self, model: &Model, g: &GuestCpu) -> Result<Result<String, String>> {
