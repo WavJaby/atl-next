@@ -1880,7 +1880,7 @@ public class ParcelTruth {
         return p;
     }
 
-    /// A NotificationChannel with every parcelled field off its default except the VibrationEffect (no codec; enableVibration leaves it null): sound + tagged attributes, a conversation, the hidden flags.
+    /// A NotificationChannel with every parcelled field off its default except the VibrationEffect (enableVibration leaves it null; patternChannel has one): sound + tagged attributes, a conversation, the hidden flags.
     static NotificationChannel notificationChannel(String id) {
         NotificationChannel c = new NotificationChannel(id, "Channel " + id, NotificationManager.IMPORTANCE_HIGH);
         c.setDescription("about " + id);
@@ -1968,18 +1968,13 @@ public class ParcelTruth {
         return g;
     }
 
-    /// A channel whose vibration pattern is set but whose VibrationEffect is null: setVibrationPattern would also build the effect (the effect API flag), so the field is set directly.
+    /// A channel with a vibration pattern and the Composed VibrationEffect setVibrationPattern makes of it.
     static NotificationChannel patternChannel() {
         NotificationChannel c = new NotificationChannel("pattern", "Pattern", NotificationManager.IMPORTANCE_DEFAULT);
         // the default sound is a HierarchicalUri (Settings.System.DEFAULT_NOTIFICATION_URI), which NotificationChannel(Parcel) re-parses into a StringUri (:378): a channel read back writes type 1, so start from one
         c.setSound(Uri.parse(c.getSound().toString()), c.getAudioAttributes());
-        try {
-            Field f = NotificationChannel.class.getDeclaredField("mVibrationPattern");
-            f.setAccessible(true);
-            f.set(c, new long[] {0, 100, 50, 200});
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
-        }
+        // builds the VibrationEffect too (the effect API flag)
+        c.setVibrationPattern(new long[] {0, 100, 50, 200});
         return c;
     }
 

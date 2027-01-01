@@ -27,7 +27,7 @@ const COUNT_LIMIT: usize = 5000;
 /// PreferencesHelper.NOTIFICATION_CHANNEL_GROUP_COUNT_LIMIT (:140).
 const GROUP_COUNT_LIMIT: usize = 6000;
 
-/// Why a channel was not created: the exception AOSP throws, with its message.
+/// Why a channel was not created: the exception AOSP throws, with its message; where AOSP gives none, one naming the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelError {
     /// Objects.requireNonNull(channel.getId())
@@ -50,36 +50,40 @@ impl ChannelError {
     /// The Java exception: NullPointerException, IllegalArgumentException or IllegalStateException, with AOSP's message (none where Preconditions gives none).
     pub fn status(self) -> Status {
         let (code, msg) = match self {
-            ChannelError::NoId => (ExceptionCode::NULL_POINTER, None),
-            ChannelError::NoName => (ExceptionCode::ILLEGAL_ARGUMENT, None),
-            ChannelError::Importance => (
+            ChannelError::NoId => (ExceptionCode::NULL_POINTER, "channel.getId() is null"),
+            ChannelError::NoName => (
                 ExceptionCode::ILLEGAL_ARGUMENT,
-                Some("Invalid importance level"),
+                "channel.getName() can't be empty",
             ),
+            ChannelError::Importance => {
+                (ExceptionCode::ILLEGAL_ARGUMENT, "Invalid importance level")
+            }
             ChannelError::UnknownGroup => (
                 ExceptionCode::ILLEGAL_ARGUMENT,
-                Some("NotificationChannelGroup doesn't exist"),
+                "NotificationChannelGroup doesn't exist",
             ),
-            ChannelError::NoGroupId => (ExceptionCode::NULL_POINTER, None),
+            ChannelError::NoGroupId => (ExceptionCode::NULL_POINTER, "group.getId() is null"),
             ChannelError::NoGroupName => (
                 ExceptionCode::ILLEGAL_ARGUMENT,
-                Some("group.getName() can't be empty"),
+                "group.getName() can't be empty",
             ),
             ChannelError::GroupLimit => (
                 ExceptionCode::ILLEGAL_STATE,
-                Some("Limit exceed; cannot create more groups"),
+                "Limit exceed; cannot create more groups",
             ),
-            ChannelError::ReservedId => (ExceptionCode::ILLEGAL_ARGUMENT, Some("Reserved id")),
+            ChannelError::ReservedId => (ExceptionCode::ILLEGAL_ARGUMENT, "Reserved id"),
             ChannelError::NoParent => (
                 ExceptionCode::ILLEGAL_ARGUMENT,
-                Some("Tried to create a conversation channel without a preexisting parent"),
+                "Tried to create a conversation channel without a preexisting parent",
             ),
             ChannelError::Limit => (
                 ExceptionCode::ILLEGAL_STATE,
-                Some("Limit exceed; cannot create more channels"),
+                "Limit exceed; cannot create more channels",
             ),
         };
-        Status::new_exception_str(code, msg)
+        // each refusal is one atld line / count, so a log says which field
+        atl_diag::refused("INotificationManager", msg);
+        Status::new_exception_str(code, Some(msg))
     }
 }
 
@@ -371,6 +375,19 @@ mod tests {
             id: Some(id.to_owned()),
             name: Some(format!("group {id}")),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_refusal_names_its_field() {
+        for (error, field) in [
+            (ChannelError::NoId, "channel.getId()"),
+            (ChannelError::NoName, "channel.getName()"),
+            (ChannelError::NoGroupId, "group.getId()"),
+        ] {
+            let status = error.status();
+            let message = status.get_description();
+            assert!(message.contains(field), "{error:?}: {message}");
         }
     }
 
