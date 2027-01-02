@@ -343,16 +343,13 @@ impl Packages {
         !billing_off && self.enabled(c, flags)
     }
 
-    /// A stored component cut to the caller's `flags` (PackageInfoUtils.generate*Info): meta-data only with GET_META_DATA (the component's and its ApplicationInfo's); false = filtered out, a
+    /// A stored component cut to the caller's `flags` (PackageInfoUtils.generate*Info): the component's meta-data only with GET_META_DATA (its ApplicationInfo is the caller's to set: crate::package::Answer); false = filtered out, a
     /// component [`Packages::enabled`] rejects for `flags` (PackageStateUtils.isEnabledAndMatches).
     pub fn answer(&self, c: &mut ComponentInfo, flags: i64) -> bool {
         if !self.enabled(c, flags) {
             return false;
         }
-        if flags & GET_META_DATA == 0 {
-            c.item.meta_data = None;
-            c.application_info.item.meta_data = None;
-        }
+        trim(c, flags);
         true
     }
 
@@ -1300,6 +1297,13 @@ fn drop_states(states: &mut BTreeMap<u32, BTreeMap<String, PermissionState>>, na
     }
 }
 
+/// The component's own cut to `flags`: meta-data only with GET_META_DATA.
+pub(crate) fn trim(c: &mut ComponentInfo, flags: i64) {
+    if flags & GET_META_DATA == 0 {
+        c.item.meta_data = None;
+    }
+}
+
 /// ActivityInfo.CONFIG_SCREEN_SIZE, CONFIG_SMALLEST_SCREEN_SIZE (ActivityInfo.java) and Build.VERSION_CODES.HONEYCOMB_MR2.
 const CONFIG_SCREEN_SIZE: u32 = 0x400;
 const CONFIG_SMALLEST_SCREEN_SIZE: u32 = 0x800;
@@ -1378,7 +1382,7 @@ fn has(i: &ParsedIntentInfo, action: &str, category: &str) -> bool {
 }
 
 /// PMS's per-install fields (ScanPackageUtils / PackageInfoUtils.generateApplicationInfo for a non-system app on user 0): code and data paths, uid, native-library dirs; set on the package's
-/// ApplicationInfo and on every component's copy (generate shares one object, PackageInfoCommonUtils.generate:235; the decode gives each component its own).
+/// ApplicationInfo, which every component then shares (PackageInfoCommonUtils.generate:235; the decode gives each component its own copy).
 pub struct InstallFields<'a> {
     pub uid: u32,
     /// `/data/app/<package>`
@@ -1400,35 +1404,36 @@ pub struct InstallFields<'a> {
 
 impl InstallFields<'_> {
     pub fn apply(&self, info: &mut PackageInfo) {
-        let set = |a: &mut ApplicationInfo| self.set(a);
         if let Some(a) = info.application_info.as_mut() {
-            set(a);
+            self.set(a);
         }
-        let comps = info
-            .activities
-            .iter_mut()
-            .chain(info.receivers.iter_mut())
-            .flatten()
-            .flatten()
-            .map(|a| &mut a.component)
-            .chain(
-                info.services
-                    .iter_mut()
-                    .flatten()
-                    .flatten()
-                    .map(|s| &mut s.component),
-            )
-            .chain(
-                info.providers
-                    .iter_mut()
-                    .flatten()
-                    .flatten()
-                    .map(|p| &mut p.component),
-            );
-        for c in comps {
-            set(&mut c.application_info);
+        let app = Arc::new(info.application_info.clone().unwrap_or_default());
+        if info.application_info.is_some() {
+            let components = info
+                .activities
+                .iter_mut()
+                .chain(info.receivers.iter_mut())
+                .flatten()
+                .flatten()
+                .map(|a| &mut a.component)
+                .chain(
+                    info.services
+                        .iter_mut()
+                        .flatten()
+                        .flatten()
+                        .map(|s| &mut s.component),
+                )
+                .chain(
+                    info.providers
+                        .iter_mut()
+                        .flatten()
+                        .flatten()
+                        .map(|p| &mut p.component),
+                );
+            for c in components {
+                c.application_info = Arc::clone(&app);
+            }
         }
-        let app = info.application_info.clone().unwrap_or_default();
         for i in info.instrumentation.iter_mut().flatten().flatten() {
             // PackageInfoUtils.generateInstrumentationInfo copies these from the package
             i.source_dir = app.source_dir.clone();
@@ -1469,6 +1474,10 @@ impl InstallFields<'_> {
         }
         a.flags |= self.flags;
         a.private_flags |= self.private_flags;
+        // ScanPackageUtils.java:936-945: a non-system package is never persistent, whatever its manifest says
+        if self.flags & FLAG_SYSTEM == 0 {
+            a.flags &= !FLAG_PERSISTENT;
+        }
         // PackageAbiHelperImpl.deriveNativeLibraryPaths for a non-system app: root `<code>/lib`, dir `<root>/<isa>`, set with or without native code (LoadedApk.makePaths needs a non-null dir); the secondary dir `<root>/<secondary isa>` with a secondary ABI
         let root = format!(
             "{}/{}",
@@ -1507,7 +1516,7 @@ pub mod fixture {
                 package_name: Some(package.to_owned()),
                 ..Default::default()
             },
-            application_info: app(package),
+            application_info: Arc::new(app(package)),
             process_name: Some(package.to_owned()),
             enabled: true,
             ..Default::default()
@@ -2675,7 +2684,7 @@ mod tests {
         assert!(packages.answer(&mut c.clone(), MATCH_DISABLED_COMPONENTS));
         // a disabled `<application>` disables its components whatever their state
         state.set_component(package, class, COMPONENT_ENABLED_STATE_ENABLED);
-        c.application_info.enabled = false;
+        Arc::make_mut(&mut c.application_info).enabled = false;
         assert!(!packages.answer(&mut c, 0));
     }
 
@@ -2686,8 +2695,9 @@ mod tests {
         r.info.application_info.as_mut().expect("app").split_names =
             Some(vec![Some("config.x86_64".into())]);
         let mut act = activity("a", "a.Main");
-        act.component.application_info.split_names = Some(vec![Some("config.x86_64".into())]);
-        r.info.activities = Some(vec![Some(act)]);
+        Arc::make_mut(&mut act.component.application_info).split_names =
+            Some(vec![Some("config.x86_64".into())]);
+        r.info.activities = Some(vec![Some(act), Some(activity("a", "a.Other"))]);
         InstallFields {
             uid: 10_005,
             code_dir: "/code/a",
@@ -2700,9 +2710,15 @@ mod tests {
             private_flags: 0,
         }
         .apply(&mut r.info);
+        // the stored components hold one ApplicationInfo between them
+        let stored: Vec<_> = r
+            .activities()
+            .map(|a| &a.component.application_info)
+            .collect();
+        assert!(Arc::ptr_eq(stored[0], stored[1]));
         for a in [
             r.app(),
-            &r.activity("a.Main")
+            &*r.activity("a.Main")
                 .expect("activity")
                 .component
                 .application_info,
@@ -2738,7 +2754,7 @@ mod tests {
         fields(Some("arm")).apply(&mut r.info);
         for a in [
             r.app(),
-            &r.activity("a.Main")
+            &*r.activity("a.Main")
                 .expect("activity")
                 .component
                 .application_info,
@@ -2802,7 +2818,7 @@ mod tests {
         r.info.application_info.as_mut().expect("app").source_dir = parsed.clone();
         r.info.application_info.as_mut().expect("app").flags = 1 << 2;
         let mut act = activity("a", "a.Main");
-        act.component.application_info.source_dir = parsed.clone();
+        Arc::make_mut(&mut act.component.application_info).source_dir = parsed.clone();
         r.info.activities = Some(vec![Some(act)]);
         InstallFields {
             uid: 10_001,
@@ -2818,7 +2834,7 @@ mod tests {
         .apply(&mut r.info);
         for a in [
             r.app(),
-            &r.activity("a.Main")
+            &*r.activity("a.Main")
                 .expect("activity")
                 .component
                 .application_info,

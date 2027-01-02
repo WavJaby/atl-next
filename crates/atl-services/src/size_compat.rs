@@ -73,6 +73,7 @@ mod tests {
     use atl_parcelables::codecs::android::content::pm::PackageManager_Property::PackageManager_Property;
 
     use super::*;
+    use std::sync::Arc;
 
     /// A game at targetSdk 36 with an unset resize mode (RESIZEABLE_VIA_SDK_VERSION).
     fn game(orientation: i32, resize_mode: i32, config_changes: i32) -> ActivityInfo {
@@ -80,8 +81,8 @@ mod tests {
         a.screen_orientation = orientation;
         a.resize_mode = resize_mode;
         a.config_changes = config_changes;
-        a.component.application_info.category = CATEGORY_GAME;
-        a.component.application_info.target_sdk_version = BAKLAVA;
+        Arc::make_mut(&mut a.component.application_info).category = CATEGORY_GAME;
+        Arc::make_mut(&mut a.component.application_info).target_sdk_version = BAKLAVA;
         a
     }
 
@@ -100,7 +101,7 @@ mod tests {
         assert!(!keeps_size(&game(12, 1, 0xd80), &[], true));
         // only a game is adapted
         let mut app = game(12, 1, 0x480);
-        app.component.application_info.category = -1;
+        Arc::make_mut(&mut app.component.application_info).category = -1;
         assert!(!keeps_size(&app, &[], true));
     }
 
@@ -117,7 +118,7 @@ mod tests {
         assert!(!keeps_size(&pip, &[], false));
         // targetSdk 36 and not a game: universally resizeable, unless the property restricts it
         let mut app = game(1, 0, 0);
-        app.component.application_info.category = -1;
+        Arc::make_mut(&mut app.component.application_info).category = -1;
         assert!(!keeps_size(&app, &[], true));
         let restricted = Declared {
             location: 0,
@@ -130,7 +131,7 @@ mod tests {
         };
         assert!(keeps_size(&app, &[restricted], true));
         // below 36, a fixed aspect alone restricts too
-        app.component.application_info.target_sdk_version = 35;
+        Arc::make_mut(&mut app.component.application_info).target_sdk_version = 35;
         app.screen_orientation = -1;
         assert!(!keeps_size(&app, &[], true));
         app.max_aspect_ratio = 1.86;

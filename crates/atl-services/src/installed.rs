@@ -872,7 +872,7 @@ mod tests {
     fn package_bytes() -> Vec<u8> {
         let mut activity = atl_parcelables::android::content::pm::ActivityInfo::default();
         activity.component.item.name = Some("com.example.app.Main".into());
-        activity.component.application_info = app();
+        activity.component.application_info = Arc::new(app());
         let info = PackageInfo {
             package_name: Some("com.example.app".into()),
             application_info: Some(app()),
@@ -1460,7 +1460,7 @@ mod tests {
             activity.component.item.name = Some("com.example.app.Main".into());
             let mut other = app();
             other.target_sdk_version = 34;
-            activity.component.application_info = other;
+            activity.component.application_info = Arc::new(other);
             let info = PackageInfo {
                 package_name: Some("com.example.app".into()),
                 application_info: Some(app()),

@@ -2,6 +2,8 @@
 //! Parcel layouts the codecs share or embed without being AIDL parcelables themselves (base classes, values written in place), each from its AOSP writeToParcel / reader.
 //! Paths in docs are below frameworks/base/core/java unless stated.
 
+use std::sync::Arc;
+
 use binder::{ParcelFileDescriptor, SpIBinder};
 
 use crate::codecs::android::content::Intent::Intent;
@@ -811,11 +813,12 @@ impl Part for PackageItemInfo {
     }
 }
 
-/// android.content.pm.ComponentInfo (content/pm/ComponentInfo.java writeToParcel / ComponentInfo(Parcel)): PackageItemInfo, then the ApplicationInfo in place.
+/// android.content.pm.ComponentInfo (content/pm/ComponentInfo.java writeToParcel / ComponentInfo(Parcel)): PackageItemInfo, then the ApplicationInfo in place. The ApplicationInfo is shared, as AOSP's components hold one reference to it
+/// (PackageInfoCommonUtils.generate): a change goes through `Arc::make_mut` or wraps a finished one.
 #[derive(Debug, Clone, Default)]
 pub struct ComponentInfo {
     pub item: PackageItemInfo,
-    pub application_info: ApplicationInfo,
+    pub application_info: Arc<ApplicationInfo>,
     pub process_name: Option<String>,
     pub split_name: Option<String>,
     pub attribution_tags: Option<Vec<Option<String>>>,
@@ -839,7 +842,7 @@ impl Part for ComponentInfo {
     fn read(p: &In<'_>) -> Result<Self> {
         Ok(ComponentInfo {
             item: PackageItemInfo::read(p)?,
-            application_info: ApplicationInfo::read(p)?,
+            application_info: Arc::new(ApplicationInfo::read(p)?),
             process_name: r_str8(p)?,
             split_name: r_str8(p)?,
             attribution_tags: r_str8_array(p)?,

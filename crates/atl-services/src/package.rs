@@ -7,6 +7,7 @@
 //! Every answer is a clone of the installer's PackageInfo (crate::packages) cut to the caller's flags: GET_META_DATA, MATCH_DISABLED_COMPONENTS, and getPackageInfo's GET_<component> / GET_PERMISSIONS.
 //! One user (0): a userId other than 0 is a user that does not exist. `sharedLibraryFiles` is always filled (ActivityManagerService's STOCK_PM_FLAGS asks for it on every app path).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::io::Write;
@@ -138,12 +139,52 @@ fn library_info(l: &LibraryNode) -> SharedLibraryInfo {
     }
 }
 
-/// A stored component answered for `flags`: [`Packages::answer`]'s filter, then its ApplicationInfo as getApplicationInfo builds it for the same flags (generate*Info takes the one
-/// generateApplicationInfo built); None when filtered out.
-fn cut(p: &PackageRecord, packages: &Packages, c: &mut ComponentInfo, flags: i64) -> Option<()> {
-    packages.answer(c, flags).then_some(())?;
-    c.application_info = application_info(p, packages, flags);
-    Some(())
+/// One answer over `p` for `flags`: its components share one ApplicationInfo (generate*Info takes the one generateApplicationInfo built, as getApplicationInfo builds it for the same flags),
+/// built when the first component asks.
+pub(crate) struct Answer<'a> {
+    p: &'a PackageRecord,
+    packages: &'a Packages,
+    flags: i64,
+    app: OnceCell<Arc<ApplicationInfo>>,
+}
+
+impl<'a> Answer<'a> {
+    pub(crate) fn new(p: &'a PackageRecord, packages: &'a Packages, flags: i64) -> Self {
+        Answer {
+            p,
+            packages,
+            flags,
+            app: OnceCell::new(),
+        }
+    }
+
+    fn app(&self) -> Arc<ApplicationInfo> {
+        Arc::clone(
+            self.app
+                .get_or_init(|| Arc::new(application_info(self.p, self.packages, self.flags))),
+        )
+    }
+
+    /// The answer's own ApplicationInfo (PackageInfo.applicationInfo): the components' one where a component took it.
+    fn into_app(self) -> ApplicationInfo {
+        match self.app.into_inner() {
+            Some(a) => Arc::unwrap_or_clone(a),
+            None => application_info(self.p, self.packages, self.flags),
+        }
+    }
+
+    /// `c`, a clone of a stored component that [`Packages::enabled`] kept, cut to the flags.
+    fn fill(&self, c: &mut ComponentInfo) {
+        crate::packages::trim(c, self.flags);
+        c.application_info = self.app();
+    }
+
+    /// [`Packages::answer`] and the ApplicationInfo; None when filtered out.
+    fn cut(&self, c: &mut ComponentInfo) -> Option<()> {
+        self.packages.answer(c, self.flags).then_some(())?;
+        c.application_info = self.app();
+        Some(())
+    }
 }
 
 /// PackageInfoUtils.generateActivityInfo of `activity` for `flags`. The launch (LaunchActivityItem.info, STOCK_PM_FLAGS) answers with the component whether or not it is enabled: the start
@@ -155,12 +196,8 @@ pub fn activity_info(
     flags: i64,
 ) -> ActivityInfo {
     let mut a = activity.clone();
-    let matched = cut(
-        p,
-        packages,
-        &mut a.component,
-        flags | crate::packages::MATCH_DISABLED_COMPONENTS,
-    );
+    let flags = flags | crate::packages::MATCH_DISABLED_COMPONENTS;
+    let matched = Answer::new(p, packages, flags).cut(&mut a.component);
     debug_assert!(matched.is_some());
     a
 }
@@ -173,12 +210,8 @@ pub fn service_info(
     flags: i64,
 ) -> ServiceInfo {
     let mut s = service.clone();
-    let matched = cut(
-        p,
-        packages,
-        &mut s.component,
-        flags | crate::packages::MATCH_DISABLED_COMPONENTS,
-    );
+    let flags = flags | crate::packages::MATCH_DISABLED_COMPONENTS;
+    let matched = Answer::new(p, packages, flags).cut(&mut s.component);
     debug_assert!(matched.is_some());
     s
 }
@@ -191,12 +224,13 @@ pub fn process_providers(
     process: &str,
     flags: i64,
 ) -> Vec<ProviderInfo> {
+    let answer = Answer::new(p, packages, flags);
     let mut list: Vec<ProviderInfo> = p
         .providers()
         .filter(|d| d.authority.is_some() && d.component.process_name.as_deref() == Some(process))
         .filter_map(|d| {
             let mut d = d.clone();
-            cut(p, packages, &mut d.component, flags).map(|()| d)
+            answer.cut(&mut d.component).map(|()| d)
         })
         .collect();
     list.sort_by_key(|d| std::cmp::Reverse(d.init_order));
@@ -293,28 +327,24 @@ impl Component {
         }
     }
 
-    /// get{Activity,Service}Info of `class` in `p` for `flags`, ApplicationInfo filled; None when undeclared or filtered out.
-    fn info(
-        self,
-        caller: u32,
-        p: &PackageRecord,
-        packages: &Packages,
-        class: &str,
-        flags: i64,
-    ) -> Option<Resolved> {
+    /// get{Activity,Service}Info of `class` in the answer's package, ApplicationInfo filled; None when undeclared or filtered out.
+    fn info(self, caller: u32, answer: &Answer<'_>, class: &str) -> Option<Resolved> {
+        let Answer {
+            p, packages, flags, ..
+        } = *answer;
         match self {
-            Component::Activity => {
-                find_activity_info(p, packages, class, flags).map(Resolved::Activity)
-            }
+            Component::Activity => find_activity_info(answer, class).map(Resolved::Activity),
             Component::Receiver => {
-                let decl = p
+                let mut a = p
                     .receiver(class)
-                    .filter(|d| packages.enabled(&d.component, flags))?;
-                Some(Resolved::Activity(activity_info(p, packages, decl, flags)))
+                    .filter(|d| packages.enabled(&d.component, flags))?
+                    .clone();
+                answer.fill(&mut a.component);
+                Some(Resolved::Activity(a))
             }
             Component::Service => {
                 let mut s = packages.service_info(caller, p, class, flags)?;
-                s.component.application_info = application_info(p, packages, flags);
+                s.component.application_info = answer.app();
                 Some(Resolved::Service(s))
             }
         }
@@ -342,7 +372,7 @@ pub(crate) fn query_intent(
     if let Some(c) = &intent.component {
         return packages
             .visible(caller, &c.package)
-            .and_then(|p| kind.info(caller, p, packages, &c.class, flags))
+            .and_then(|p| kind.info(caller, &Answer::new(p, packages, flags), &c.class))
             .map(|info| {
                 (
                     false,
@@ -364,6 +394,7 @@ pub(crate) fn query_intent(
         {
             continue;
         }
+        let answer = Answer::new(p, packages, flags);
         for class in kind.classes(p) {
             for ii in p.intents(kind.kind(), class) {
                 let Some(f) = &ii.intent_filter else { continue };
@@ -380,7 +411,7 @@ pub(crate) fn query_intent(
                 let Some(m) = broadcast::match_value(&filter_of(f), &key) else {
                     continue;
                 };
-                let Some(info) = kind.info(caller, p, packages, class, flags) else {
+                let Some(info) = kind.info(caller, &answer, class) else {
                     continue;
                 };
                 let app_flags = match &info {
@@ -469,23 +500,19 @@ pub(crate) fn resolve_activity_among(
     (!query.is_empty()).then(|| query.swap_remove(0).1)
 }
 
-/// getActivityInfo after the visibility check: `class` of `p` for `flags`; None for a class `p` does not declare or a disabled one without MATCH_DISABLED_COMPONENTS.
-fn find_activity_info(
-    p: &PackageRecord,
-    packages: &Packages,
-    class: &str,
-    flags: i64,
-) -> Option<ActivityInfo> {
-    let mut a = p.activity(class)?.clone();
-    cut(p, packages, &mut a.component, flags)?;
+/// getActivityInfo after the visibility check: `class` of the answer's package; None for a class it does not declare or a disabled one without MATCH_DISABLED_COMPONENTS.
+fn find_activity_info(answer: &Answer<'_>, class: &str) -> Option<ActivityInfo> {
+    let mut a = answer.p.activity(class)?.clone();
+    answer.cut(&mut a.component)?;
     Some(a)
 }
 
-/// The stored list of a PackageInfo field, each entry answered for `flags`, when `flags` asks for it (PackageInfoCommonUtils.generate: a list only under its GET_* flag, null when empty).
+/// The stored list of a PackageInfo field (PackageInfoCommonUtils.generate: a list only under its GET_* flag, null when empty): each entry `keep` admits is cloned, then `answer`ed.
 fn listed<T: Clone>(
     asked: bool,
     list: &Option<Vec<Option<T>>>,
-    mut keep: impl FnMut(&mut T) -> bool,
+    keep: impl Fn(&T) -> bool,
+    mut answer: impl FnMut(&mut T),
 ) -> Option<Vec<Option<T>>> {
     if !asked {
         return None;
@@ -494,9 +521,11 @@ fn listed<T: Clone>(
         .iter()
         .flatten()
         .flatten()
-        .filter_map(|c| {
+        .filter(|c| keep(c))
+        .map(|c| {
             let mut c = c.clone();
-            keep(&mut c).then_some(Some(c))
+            answer(&mut c);
+            Some(c)
         })
         .collect();
     (!out.is_empty()).then_some(out)
@@ -728,50 +757,89 @@ impl PackageManager {
         p: &PackageRecord,
         flags: i64,
     ) -> PackageInfo {
-        let c = |c: &mut ComponentInfo| cut(p, packages, c, flags).is_some();
+        let answer = Answer::new(p, packages, flags);
+        let enabled = |c: &ComponentInfo| packages.enabled(c, flags);
         let info = &p.info;
+        let asked = |flag: i64| flags & flag != 0;
+        let activities = listed(
+            asked(GET_ACTIVITIES),
+            &info.activities,
+            |a| enabled(&a.component),
+            |a| answer.fill(&mut a.component),
+        );
+        let receivers = listed(
+            asked(GET_RECEIVERS),
+            &info.receivers,
+            |a| enabled(&a.component),
+            |a| answer.fill(&mut a.component),
+        );
+        let services = listed(
+            asked(GET_SERVICES),
+            &info.services,
+            |s| packages.service_enabled(caller, p, &s.component, flags),
+            |s| answer.fill(&mut s.component),
+        );
+        let providers = listed(
+            asked(GET_PROVIDERS),
+            &info.providers,
+            |d| enabled(&d.component),
+            |d| answer.fill(&mut d.component),
+        );
+        // every field named: a struct update would copy the stored lists only to drop what the flags did not ask for
         PackageInfo {
-            application_info: Some(application_info(p, packages, flags)),
-            activities: listed(flags & GET_ACTIVITIES != 0, &info.activities, |a| {
-                c(&mut a.component)
-            }),
-            receivers: listed(flags & GET_RECEIVERS != 0, &info.receivers, |a| {
-                c(&mut a.component)
-            }),
-            services: listed(flags & GET_SERVICES != 0, &info.services, |s| {
-                packages.service_enabled(caller, p, &s.component, flags) && c(&mut s.component)
-            }),
-            providers: listed(flags & GET_PROVIDERS != 0, &info.providers, |d| {
-                c(&mut d.component)
-            }),
+            package_name: info.package_name.clone(),
+            split_names: info.split_names.clone(),
+            version_code: info.version_code,
+            version_code_major: info.version_code_major,
+            version_name: info.version_name.clone(),
+            base_revision_code: info.base_revision_code,
+            split_revision_codes: info.split_revision_codes.clone(),
+            shared_user_id: info.shared_user_id.clone(),
+            shared_user_label: info.shared_user_label,
+            application_info: Some(answer.into_app()),
+            first_install_time: info.first_install_time,
+            last_update_time: info.last_update_time,
+            gids: info.gids.clone(),
+            activities,
+            receivers,
+            services,
+            providers,
             instrumentation: listed(
-                flags & GET_INSTRUMENTATION != 0,
+                asked(GET_INSTRUMENTATION),
                 &info.instrumentation,
                 |_| true,
+                |_| {},
             ),
-            permissions: listed(flags & GET_PERMISSIONS != 0, &info.permissions, |_| true),
-            requested_permissions: if flags & GET_PERMISSIONS != 0 {
-                info.requested_permissions.clone()
-            } else {
-                None
-            },
-            requested_permissions_flags: if flags & GET_PERMISSIONS != 0 {
-                self.requested_flags(p)
-            } else {
-                None
-            },
+            permissions: listed(asked(GET_PERMISSIONS), &info.permissions, |_| true, |_| {}),
+            requested_permissions: asked(GET_PERMISSIONS)
+                .then(|| info.requested_permissions.clone())
+                .flatten(),
+            requested_permissions_flags: asked(GET_PERMISSIONS)
+                .then(|| self.requested_flags(p))
+                .flatten(),
             // the installer's generate asked for both signer forms (PackageInfoCommonUtils.generate:196-219 decides their content); each is kept only under its own flag
-            signatures: if flags & GET_SIGNATURES != 0 {
-                info.signatures.clone()
-            } else {
-                None
-            },
-            signing_info: if flags & GET_SIGNING_CERTIFICATES != 0 {
-                info.signing_info.clone()
-            } else {
-                None
-            },
-            ..info.clone()
+            signatures: asked(GET_SIGNATURES)
+                .then(|| info.signatures.clone())
+                .flatten(),
+            install_location: info.install_location,
+            is_stub: info.is_stub,
+            core_app: info.core_app,
+            required_for_all_users: info.required_for_all_users,
+            restricted_account_type: info.restricted_account_type.clone(),
+            required_account_type: info.required_account_type.clone(),
+            overlay_target: info.overlay_target.clone(),
+            overlay_category: info.overlay_category.clone(),
+            overlay_priority: info.overlay_priority,
+            overlay_is_static: info.overlay_is_static,
+            compile_sdk_version: info.compile_sdk_version,
+            compile_sdk_version_codename: info.compile_sdk_version_codename.clone(),
+            signing_info: asked(GET_SIGNING_CERTIFICATES)
+                .then(|| info.signing_info.clone())
+                .flatten(),
+            is_apex: info.is_apex,
+            is_active_apex: info.is_active_apex,
+            archive_time_millis: info.archive_time_millis,
+            apex_package_name: info.apex_package_name.clone(),
         }
     }
 }
@@ -854,7 +922,7 @@ impl IPackageManager for PackageManager {
             Some(&c.package),
             user,
         )
-        .and_then(|p| find_activity_info(p, &packages, &c.class, flags)))
+        .and_then(|p| find_activity_info(&Answer::new(p, &packages, flags), &c.class)))
     }
 
     /// IPackageManagerBase.getPackageInstaller:599: mInstallerService, for every caller (instant apps aside, which do not exist here).
@@ -884,7 +952,7 @@ impl IPackageManager for PackageManager {
         )
         .and_then(|p| {
             let mut r = p.receiver(&c.class)?.clone();
-            cut(p, &packages, &mut r.component, flags)?;
+            Answer::new(p, &packages, flags).cut(&mut r.component)?;
             Some(r)
         }))
     }
@@ -905,7 +973,7 @@ impl IPackageManager for PackageManager {
         Ok(
             visible(&packages, caller, Some(&c.package), user).and_then(|p| {
                 let mut s = packages.service_info(caller, p, &c.class, flags)?;
-                s.component.application_info = application_info(p, &packages, flags);
+                s.component.application_info = Arc::new(application_info(p, &packages, flags));
                 Some(s)
             }),
         )
@@ -930,7 +998,7 @@ impl IPackageManager for PackageManager {
         )
         .and_then(|p| {
             let mut d = p.provider(&c.class)?.clone();
-            cut(p, &packages, &mut d.component, flags)?;
+            Answer::new(p, &packages, flags).cut(&mut d.component)?;
             Some(d)
         }))
     }
@@ -949,6 +1017,7 @@ impl IPackageManager for PackageManager {
         let caller = ThreadState::get_calling_uid();
         Ok(packages.all().iter().find_map(|record| {
             let p = visible(&packages, caller, Some(record.name()), user)?;
+            let answer = Answer::new(p, &packages, flags);
             p.providers()
                 .filter(|d| {
                     d.authority
@@ -957,7 +1026,7 @@ impl IPackageManager for PackageManager {
                 })
                 .find_map(|d| {
                     let mut d = d.clone();
-                    cut(p, &packages, &mut d.component, flags).map(|()| d)
+                    answer.cut(&mut d.component).map(|()| d)
                 })
         }))
     }
@@ -2461,7 +2530,7 @@ mod tests {
     fn get_activity_info_follows_the_flags() {
         let packages = packages();
         let p = packages.by_name("a").expect("a");
-        let get = |class: &str, flags| find_activity_info(p, &packages, class, flags);
+        let get = |class: &str, flags| find_activity_info(&Answer::new(p, &packages, flags), class);
         let with = get("a.Native", GET_META_DATA).expect("a.Native exists");
         let meta = with.component.item.meta_data.expect("meta-data");
         assert_eq!(
@@ -2477,7 +2546,10 @@ mod tests {
         // break: a component removed from the stored PackageInfo is not found by name
         let mut removed = p.clone();
         removed.info.activities = Some(vec![]);
-        assert!(find_activity_info(&removed, &packages, "a.Native", GET_META_DATA).is_none());
+        assert!(
+            find_activity_info(&Answer::new(&removed, &packages, GET_META_DATA), "a.Native")
+                .is_none()
+        );
     }
 
     /// queryIntentServicesInternal: implicit -> the caller's visible packages' matching `<service>` filters, higher priority first, disabled ones dropped, an invisible package's left out;
@@ -2787,6 +2859,34 @@ mod tests {
             names(GET_ACTIVITIES | MATCH_DISABLED_COMPONENTS),
             ["a.Native", "a.Bare", "a.Off"]
         );
+    }
+
+    /// The components of one answer hold one ApplicationInfo between them (AOSP's one reference); an answer whose flags ask for no components carries no component at all.
+    #[test]
+    fn one_answer_shares_one_application_info() {
+        let table = Arc::new(PackageTable::new(packages()));
+        let packages = table.snapshot();
+        let pm = PackageManager::new(
+            Arc::clone(&table),
+            Arc::new(Permissions::new(&packages)),
+            Features::default(),
+            0,
+        );
+        let p = packages.by_name("a").expect("a");
+        let info = pm.package_info(1000, &packages, p, GET_ACTIVITIES);
+        let apps: Vec<_> = info
+            .activities
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|a| &a.component.application_info)
+            .collect();
+        assert_eq!(apps.len(), 2, "a.Native, a.Bare");
+        assert!(Arc::ptr_eq(apps[0], apps[1]));
+        let bare = pm.package_info(1000, &packages, p, 0);
+        assert!(bare.application_info.is_some());
+        assert!(bare.activities.is_none() && bare.receivers.is_none());
+        assert!(bare.services.is_none() && bare.providers.is_none());
     }
 
     /// PN1 (OD5): the default grant reaches the app's view with no grant call: POST_NOTIFICATIONS is granted from install (GRANTED_BY_DEFAULT, PackageManager.java:5320), so its GRANTED
