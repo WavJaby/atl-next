@@ -118,7 +118,17 @@ uint64_t qg_egl_trap(qg_gpa_fn gpa) {
     return 0;
 }
 
-// The entries BOOT carries (x0 = this table), in tests/qemu_gl.rs `calls` order (0 to 8), then the eglGetProcAddress entries (9 to 15, `egl_checks`, `egl_fallback_checks`, `egl_trap_run`), then `narrow_check` (16).
+// the renderer's name (tests/qemu_gl.rs `name_checks`): through `f`, the guest address of the glGetString row, and through the answer of eglGetProcAddress
+uint64_t qg_get_string(PFNGLGETSTRINGPROC f, uint64_t name) {
+    return (uint64_t)(uintptr_t)f((GLenum)name);
+}
+
+uint64_t qg_egl_get_string(qg_gpa_fn gpa, uint64_t name) {
+    PFNGLGETSTRINGPROC f = (PFNGLGETSTRINGPROC)gpa("glGetString");
+    return f ? (uint64_t)(uintptr_t)f((GLenum)name) : 0;
+}
+
+// The entries BOOT carries (x0 = this table), in tests/qemu_gl.rs `calls` order (0 to 8), then the eglGetProcAddress entries (9 to 15, `egl_checks`, `egl_fallback_checks`, `egl_trap_run`), then `narrow_check` (16), then `name_checks` (17, 18).
 // check w: the five argument registers arrive with other upper bits, as AAPCS64 leaves them above a narrow argument; the host extends each by its prototype
 void qg_narrow(uint64_t addr) {
     ((void (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))addr)(
@@ -126,13 +136,13 @@ void qg_narrow(uint64_t addr) {
         0x555555555555ff80ull);
 }
 
-static void *const qg_table[17] = {
+static void *const qg_table[19] = {
     (void *)qg_clear_color,  (void *)qg_uniform4f,        (void *)qg_depth_rangef,
     (void *)qg_tex_parameterf, (void *)qg_vertex_attrib4f, (void *)qg_tex_image_2d,
     (void *)qg_tex_sub_image_2d, (void *)qg_compressed_tex_image_2d, (void *)qg_path_length,
     (void *)qg_egl_vertex_attrib4f, (void *)qg_egl_tex_image_2d, (void *)qg_egl_finish,
     (void *)qg_egl_unknown, (void *)qg_egl_dedup, (void *)qg_egl_path,
-    (void *)qg_egl_trap, (void *)qg_narrow,
+    (void *)qg_egl_trap, (void *)qg_narrow, (void *)qg_get_string, (void *)qg_egl_get_string,
 };
 
 // BOOT: x0 = the table, x1 = the return stub. The host's answer is this process's exit status; the boot thread never resumes after BOOT.

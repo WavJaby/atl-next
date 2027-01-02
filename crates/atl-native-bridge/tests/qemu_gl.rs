@@ -8,6 +8,7 @@
 //! Output: `qemu-gl: (x) ok` per check, `(x) FAIL <why>` otherwise, exit 0 when all pass.
 #![allow(clippy::print_stdout, reason = "test harness output is its verdict")]
 
+use std::ffi::{CStr, c_char};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -521,6 +522,40 @@ fn egl_fallback_checks(table: u64, gpa: u64) -> bool {
     check('p', verdict)
 }
 
+/// Check q (engine/gl_name.rs): the guest's `glGetString`, by both routes it gets the entry -- the answer of eglGetProcAddress with no row noted (the fallback), the row's address, and eglGetProcAddress of a noted row. With `ATL_GL_NAME=1` the renderer reads `ATL`, else the recorder's name; the vendor stays the recorder's and NULL stays NULL either way. Break `gl_name_host` turns it red.
+fn name_checks(table: u64, gpa: u64) -> Result<(), String> {
+    const NAMES: [(u64, &str); 3] = [
+        (0x1F00, "GL_VENDOR"),
+        (0x1F01, "GL_RENDERER"),
+        (0x1F02, "GL_VERSION"),
+    ];
+    let on = std::env::var_os("ATL_GL_NAME").is_some_and(|v| v == "1");
+    let renderer = if on { "ATL" } else { "Recorder Renderer" };
+    let want = [Some("Recorder Vendor"), Some(renderer), None];
+    let ask = |route: &str, index: usize, first: u64| {
+        for ((name, label), want) in NAMES.into_iter().zip(want) {
+            let at = qemu::call(entry(table, index), &[first, name]) as *const c_char;
+            // SAFETY: NULL, or the NUL-terminated text the recorder or the bridge answered; guest memory is host memory here.
+            let got = (!at.is_null()).then(|| unsafe { CStr::from_ptr(at) }.to_string_lossy());
+            if got.as_deref() != want {
+                return Err(format!(
+                    "{route}: {label} = {got:?}, want {want:?} (on: {on})"
+                ));
+            }
+        }
+        Ok(())
+    };
+    ask("eglGetProcAddress, no row", 18, gpa)?;
+    let (host, sig) = target(SONAME, "glGetString")
+        .and_then(|t| t.callee())
+        .ok_or("glGetString has no binding in the QEMU table")?;
+    let row = qemu::bind_result(host, sig).ok_or("pool used up")?;
+    ask("row", 17, row as u64)?;
+    proc::note_exported(SONAME, "glGetString", row);
+    proc::note_bound(SONAME, "glGetString", host);
+    ask("eglGetProcAddress, row", 18, gpa)
+}
+
 /// GS2.2 G1 named trap, its own process (`ATL_QEMU_GL_CASE=trap`, check o): entry 15 asks for a name whose prototype the crossing refuses and calls the answer. The trap aborts the process, naming the function; a return is a failure.
 fn egl_trap_run(table: u64, gpa: u64) -> ExitCode {
     let _ = qemu::call(entry(table, 15), &[gpa]);
@@ -581,6 +616,7 @@ fn main() -> ExitCode {
         Ok(gpa) => {
             ok &= egl_checks(table, gpa);
             ok &= egl_fallback_checks(table, gpa);
+            ok &= check('q', name_checks(table, gpa));
         }
         Err(e) => {
             println!("qemu-gl: (e) FAIL {e}");

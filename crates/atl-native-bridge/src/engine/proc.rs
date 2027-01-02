@@ -9,6 +9,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Mutex, PoisonError};
 
 use super::bindings;
+use super::gl_name;
 use super::objects::Sig;
 use super::{active, unsupported};
 
@@ -224,7 +225,12 @@ pub(super) extern "C" fn get_proc_address(name: *const c_char) -> *const c_void 
     if let Some(at) = row_address(&name) {
         return at as *const c_void;
     }
-    let at = match decide(&name, host_answer(&name), prototype(&name)) {
+    let mut host = host_answer(&name);
+    // no row (its proxy library is not loaded): still the hand-written host side, never the host's own
+    if name == "glGetString" && host != 0 {
+        host = gl_name::shim("libGLESv2.so").unwrap_or(host);
+    }
+    let at = match decide(&name, host, prototype(&name)) {
         Answer::Null => 0,
         Answer::NotGles => {
             note_not_gles(&name);

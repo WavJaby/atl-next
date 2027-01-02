@@ -343,7 +343,7 @@ fn trapped((lib, name, why): (&str, &str, &str)) {
 }
 
 /// The hand-written host side of `Entry::Shim` stub `name`: the one match over build.rs `SHIMS`, `SIGNAL_SHIMS`, `PROXY_SHIMS` and `ILP32_PROXY_SHIMS` (test `every_shim_has_an_arm`).
-fn shim(name: &str) -> Option<usize> {
+fn shim(soname: &str, name: &str) -> Option<usize> {
     Some(match name {
         "pthread_create" => super::intercepts::pthread_create as *const () as usize,
         "pthread_key_create" => super::intercepts::pthread_key_create as *const () as usize,
@@ -407,6 +407,8 @@ fn shim(name: &str) -> Option<usize> {
         "sigaction" | "sigaction64" => super::signal::sigaction as *const () as usize,
         "slCreateEngine" => super::sles::create_engine as *const () as usize,
         "xaCreateEngine" => super::maxal::create_engine as *const () as usize,
+        // libGLESv1_CM / v2 / v3, build.rs `PROXY_SHIMS`: the renderer's name a guest reads (engine/gl_name.rs)
+        "glGetString" => return super::gl_name::shim(soname),
         // GS2.2 G1: the answer is a row's guest address or a bound host answer (proc.rs); build.rs `PROXY_SHIMS`
         "eglGetProcAddress" => super::proc::get_proc_address as *const () as usize,
         // libvulkan, build.rs `PROXY_SHIMS`: the guest's row addresses, the loader's instance calls with a NULL allocator (engine/vulkan.rs)
@@ -565,7 +567,7 @@ pub fn target(soname: &str, name: &str) -> Option<Target> {
     };
     let (t, outcome) = match entry {
         Some(Entry::Generic(host, sym, sig)) => found(symbol(host, lib.soname, sym), sig),
-        Some(Entry::Shim(sig)) => found(shim(name), sig),
+        Some(Entry::Shim(sig)) => found(shim(lib.soname, name), sig),
         // its host symbol must be there too: the forwarder would abort at the first call otherwise
         Some(Entry::Mapped(i, sig)) => found(
             system_symbol(lib.soname, table.mapped_rows[i].1).map(|_| table.mapped_fns[i].addr()),
@@ -588,12 +590,27 @@ pub fn target(soname: &str, name: &str) -> Option<Target> {
 mod tests {
     use super::*;
 
+    /// Every guest's `glGetString` is the bridge's own (engine/gl_name.rs), the 32-bit one too: its ILP32 row would else bind the host's through a text converter.
+    #[test]
+    fn get_string_is_a_shim_for_both_guest_widths() {
+        use super::super::qemu::Arch;
+        for arch in [Arch::Aarch64, Arch::Arm] {
+            let libs: Vec<&str> = rows_of(qemu_table(arch))
+                .filter(|&(_, name, b)| name == "glGetString" && b == Binding::Shim)
+                .map(|(lib, ..)| lib)
+                .collect();
+            for lib in ["libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so"] {
+                assert!(libs.contains(&lib), "{lib}: {libs:?}");
+            }
+        }
+    }
+
     #[test]
     fn every_shim_has_an_arm() {
         for (lib, name, b) in rows() {
             if b == Binding::Shim {
                 assert!(
-                    shim(name).is_some(),
+                    shim(lib, name).is_some(),
                     "{lib}:{name} is a Shim without an arm in bindings::shim"
                 );
             }

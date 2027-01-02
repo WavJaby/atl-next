@@ -57,6 +57,14 @@ enum Command {
         #[arg(value_enum)]
         value: AutoSwitch,
     },
+    /// Store PACKAGE's GL renderer name (`[apps."<package>"] gl_name = ...`): `on`, its own code reads `ATL` instead of the graphics card's name, so a game that picks its paths by that name (Unity: unpacking ETC2 pictures itself) takes the general one; `off`, the card's name. `auto` (on for games) removes the setting. Applies to processes started afterwards.
+    SetGlName {
+        #[command(flatten)]
+        file: SettingsFile,
+        package: String,
+        #[arg(value_enum)]
+        value: AutoSwitch,
+    },
     /// User-supplied Google apps (uncertified): the guided setup, or import a GApps package you already have, show it, or remove it. Nothing is downloaded.
     GoogleApps {
         #[command(subcommand)]
@@ -206,6 +214,17 @@ fn main() -> Result<()> {
             let path = file.path()?;
             let mut s = Settings::load(&path)?;
             s.set_relaxed_float(&package, value);
+            s.save(&path)
+        }
+        Command::SetGlName {
+            file,
+            package,
+            value,
+        } => {
+            app_id(&package)?;
+            let path = file.path()?;
+            let mut s = Settings::load(&path)?;
+            s.set_gl_name(&package, value);
             s.save(&path)
         }
     }

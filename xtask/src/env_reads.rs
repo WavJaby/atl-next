@@ -51,6 +51,12 @@ const ALLOWED: &[(&str, &str, Class, &str)] = &[
         "the engine switch the parent resolved for this process (atld, then the zygote child), read before its engine boots",
     ),
     (
+        "crates/atl-native-bridge/src/engine/gl_name.rs",
+        "ATL_GL_NAME",
+        Class::Handoff,
+        "the per-app switch atld resolved for this process, read at the guest's first glGetString(GL_RENDERER)",
+    ),
+    (
         "crates/atl-android-runtime/src/zygote.rs",
         "format!(\"{ANDROID_SOCKET_ENV_PREFIX}{name}\")",
         Class::Handoff,

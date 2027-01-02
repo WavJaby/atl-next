@@ -84,7 +84,9 @@ A running ATL holds the data root: installing an APK, the start settings (`--lan
 
 With the installed apps' launcher entries, ATL adds "ATL (background)" (`atl start`) and "Stop ATL" (`atl stop`); the switch that turns the apps' entries off (`[desktop] entries = false` in `apps.toml`) removes them at the next start.
 
-Per app, `apps.toml` holds `[apps."<package>"]` keys, each written by `atl-launch`: `gpu` (`set-gpu`), `desktop_entry` (`set-desktop-entry`) and `relaxed_float` (`set-relaxed-float <package> auto|on|off`). Relaxed float (riscv64 hosts, arm64 apps; no effect elsewhere) is faster float whose NaN payloads, flags and estimates may differ from a device's: on for games, off for other apps, unless the key says otherwise. A change applies to app processes started afterwards.
+Per app, `apps.toml` holds `[apps."<package>"]` keys, each written by `atl-launch`: `gpu` (`set-gpu`), `desktop_entry` (`set-desktop-entry`), `gl_name` (`set-gl-name <package> auto|on|off`) and `relaxed_float` (`set-relaxed-float <package> auto|on|off`). Relaxed float (riscv64 hosts, arm64 apps; no effect elsewhere) is faster float whose NaN payloads, flags and estimates may differ from a device's: on for games, off for other apps, unless the key says otherwise. A change applies to app processes started afterwards.
+
+A game's own code reads `ATL`, not the graphics card's name, from `glGetString(GL_RENDERER)` (arm64 and arm apps), so that it takes its general paths; a game that picks its quality by the card's name may choose differently, and `atl-launch set-gl-name <package> off` (or `atld --gl-name off` for every app) gives it the card's name again.
 
 Games also get one clear of their translated code once their load has gone quiet, so that code only the load used does not sit beside the code of play; `atld --code-clear on|off` decides it for every app.
 

@@ -98,7 +98,6 @@ mod inherit;
 mod installed_code;
 mod package_cache;
 mod processes;
-mod relaxed_float;
 mod scan_pool;
 mod usage;
 use processes::Processes;
@@ -271,6 +270,9 @@ struct Args {
     /// Whether a translated app's float may differ from a device's in NaN payloads, flags and estimates, for speed (A64 guest on a riscv64 host; no effect elsewhere): `auto` takes the app's `apps.toml` `relaxed_float`, else on for games (ApplicationInfo's category), `on` / `off` for every app.
     #[arg(long, value_enum, default_value_t = atl_launch::AutoSwitch::Auto)]
     relaxed_float: atl_launch::AutoSwitch,
+    /// What a translated app's own code reads as the graphics card's name (`glGetString(GL_RENDERER)`), by which games pick their paths: `auto` takes the app's `apps.toml` `gl_name`, else on for games (ApplicationInfo's category); `on` answers `ATL`, `off` the host driver's name, for every app.
+    #[arg(long, value_enum, default_value_t = atl_launch::AutoSwitch::Auto)]
+    gl_name: atl_launch::AutoSwitch,
     /// Whether a translated app's engine clears its translated code once, when the load has gone quiet, so that code only the load used is not beside the code of play: `auto` for games (ApplicationInfo's category), `on` / `off` for every app.
     #[arg(long, value_enum, default_value_t = atl_launch::AutoSwitch::Auto)]
     code_clear: atl_launch::AutoSwitch,
@@ -2636,6 +2638,8 @@ struct Host {
     cas16: cas16::Cas16,
     /// `--relaxed-float`.
     relaxed_float: atl_launch::AutoSwitch,
+    /// `--gl-name`.
+    gl_name: atl_launch::AutoSwitch,
     /// `--code-clear`.
     code_clear: atl_launch::AutoSwitch,
     /// The guest cpuinfo of each translated ISA (`--cpuinfo-probe`): bound over /proc/cpuinfo of that ISA's app processes ([`cpuinfo_mount`]).
@@ -3126,13 +3130,25 @@ impl Host {
         let (stdout, stderr) = self.bounded_log(name)?;
         let (cas16_lock, cas16_why) = self.cas16.resolve(req.category, req.flags);
         let cas16_mode = if cas16_lock.is_some() { "lock" } else { "stop" };
-        let (relaxed, relaxed_why) = relaxed_float::resolve(
+        let settings = self.desktop.settings()?;
+        let (relaxed, relaxed_why) = game::stored_entry(
+            atl_engine_api::RELAXED_FLOAT_ENV,
+            "--relaxed-float",
             self.relaxed_float,
-            self.desktop.settings()?.relaxed_float(&req.package),
+            settings.relaxed_float(&req.package),
             req.category,
             req.flags,
         );
         let relaxed_mode = if relaxed.is_some() { "on" } else { "off" };
+        let (gl_name, gl_name_why) = game::stored_entry(
+            atl_engine_api::GL_NAME_ENV,
+            "--gl-name",
+            self.gl_name,
+            settings.gl_name(&req.package),
+            req.category,
+            req.flags,
+        );
+        let gl_name_mode = if gl_name.is_some() { "on" } else { "off" };
         let (clear, clear_why) = game::entry(
             atl_engine_api::CODE_CLEAR_ENV,
             game::forced(self.code_clear, "--code-clear"),
@@ -3171,6 +3187,7 @@ impl Host {
                 .filter(|(k, _)| *k != self.lib.0)
                 .chain(cas16_lock)
                 .chain(relaxed)
+                .chain(gl_name)
                 .chain(clear)
                 .chain(self.app_env.iter().cloned())
                 .collect(),
@@ -3202,6 +3219,7 @@ impl Host {
             "relaxed-float {relaxed_mode} {name}: {relaxed_why}"
         ));
         log(format_args!("code-clear {clear_mode} {name}: {clear_why}"));
+        log(format_args!("gl-name {gl_name_mode} {name}: {gl_name_why}"));
         Ok(pid)
     }
 
@@ -5078,6 +5096,7 @@ fn run(a: &Args) -> Result<ExitCode> {
         app_env,
         cas16: a.cas16,
         relaxed_float: a.relaxed_float,
+        gl_name: a.gl_name,
         code_clear: a.code_clear,
         app_devices,
         cpuinfo,

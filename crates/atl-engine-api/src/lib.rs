@@ -22,6 +22,8 @@ pub const RELAXED_FLOAT_ENV: &str = "ATL_RELAXED_FLOAT";
 pub const HOST_CODE_CLEAR: u32 = 0x4;
 /// `1` in a process's environment asks its engine for [`HOST_CODE_CLEAR`], like [`CAS16_LOCK_ENV`].
 pub const CODE_CLEAR_ENV: &str = "ATL_CODE_CLEAR";
+/// `1` in a process's environment has a translated app's own `glGetString(GL_RENDERER)` answer `ATL` (atl-native-bridge engine/gl_name.rs). The bridge's switch, no engine flag.
+pub const GL_NAME_ENV: &str = "ATL_GL_NAME";
 
 /// `ATL_LANE_REGS`: lanes of [`AtlLanes::regs`].
 pub const LANE_REGS: usize = 8;

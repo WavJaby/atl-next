@@ -78,7 +78,7 @@ pub fn exec(argv: &[OsString]) -> LaunchError {
     }
 }
 
-/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`, `desktop_entry = false`, `relaxed_float = true`; and `[desktop] entries = false` for all apps. A package not listed runs on `default`, gets a launcher entry and has relaxed float if it is a game.
+/// Per-app preferences, keyed by package name: `[apps."<package>"] gpu = "discrete"`, `desktop_entry = false`, `relaxed_float = true`, `gl_name = false`; and `[desktop] entries = false` for all apps. A package not listed runs on `default`, gets a launcher entry and has relaxed float if it is a game.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -158,6 +158,9 @@ pub struct AppSettings {
     /// This app's relaxed float; absent = by its category (on for games). Stored only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxed_float: Option<bool>,
+    /// Whether this app's own code reads `ATL` as the graphics card's name; absent = by its category (on for games). Stored only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gl_name: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -166,17 +169,29 @@ impl Default for AppSettings {
             gpu: Gpu::Default,
             desktop_entry: true,
             relaxed_float: None,
+            gl_name: None,
         }
     }
 }
 
-/// `auto` / `on` / `off` of a per-app engine switch, as atld's `--relaxed-float` and `--code-clear` and `atl-launch set-relaxed-float` take it.
+/// `auto` / `on` / `off` of a per-app switch, as atld's `--relaxed-float`, `--gl-name` and `--code-clear` and `atl-launch set-relaxed-float` / `set-gl-name` take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum AutoSwitch {
     /// By what is more specific: the app's setting where one is stored, else on for games.
     Auto,
     On,
     Off,
+}
+
+impl AutoSwitch {
+    /// What a per-app setting holds for it: `auto` is no setting.
+    fn stored(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -238,11 +253,16 @@ impl Settings {
         self.apps
             .entry(package.to_owned())
             .or_default()
-            .relaxed_float = match value {
-            AutoSwitch::Auto => None,
-            AutoSwitch::On => Some(true),
-            AutoSwitch::Off => Some(false),
-        };
+            .relaxed_float = value.stored();
+    }
+
+    /// `package`'s own GL renderer name setting; None: by its category.
+    pub fn gl_name(&self, package: &str) -> Option<bool> {
+        self.apps.get(package).and_then(|a| a.gl_name)
+    }
+
+    pub fn set_gl_name(&mut self, package: &str, value: AutoSwitch) {
+        self.apps.entry(package.to_owned()).or_default().gl_name = value.stored();
     }
 }
 
@@ -358,6 +378,26 @@ mod tests {
             let read: Settings = toml::from_str(&text).unwrap();
             assert_eq!(read.relaxed_float("com.example.game"), stored, "{text}");
             assert_eq!(read.relaxed_float("com.example.other"), None);
+        }
+    }
+
+    #[test]
+    fn gl_name_setting_round_trips_and_a_default_is_not_stored() {
+        let mut s = Settings::default();
+        for (value, stored, line) in [
+            (AutoSwitch::On, Some(true), Some("gl_name = true")),
+            (AutoSwitch::Off, Some(false), Some("gl_name = false")),
+            (AutoSwitch::Auto, None, None),
+        ] {
+            s.set_gl_name("com.example.game", value);
+            let text = toml::to_string(&s).unwrap();
+            match line {
+                Some(line) => assert!(text.contains(line), "{text}"),
+                None => assert!(!text.contains("gl_name"), "{text}"),
+            }
+            let read: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(read.gl_name("com.example.game"), stored, "{text}");
+            assert_eq!(read.gl_name("com.example.other"), None);
         }
     }
 

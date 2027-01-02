@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Recorder EGL / GLES library for the GS2.2 G1 gates (`egl-bridge`, and the fallback checks of `qemu-gl`): a host stand-in for `libEGL.so` and `libGLESv2.so`, staged as both names (one file). Test-only: a cargo example (cdylib), never staged by `xtask native`; the harness copies it to `/system/lib64/` in its sandbox root.
-//! `eglGetProcAddress` answers these names with a function of this library and NULL for every other: `glGetPathLengthNV` (a GL prototype the bridge describes; QEMU's fallback check, the gate registers no row for it), `eglQueryDevicesEXT` (a prototype with no row in either engine: identity's dedup check), `glQueryCounter` (only its gl.xml alias has a GLES prototype: the bridge must bind it), `glPolygonStipple` (desktop GL: the bridge must answer NULL), `eglAtlNoDescriptor` (no prototype: identity must trap it) and `glDrawVkImageNV` (a prototype the QEMU crossing refuses: it must trap it). The GL functions record their argument words; `rec_take` returns the last call's words.
+//! `eglGetProcAddress` answers these names with a function of this library and NULL for every other: `glGetPathLengthNV` (a GL prototype the bridge describes; QEMU's fallback check, the gate registers no row for it), `eglQueryDevicesEXT` (a prototype with no row in either engine: identity's dedup check), `glGetString` (the row's hand-written host side, engine/gl_name.rs), `glQueryCounter` (only its gl.xml alias has a GLES prototype: the bridge must bind it), `glPolygonStipple` (desktop GL: the bridge must answer NULL), `eglAtlNoDescriptor` (no prototype: identity must trap it) and `glDrawVkImageNV` (a prototype the QEMU crossing refuses: it must trap it). The GL functions record their argument words; `rec_take` returns the last call's words. `glGetString` answers a text of its own for the renderer and the vendor, NULL else.
 #![allow(
     clippy::missing_safety_doc,
     non_snake_case,
@@ -94,6 +94,16 @@ extern "C" fn rec_no_descriptor() {
     record(vec![0xbad]);
 }
 
+/// GL_VENDOR and GL_RENDERER answer a text of their own (tests/qemu_gl.rs `name_checks` reads them); every other name NULL, as a GL front with no current context.
+#[unsafe(no_mangle)]
+pub extern "C" fn glGetString(name: u32) -> *const c_char {
+    match name {
+        0x1F00 => c"Recorder Vendor".as_ptr(),
+        0x1F01 => c"Recorder Renderer".as_ptr(),
+        _ => std::ptr::null(),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void {
     if name.is_null() {
@@ -104,6 +114,7 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
     match name.to_bytes() {
         b"glGetPathLengthNV" => glGetPathLengthNV as *const () as *const c_void,
         b"eglQueryDevicesEXT" => eglQueryDevicesEXT as *const () as *const c_void,
+        b"glGetString" => glGetString as *const () as *const c_void,
         b"glQueryCounter" => glQueryCounter as *const () as *const c_void,
         b"glPolygonStipple" | b"eglAtlNoDescriptor" | b"glDrawVkImageNV" => {
             rec_no_descriptor as *const () as *const c_void

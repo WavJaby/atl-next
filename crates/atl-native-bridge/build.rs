@@ -218,11 +218,12 @@ const SHIMS: &[&str] = &[
 const SIGNAL_SHIMS: &[&str] = &["sigaction", "sigaction64"];
 /// Q5-8: the QEMU table's libc rows that bind to counted shims under `crossing-count` (counters.rs `memcpy`, `memset`, `memcmp`), which record the size argument and then run glibc's.
 const COUNTED_SHIMS: &[&str] = &["memcpy", "memset", "memcmp"];
-/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct); `AImageReader_set*Listener` (engine/ndk.rs: the callback sits in a record); libvulkan (engine/vulkan.rs: the proc getters answer guest rows, never host pointers; the instance-level allocator-taking calls forward NULL; a debug create chained into vkCreateInstance is refused, the debug entries are not in libvulkan.map.txt). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
+/// Proxy-library functions whose host side is hand-written, each bound `Entry::Shim` in its library; each must be in one proxy library's list (`bindings_table`). `slCreateEngine` (engine/sles.rs: its out object is wrapped in a guest proxy); `xaCreateEngine` (engine/maxal.rs: refused, no OpenMAX AL proxy objects); `eglGetProcAddress` (engine/proc.rs: its answer is a row's guest address, never a raw host pointer; the fn-return arm below traps every other one); `android_getaddrinfofornetwork` (engine/netdb.rs: the host libandroid answers glibc's `struct addrinfo`, whose ai_addr / ai_canonname order is bionic's swapped -- the identity classifier names it `record:addrinfo`); `JNI_GetCreatedJavaVMs` / `JNI_CreateJavaVM` (engine/jni.rs: the VM out-parameter is the guest's, ART's answers for a second VM); `ANativeActivity_*` (engine/native_activity.rs: the guest holds its own copy of the struct); `AImageReader_set*Listener` (engine/ndk.rs: the callback sits in a record); libvulkan (engine/vulkan.rs: the proc getters answer guest rows, never host pointers; the instance-level allocator-taking calls forward NULL; a debug create chained into vkCreateInstance is refused, the debug entries are not in libvulkan.map.txt); `glGetString` (engine/gl_name.rs: the renderer's name a guest reads). A shim converts its own row, so the identity check skips it; an ILP32 row still traps on its kinds first.
 const PROXY_SHIMS: &[&str] = &[
     "slCreateEngine",
     "xaCreateEngine",
     "eglGetProcAddress",
+    "glGetString",
     "android_getaddrinfofornetwork",
     "ANativeActivity_finish",
     "ANativeActivity_setWindowFormat",
@@ -240,9 +241,10 @@ const PROXY_SHIMS: &[&str] = &[
     "vkCreateAndroidSurfaceKHR",
     "vkDestroySurfaceKHR",
 ];
-/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `xaCreateEngine` (a [`PROXY_SHIMS`] row; engine/maxal.rs writes the null engine in the guest's word); `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs).
+/// Proxy rows whose ILP32 host side is hand-written, bound `Entry::Shim` with the guest view's lane classes on the ILP32 table only (equal-model tables bind them as before): `xaCreateEngine` (a [`PROXY_SHIMS`] row; engine/maxal.rs writes the null engine in the guest's word); `android_getaddrinfofornetwork` (a [`PROXY_SHIMS`] row; engine/netdb.rs builds the list in the guest's view); `ANativeWindow_lock` / `ANativeWindow_unlockAndPost` (engine/window.rs: the locked buffer through a guest-addressable window copy; a record converter would hand the guest the host's `bits` above 4 GiB); `AAsset_getBuffer` / `ADisplayLutsEntry_getBuffer` (engine/buffers.rs: read-only host data as a window copy living with the handle); `ANativeActivity_*` (engine/native_activity.rs); `glGetString` (engine/gl_name.rs interns its text itself).
 const ILP32_PROXY_SHIMS: &[&str] = &[
     "xaCreateEngine",
+    "glGetString",
     "JNI_GetCreatedJavaVMs",
     "JNI_CreateJavaVM",
     "android_getaddrinfofornetwork",
@@ -3467,6 +3469,8 @@ const BREAKS: &[(&str, &str)] = &[
     ("egl_raw", "atl_nb_egl_raw"),
     // GS2.2 G1 (engine/proc.rs `bind_host`): every host answer takes a new binding, so one name answers two addresses (unit test `fallback_dedup`)
     ("egl_nodedup", "atl_nb_egl_nodedup"),
+    // engine/gl_name.rs: the guest reads the host's renderer name with the switch on (qemu-gl gate, check q)
+    ("gl_name_host", "atl_nb_gl_name_host"),
 ];
 /// The cfg of the `x86_disp` break, read here: it selects the generator's displacement bias, no crate code.
 const X86_DISP_CFG: &str = "atl_nb_x86_disp";
