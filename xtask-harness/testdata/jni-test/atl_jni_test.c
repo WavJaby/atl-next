@@ -652,10 +652,13 @@ JNI_FN(jint, sigsegvRecover)(JNIEnv *env, jclass cls)
     // a NULL from a path call, for the fatal-signal report of the fault below (app.rs NULL_RETURN_LINES)
     if (fopen("/atl-null-probe-fopen", "r") != NULL || opendir("/atl-null-probe-opendir") != NULL || realpath("/atl-null-probe-realpath", NULL) != NULL)
         return -3;
-    if (sigsetjmp(segv_env, 1) == 0) {
-        segv_armed = 1;
-        *(volatile int *)(uintptr_t)16 = 1;
-        return -2;
+    // twice through one store: the bridge reports a guest pc in full once (app.rs sigsegv_report_failure)
+    for (volatile int round = 0; round < 2; round++) {
+        if (sigsetjmp(segv_env, 1) == 0) {
+            segv_armed = 1;
+            *(volatile int *)(uintptr_t)16 = 1;
+            return -2;
+        }
     }
     return 1;
 }

@@ -3,6 +3,91 @@
 //! TLS-free and heap-free (stack buffers, raw syscalls): callable from a signal handler on any thread pointer, including a guest TCB or FS 0. Per host arch only the raw syscall and the ucontext's pc/sp differ (`cfg(target_arch)`, this module only).
 
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Guest pcs that get the full report; a further new pc gets the short line.
+const REPORTED_PCS: usize = 64;
+
+/// Guest pcs already reported in full: lock-free, heap-free, TLS-free (signal context). A slot holds pc + 1, 0 = empty, so pc 0 (unresolved) is a key like any other.
+pub struct ReportedPcs([AtomicUsize; REPORTED_PCS]);
+
+/// What [`ReportedPcs::admit`] found for a pc.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    /// New and now recorded: report in full.
+    First,
+    /// Recorded before.
+    Repeat,
+    /// New, no slot left.
+    Full,
+}
+
+impl ReportedPcs {
+    pub const fn new() -> Self {
+        Self([const { AtomicUsize::new(0) }; REPORTED_PCS])
+    }
+
+    /// Slots fill in order and are never freed, so the first empty one ends the search. Two threads with one new pc: the exchange lets one through.
+    fn admit(&self, pc: usize) -> Seen {
+        let key = pc.wrapping_add(1);
+        for slot in &self.0 {
+            match slot.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Seen::First,
+                Err(held) if held == key => return Seen::Repeat,
+                Err(_) => {}
+            }
+        }
+        Seen::Full
+    }
+}
+
+impl Default for ReportedPcs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Report of a guest fault, once per guest pc: a guest may cause and handle one fault thousands of times, and `full` (maps reads, stack words) costs milliseconds each. The first fault of `pc` runs `full`; every other writes exactly one line through one `out` call, so the fault that ends the process still leaves one.
+///
+/// # Safety
+/// `info`: null or the kernel's siginfo of the signal being handled.
+pub unsafe fn report_once(
+    reported: &ReportedPcs,
+    sig: i32,
+    info: *const libc::siginfo_t,
+    pc: usize,
+    full: impl FnOnce(),
+    mut out: impl FnMut(&[u8]),
+) {
+    let tail = match reported.admit(pc) {
+        Seen::First => return full(),
+        Seen::Repeat => "full report of this pc earlier",
+        Seen::Full => "no full report: guest pc table full",
+    };
+    // SAFETY: caller contract.
+    let (code, addr) = unsafe { code_addr(info) };
+    let tid = raw_syscall3(libc::SYS_gettid, 0, 0, 0);
+    let mut line = [0u8; 192];
+    let mut w = &mut line[..];
+    let _ = writeln!(
+        w,
+        "atl-native-bridge: guest fault (short): sig {sig} code {code} addr {addr:#x} guest pc {pc:#x} tid {tid}: {tail}"
+    );
+    let left = w.len();
+    out(&line[..line.len() - left]);
+}
+
+/// si_code + si_addr; zeros without a siginfo.
+///
+/// # Safety
+/// `info`: null or the kernel's siginfo of the signal being handled.
+unsafe fn code_addr(info: *const libc::siginfo_t) -> (i32, usize) {
+    // SAFETY: caller contract.
+    unsafe {
+        info.as_ref()
+            .map_or((0, 0), |i| (i.si_code, i.si_addr() as usize))
+    }
+}
 
 /// Last-chance fault report on stderr: signal, code, fault address, pc + sp, thread name, the mappings of pc and fault address, then the stack words above sp. `fs`: the interrupted thread pointer, 0 when the caller does not know it.
 ///
@@ -16,10 +101,7 @@ pub unsafe fn fault_report(
     fs: usize,
 ) {
     // SAFETY: the kernel's siginfo / ucontext for this delivery, or null.
-    let (code, addr) = unsafe {
-        info.as_ref()
-            .map_or((0, 0), |i| (i.si_code, i.si_addr() as usize))
-    };
+    let (code, addr) = unsafe { code_addr(info) };
     // SAFETY: as above.
     let (pc, sp) = unsafe { uc.cast::<libc::ucontext_t>().as_ref() }.map_or((0, 0), pc_sp);
     let mut comm = [0u8; 32];
@@ -349,7 +431,57 @@ fn render(out: &mut [u8], name: &[u8], offset: Option<usize>, class: Option<Clas
 
 #[cfg(test)]
 mod tests {
-    use super::{Class, class_of, maps_line_covers, module_text, path_field};
+    use super::{
+        Class, REPORTED_PCS, ReportedPcs, Seen, class_of, maps_line_covers, module_text,
+        path_field, report_once,
+    };
+
+    /// First / repeat per pc, pc 0 included; a full table refuses a new pc and still knows the old ones.
+    #[test]
+    fn a_pc_is_reported_once_until_the_table_is_full() {
+        let t = ReportedPcs::new();
+        assert_eq!(t.admit(0), Seen::First);
+        assert_eq!(t.admit(0), Seen::Repeat);
+        for pc in 1..REPORTED_PCS {
+            assert_eq!(t.admit(pc * 4), Seen::First);
+        }
+        assert_eq!(t.admit(REPORTED_PCS * 4), Seen::Full);
+        assert_eq!(t.admit(4), Seen::Repeat);
+        assert_eq!(t.admit(0), Seen::Repeat);
+    }
+
+    /// The first fault of a pc runs the full report (the only path that reads maps) and writes nothing itself; a later one skips it and writes one line in one call.
+    #[test]
+    fn a_repeat_writes_one_line_and_no_full_report() {
+        let t = ReportedPcs::new();
+        let (mut fulls, mut writes) = (0, Vec::new());
+        for _ in 0..3 {
+            // SAFETY: a null siginfo is allowed.
+            unsafe {
+                report_once(
+                    &t,
+                    11,
+                    std::ptr::null(),
+                    0x1234,
+                    || fulls += 1,
+                    |line| writes.push(String::from_utf8(line.to_vec()).expect("ascii")),
+                )
+            };
+        }
+        assert_eq!(fulls, 1);
+        assert_eq!(writes.len(), 2);
+        for line in &writes {
+            assert!(
+                line.starts_with("atl-native-bridge: guest fault (short): sig 11 code 0 addr 0x0 guest pc 0x1234 tid "),
+                "{line}"
+            );
+            assert!(
+                line.ends_with(": full report of this pc earlier\n"),
+                "{line}"
+            );
+            assert_eq!(line.matches('\n').count(), 1);
+        }
+    }
 
     /// proc(5): the range is `start-end`, end exclusive; a line without one covers nothing.
     #[test]
