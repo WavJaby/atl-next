@@ -127,7 +127,7 @@ fn lines(installed: &Installed) -> Result<Vec<String>> {
             | Kind::SeeThroughActivities
             | Kind::SigningCapabilities => continue,
         };
-        for i in &c.intents {
+        for i in c.intents() {
             let f = i
                 .intent_filter
                 .as_ref()

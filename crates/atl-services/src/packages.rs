@@ -18,13 +18,14 @@ use atl_services_types::packages::{Library, LibraryNode, used_libraries};
 use atl_services_types::permission::{self, PermissionState};
 use atl_services_types::system_config::{PrivappAllowlist, allowlist_of};
 
-use atl_parcelables::android::content::SyncAdapterType;
+use atl_parcelables::android::content::{IntentFilter, SyncAdapterType};
 
-use crate::activity::{filter_of, intent_key, security};
+use crate::activity::{intent_key, security};
 use crate::activity_start::Declared;
 use crate::broadcast;
 use crate::desktop_bounds::{ActivityInput, ActivityOrientation};
 use crate::installed::{ComponentIntents, Queries, UsesLibrary};
+use crate::package_list::PackageList;
 use crate::package_state::{PackageUserStates, is_enabled};
 use crate::signing::{Lineage, PERMISSION};
 
@@ -149,10 +150,25 @@ impl PackageRecord {
 
     /// The `<intent-filter>`s of component `name` of `kind` (empty when it has none).
     pub fn intents(&self, kind: Kind, name: &str) -> &[ParsedIntentInfo] {
+        self.component(kind, name)
+            .map_or(&[], ComponentIntents::intents)
+    }
+
+    /// [`ComponentIntents::matching`] of component `name` of `kind`.
+    pub fn matching(
+        &self,
+        kind: Kind,
+        name: &str,
+    ) -> impl Iterator<Item = (&ParsedIntentInfo, &IntentFilter, &broadcast::Filter)> {
+        self.component(kind, name)
+            .into_iter()
+            .flat_map(ComponentIntents::matching)
+    }
+
+    fn component(&self, kind: Kind, name: &str) -> Option<&ComponentIntents> {
         self.intents
             .iter()
             .find(|c| c.kind == kind && c.name == name)
-            .map_or(&[], |c| c.intents.as_slice())
     }
 
     pub fn activity(&self, class: &str) -> Option<&ActivityInfo> {
@@ -207,7 +223,7 @@ const PROTECTED_BROADCAST_PREFIXES: [&str; 4] = [
 /// The installed packages, the shared libraries (SystemConfig `<library>`) they may use, and user 0's package state over them ([`PackageUserStates`]); one user (0).
 #[derive(Debug, Default)]
 pub struct Packages {
-    list: Vec<PackageRecord>,
+    list: PackageList,
     libraries: BTreeMap<String, Library>,
     /// PackageSetting.disabled (Settings.disableSystemPackageLPw): the system copy an installed update hides, by name. Not in `list`; it answers nothing.
     disabled_system: BTreeMap<String, PackageRecord>,
@@ -219,7 +235,7 @@ impl Packages {
     /// The packages with an empty package state kept in memory only ([`Packages::with_user_state`] gives the saved one).
     pub fn new(list: Vec<PackageRecord>, libraries: BTreeMap<String, Library>) -> Self {
         Packages {
-            list,
+            list: PackageList::new(list),
             libraries,
             disabled_system: BTreeMap::new(),
             user: Arc::new(PackageUserStates::default()),
@@ -232,6 +248,11 @@ impl Packages {
             disabled_system: disabled,
             ..self
         }
+    }
+
+    #[cfg(test)]
+    fn grants_computed(&self) -> usize {
+        self.list.computed()
     }
 
     /// The system copies hidden by an installed update, by name (Settings' disabled packages).
@@ -274,7 +295,7 @@ impl Packages {
     /// These packages with `records` in place: each replaces the stored record of its name, a new name is appended. Libraries and the user state are kept
     /// (the list is cloned: tens of packages).
     pub fn with_records(&self, records: Vec<PackageRecord>) -> Packages {
-        let mut list = self.list.clone();
+        let mut list = self.list.to_vec();
         for r in records {
             match list.iter().position(|p| p.name() == r.name()) {
                 Some(i) => list[i] = r,
@@ -282,7 +303,7 @@ impl Packages {
             }
         }
         Packages {
-            list,
+            list: PackageList::new(list),
             libraries: self.libraries.clone(),
             disabled_system: self.disabled_system.clone(),
             user: Arc::clone(&self.user),
@@ -528,14 +549,12 @@ impl Packages {
     }
 
     pub fn by_name(&self, name: &str) -> Option<&PackageRecord> {
-        self.list.iter().find(|p| p.name() == name)
+        self.list.index_of(name).map(|i| &self.list[i])
     }
 
     /// Packages whose uid has `app_id` (shared uids give several).
     pub fn by_app_id(&self, app_id: u32) -> impl Iterator<Item = &PackageRecord> {
-        self.list
-            .iter()
-            .filter(move |p| permission::app_id(p.uid) == app_id)
+        self.list.of_app_id(app_id).iter().map(|&i| &self.list[i])
     }
 
     /// isSameApp (PackageManagerInternal, PackageManagerService.java:7204-7216): getPackageUid(`package`) has `uid`'s app id, shared uids included; the platform packages ATL ships no APK for
@@ -561,7 +580,7 @@ impl Packages {
     /// is in the system image (RegisteredServicesCache.generateServicesMap).
     pub fn sync_adapters(&self) -> Vec<(&PackageRecord, &SyncAdapterType)> {
         let mut out: Vec<(&PackageRecord, &SyncAdapterType)> = Vec::new();
-        for p in &self.list {
+        for p in self.list.iter() {
             for a in &p.sync_adapters {
                 if self
                     .service_info(permission::SYSTEM_UID, p, &a.service, 0)
@@ -631,19 +650,21 @@ impl Packages {
 
     /// What `caller` may see of `package` (ComputerEngine shouldFilterApplication, AppsFilterBase.shouldFilterApplicationInternal in AOSP's order): a caller below the first application uid, an app its own package, a target below it (AppsFilterBase:420-427), a force-queryable system package (AppsFilterImpl.addPackageInternal:602-610; config_forceSystemPackagesQueryable and the device list are AOSP's defaults: false, empty), and any package of the caller's app id that `grants` it (a shared uid pools its members' rules, :433-451).
     pub fn visible(&self, caller: u32, package: &str) -> Option<&PackageRecord> {
-        let p = self.by_name(package)?;
+        let target = self.list.index_of(package)?;
+        let p = &self.list[target];
         let own = permission::app_id(p.uid) == permission::app_id(caller);
         let below_app_uids = permission::app_id(p.uid) < permission::FIRST_APPLICATION_UID;
         let force_queryable = p.force_queryable && p.app().flags & FLAG_SYSTEM != 0;
-        let granted = self
-            .by_app_id(permission::app_id(caller))
-            .any(|c| grants(c, p));
         (permission::sees_all_packages(caller)
             || own
             || below_app_uids
             || force_queryable
-            || granted)
-            .then_some(p)
+            || self
+                .list
+                .of_app_id(permission::app_id(caller))
+                .iter()
+                .any(|&c| self.list.granted(c, target)))
+        .then_some(p)
     }
 
     /// ComputerEngine.getPackagesForUidInternalBody (:2004-2033) as `caller` sees it: the packages of `uid`'s app id, each dropped when filtered from the caller (shouldFilterApplication);
@@ -725,7 +746,7 @@ impl PackageTable {
 /// Whether caller package `c` may see `p`: AppsFilterBase.shouldFilterApplicationInternal's grants in AOSP's order. A target-SDK below R (FILTER_APPLICATION_QUERY off), QUERY_ALL_PACKAGES, `<queries><package>`,
 /// `<queries>` intents and providers, instrumentation either way (AppsFilterImpl.pkgInstruments), a permission `c` requests that `p` declares (mQueryableViaUsesPermission, AppsFilterImpl.addPackageInternal:618-670).
 /// the installer, initiating package and update owner of `c` (AppsFilterUtils.canQueryAsInstaller, canQueryAsUpdateOwner). Not modelled: implicit grants, overlays, static libraries, `<library>` providers, protected broadcasts (no list kept).
-fn grants(c: &PackageRecord, p: &PackageRecord) -> bool {
+pub(crate) fn grants(c: &PackageRecord, p: &PackageRecord) -> bool {
     c.app().target_sdk_version < VERSION_CODES_R
         || c.requested_permissions()
             .any(|r| r == permission::QUERY_ALL_PACKAGES)
@@ -754,11 +775,9 @@ fn queries_component(c: &PackageRecord, p: &PackageRecord) -> bool {
         let key = intent_key(q, None);
         p.intents.iter().any(|ci| {
             exported(p, ci.kind, &ci.name)
-                && ci.intents.iter().any(|ii| {
-                    ii.intent_filter
-                        .as_ref()
-                        .is_some_and(|f| broadcast::match_value(&filter_of(f), &key).is_some())
-                })
+                && ci
+                    .matching()
+                    .any(|(_, _, form)| broadcast::match_value(form, &key).is_some())
         })
     });
     let by_provider =
@@ -1712,11 +1731,11 @@ mod tests {
                     },
                     ..Default::default()
                 })]);
-                t.intents.push(ComponentIntents {
-                    kind: Kind::ServiceIntents,
-                    name: "org.target.Billing".into(),
-                    intents: vec![filter(&[BIND], &[])],
-                });
+                t.intents.push(ComponentIntents::new(
+                    Kind::ServiceIntents,
+                    "org.target.Billing".into(),
+                    vec![filter(&[BIND], &[])],
+                ));
             })
         };
         let bind = Queries {
@@ -2424,11 +2443,11 @@ mod tests {
         green.target_activity = splash.component.item.name.clone();
         r.info.activities = Some(vec![Some(splash), Some(red), Some(green)]);
         for n in ["SplashActivity.Red", "SplashActivity.Green"] {
-            r.intents.push(ComponentIntents {
-                kind: Kind::ActivityIntents,
-                name: format!("org.fossify.notes.activities.{n}"),
-                intents: vec![filter(MAIN, LAUNCHER)],
-            });
+            r.intents.push(ComponentIntents::new(
+                Kind::ActivityIntents,
+                format!("org.fossify.notes.activities.{n}"),
+                vec![filter(MAIN, LAUNCHER)],
+            ));
         }
         let packages = Packages::default();
         let l = packages.launcher(&r).expect("launcher");
@@ -2477,11 +2496,11 @@ mod tests {
         let controller = |flags: i32, private_flags: i32| {
             let mut r = record(pkg);
             r.info.activities = Some(vec![Some(activity(pkg, class))]);
-            r.intents.push(ComponentIntents {
-                kind: Kind::ActivityIntents,
-                name: class.to_owned(),
-                intents: vec![filter(&[ACTION_MANAGE_PERMISSIONS], &[CATEGORY_DEFAULT])],
-            });
+            r.intents.push(ComponentIntents::new(
+                Kind::ActivityIntents,
+                class.to_owned(),
+                vec![filter(&[ACTION_MANAGE_PERMISSIONS], &[CATEGORY_DEFAULT])],
+            ));
             if let Some(a) = r.info.application_info.as_mut() {
                 a.flags = flags;
                 a.private_flags = private_flags;
@@ -2534,11 +2553,11 @@ mod tests {
             if let Some(i) = f.intent_filter.as_mut() {
                 i.priority = priority;
             }
-            r.intents.push(ComponentIntents {
-                kind: Kind::ActivityIntents,
-                name: ".Home".to_owned(),
-                intents: vec![f],
-            });
+            r.intents.push(ComponentIntents::new(
+                Kind::ActivityIntents,
+                ".Home".to_owned(),
+                vec![f],
+            ));
             if let Some(a) = r.info.application_info.as_mut() {
                 a.flags = flags;
                 a.private_flags = private_flags;
@@ -2567,11 +2586,11 @@ mod tests {
         let app = |pkg: &str, flags: i32, category: &str| {
             let mut r = record(pkg);
             r.info.activities = Some(vec![Some(activity(pkg, ".Home"))]);
-            r.intents.push(ComponentIntents {
-                kind: Kind::ActivityIntents,
-                name: ".Home".to_owned(),
-                intents: vec![filter(&[ACTION_MAIN], &[category, CATEGORY_DEFAULT])],
-            });
+            r.intents.push(ComponentIntents::new(
+                Kind::ActivityIntents,
+                ".Home".to_owned(),
+                vec![filter(&[ACTION_MAIN], &[category, CATEGORY_DEFAULT])],
+            ));
             if let Some(a) = r.info.application_info.as_mut() {
                 a.flags = flags;
             }
@@ -2872,6 +2891,35 @@ mod tests {
             ],
             BTreeMap::new(),
         )
+    }
+
+    /// A list that replaces a record answers from its own records; a snapshot of the old list keeps the old answer.
+    #[test]
+    fn a_published_list_answers_visibility_anew() {
+        let old = uid_names(&[]);
+        let table = PackageTable::new(old);
+        let before = table.snapshot();
+        assert!(before.visible(10_202, "org.p").is_none());
+        let mut c = before.by_name("org.c").unwrap().clone();
+        c.queries.packages = vec!["org.p".to_owned()];
+        table.publish(before.with_records(vec![c]));
+        assert!(table.snapshot().visible(10_202, "org.p").is_some());
+        assert!(before.visible(10_202, "org.p").is_none());
+    }
+
+    /// The grant of a pair is worked out at the first ask alone, whichever way it went.
+    #[test]
+    fn a_grant_is_worked_out_once_per_list() {
+        let p = uid_names(&["org.s2"]);
+        assert_eq!(p.grants_computed(), 0);
+        for _ in 0..3 {
+            assert!(p.visible(10_202, "org.s2").is_some());
+            assert!(p.visible(10_202, "org.p").is_none());
+        }
+        assert_eq!(p.grants_computed(), 2);
+        // a caller that sees all packages never asks
+        assert!(p.visible(1000, "org.s1").is_some());
+        assert_eq!(p.grants_computed(), 2);
     }
 
     /// getNameForUid (ComputerEngine :4387-4420): a shared user's app id -> `<sharedUserId>:<appId>` (SharedUserSetting name + mAppId), a package's -> its name, an unused app id -> null;

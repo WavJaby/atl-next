@@ -7,11 +7,14 @@ use std::sync::Arc;
 
 use atl_parcelables::android::accounts::AuthenticatorDescription;
 use atl_parcelables::android::content::pm::{PackageInfo, PackageManager_Property};
-use atl_parcelables::android::content::{Intent, SyncAdapterType};
+use atl_parcelables::android::content::{Intent, IntentFilter, SyncAdapterType};
 use atl_parcelables::codecs::android::content::pm::PackageInfo::SigningDetails;
 use atl_parcelables::parts::{ParsedIntentInfo, Part, r_typed_list};
 use atl_services_types::compositor_registry::Splash;
 use atl_services_types::installer_output::{FrameError, Kind, frames};
+
+use crate::activity::filter_of;
+use crate::broadcast;
 use binder::StatusCode;
 use binder::binder_impl::{Parcel, UnstructuredParcelable};
 
@@ -22,7 +25,39 @@ pub struct ComponentIntents {
     pub kind: Kind,
     /// the component's class name, as in its PackageInfo entry
     pub name: String,
-    pub intents: Vec<ParsedIntentInfo>,
+    intents: Vec<ParsedIntentInfo>,
+    /// `intents[i].intent_filter` in the matching rules' form, made by [`ComponentIntents::new`] alone
+    forms: Vec<Option<broadcast::Filter>>,
+}
+
+impl ComponentIntents {
+    pub fn new(kind: Kind, name: String, intents: Vec<ParsedIntentInfo>) -> Self {
+        let forms = intents
+            .iter()
+            .map(|i| i.intent_filter.as_ref().map(filter_of))
+            .collect();
+        ComponentIntents {
+            kind,
+            name,
+            intents,
+            forms,
+        }
+    }
+
+    /// The `<intent-filter>`s as parsed.
+    pub fn intents(&self) -> &[ParsedIntentInfo] {
+        &self.intents
+    }
+
+    /// Each entry holding a filter: the entry, its filter and the filter's matching form.
+    pub fn matching(
+        &self,
+    ) -> impl Iterator<Item = (&ParsedIntentInfo, &IntentFilter, &broadcast::Filter)> {
+        self.intents
+            .iter()
+            .zip(&self.forms)
+            .filter_map(|(i, form)| Some((i, i.intent_filter.as_ref()?, form.as_ref()?)))
+    }
 }
 
 /// One `<uses-library>` or `<uses-native-library>` as the parse keeps it: a library declared both ways is required only (ParsingPackageUtils.parseUsesLibrary, parseUsesNativeLibrary).
@@ -520,14 +555,7 @@ pub fn decode(data: &[u8]) -> Result<Installed, DecodeError> {
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
                     .ok_or(DecodeError::NullInIntents { frame })?;
-                intents.push((
-                    frame,
-                    ComponentIntents {
-                        kind: f.kind,
-                        name,
-                        intents: list,
-                    },
-                ));
+                intents.push((frame, ComponentIntents::new(f.kind, name, list)));
             }
         }
     }

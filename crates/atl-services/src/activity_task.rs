@@ -2825,14 +2825,14 @@ pub(crate) mod tests {
         c.info.activities = Some(vec![Some(crate::packages::fixture::activity(
             controller, class,
         ))]);
-        c.intents.push(crate::installed::ComponentIntents {
-            kind: atl_services_types::installer_output::Kind::ActivityIntents,
-            name: class.to_owned(),
-            intents: vec![crate::packages::fixture::filter(
+        c.intents.push(crate::installed::ComponentIntents::new(
+            atl_services_types::installer_output::Kind::ActivityIntents,
+            class.to_owned(),
+            vec![crate::packages::fixture::filter(
                 &["android.intent.action.MANAGE_PERMISSIONS"],
                 &["android.intent.category.DEFAULT"],
             )],
-        });
+        ));
         if let Some(a) = c.info.application_info.as_mut() {
             // FLAG_SYSTEM, PRIVATE_FLAG_PRIVILEGED (ApplicationInfo.java:189, :535)
             a.flags = 1;
@@ -2910,14 +2910,14 @@ pub(crate) mod tests {
 
     /// `class` of `package` with one filter: ACTION_VIEW, CATEGORY_DEFAULT (what startActivity's MATCH_DEFAULT_ONLY requires).
     fn viewer(class: &str) -> crate::installed::ComponentIntents {
-        crate::installed::ComponentIntents {
-            kind: atl_services_types::installer_output::Kind::ActivityIntents,
-            name: class.to_owned(),
-            intents: vec![crate::packages::fixture::filter(
+        crate::installed::ComponentIntents::new(
+            atl_services_types::installer_output::Kind::ActivityIntents,
+            class.to_owned(),
+            vec![crate::packages::fixture::filter(
                 &[ACTION_VIEW],
                 &[CATEGORY_DEFAULT],
             )],
-        }
+        )
     }
 
     /// The player (targetSdk `target_sdk`) with VIDEO filtering ACTION_VIEW, and with `other` a second package whose one activity filters it too.
@@ -3337,11 +3337,11 @@ pub(crate) mod tests {
             (LAUNCHER, filter(&[ACTION_MAIN], &[CATEGORY_LAUNCHER])),
             (SETTINGS, filter(&[ACTION_VIEW], &[CATEGORY_DEFAULT])),
         ] {
-            record.intents.push(crate::installed::ComponentIntents {
-                kind: atl_services_types::installer_output::Kind::ActivityIntents,
-                name: class.to_owned(),
-                intents: vec![filter],
-            });
+            record.intents.push(crate::installed::ComponentIntents::new(
+                atl_services_types::installer_output::Kind::ActivityIntents,
+                class.to_owned(),
+                vec![filter],
+            ));
         }
         let packages = Arc::new(PackageTable::new(Packages::new(
             vec![record],

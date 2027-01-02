@@ -484,14 +484,14 @@ mod tests {
         }
         if receiver {
             r.info.receivers = Some(vec![Some(fixture::activity(name, RECEIVER))]);
-            r.intents.push(crate::installed::ComponentIntents {
-                kind: atl_services_types::installer_output::Kind::ReceiverIntents,
-                name: RECEIVER.to_owned(),
-                intents: vec![fixture::filter(
+            r.intents.push(crate::installed::ComponentIntents::new(
+                atl_services_types::installer_output::Kind::ReceiverIntents,
+                RECEIVER.to_owned(),
+                vec![fixture::filter(
                     &["android.intent.action.DOMAINS_NEED_VERIFICATION"],
                     &[],
                 )],
-            });
+            ));
         }
         r
     }

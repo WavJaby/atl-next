@@ -5945,11 +5945,11 @@ mod tests {
         if let Some(f) = filter.intent_filter.as_mut() {
             f.data_schemes = Some(vec![Some("package".to_owned())]);
         }
-        p.intents.push(ComponentIntents {
-            kind: Kind::ReceiverIntents,
-            name: ".Receiver".to_owned(),
-            intents: vec![filter],
-        });
+        p.intents.push(ComponentIntents::new(
+            Kind::ReceiverIntents,
+            ".Receiver".to_owned(),
+            vec![filter],
+        ));
         p
     }
 
@@ -7189,11 +7189,11 @@ mod tests {
         let mut record = fixture::record(PROVIDER_PACKAGE);
         record.uid = PROVIDER_UID;
         record.info.activities = Some(vec![Some(fixture::activity(PROVIDER_PACKAGE, ".Main"))]);
-        record.intents.push(ComponentIntents {
-            kind: Kind::ActivityIntents,
-            name: ".Main".to_owned(),
-            intents: vec![fixture::filter(&[MAIN], &[LAUNCHER])],
-        });
+        record.intents.push(ComponentIntents::new(
+            Kind::ActivityIntents,
+            ".Main".to_owned(),
+            vec![fixture::filter(&[MAIN], &[LAUNCHER])],
+        ));
         let next = am.inner.packages.snapshot().with_records(vec![record]);
         am.inner.packages.publish(next);
         // the launcher's start puts its activity on the stack
@@ -7295,11 +7295,11 @@ mod tests {
         const LAUNCHER: &str = "android.intent.category.LAUNCHER";
         let mut record = with_service(fixture::record(REOPEN), REOPEN_SERVICE);
         record.info.activities = Some(vec![Some(fixture::activity(REOPEN, ".Main"))]);
-        record.intents.push(ComponentIntents {
-            kind: Kind::ActivityIntents,
-            name: ".Main".to_owned(),
-            intents: vec![fixture::filter(&[MAIN], &[LAUNCHER])],
-        });
+        record.intents.push(ComponentIntents::new(
+            Kind::ActivityIntents,
+            ".Main".to_owned(),
+            vec![fixture::filter(&[MAIN], &[LAUNCHER])],
+        ));
         let am = manager_over(control.clone(), vec![record]);
         am.start_launcher(REOPEN, None).expect("a start");
         attach_process(&am, 1);
@@ -7508,11 +7508,11 @@ mod tests {
         with_launcher.uid = PROVIDER_UID;
         with_launcher.info.activities =
             Some(vec![Some(fixture::activity(PROVIDER_PACKAGE, ".Main"))]);
-        with_launcher.intents.push(ComponentIntents {
-            kind: Kind::ActivityIntents,
-            name: ".Main".to_owned(),
-            intents: vec![fixture::filter(&[MAIN], &[LAUNCHER])],
-        });
+        with_launcher.intents.push(ComponentIntents::new(
+            Kind::ActivityIntents,
+            ".Main".to_owned(),
+            vec![fixture::filter(&[MAIN], &[LAUNCHER])],
+        ));
         let next = am
             .inner
             .packages
