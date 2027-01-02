@@ -19,6 +19,7 @@ use atl_engine_api::{
     check_engine_table,
 };
 
+use super::fault_report::{ReportedPcs, emit_module, fault_report, raw_write_stderr, report_once};
 use super::image::Image;
 use super::thread::layout::qemu::{MAX_TLS_SLOT, MIN_TLS_SLOT};
 use super::{Config, HostThread, unsupported};
@@ -178,17 +179,14 @@ fn host_flags(
 }
 
 /// `atl_host.fault_report`: the engine is about to hand a guest fault to QEMU, which then takes the guest's action (handler or default) -> report first, as identity does before a guest handler. Signal context.
-/// The report ends with the module of the guest pc: the engine restores the guest pc on this thread (`fault_pc`, ABI 4.3); 0 when it cannot.
+/// In full once per guest pc, one line after that ([`report_once`](super::fault_report::report_once)); the engine restores the guest pc on this thread (`fault_pc`, ABI 4.3), 0 when it cannot. The full report ends with the module of that pc.
 unsafe extern "C" fn host_fault_report(
     _: *mut c_void,
     sig: c_int,
     info: *mut c_void,
     uc: *mut c_void,
 ) {
-    // SAFETY: the engine passes this delivery's kernel siginfo / ucontext (ABI).
-    unsafe {
-        super::fault_report::fault_report("guest fault handed to QEMU", sig, info.cast(), uc, 0)
-    };
+    static REPORTED: ReportedPcs = ReportedPcs::new();
     let pc = match ENGINE
         .get()
         .and_then(|e| e.table.fault_pc.map(|f| (f, e.handle)))
@@ -200,7 +198,13 @@ unsafe extern "C" fn host_fault_report(
         }
         None => 0,
     };
-    super::fault_report::emit_module(pc);
+    let full = || {
+        // SAFETY: the engine passes this delivery's kernel siginfo / ucontext (ABI).
+        unsafe { fault_report("guest fault handed to QEMU", sig, info.cast(), uc, 0) };
+        emit_module(pc);
+    };
+    // SAFETY: the same siginfo.
+    unsafe { report_once(&REPORTED, sig, info.cast(), pc, full, raw_write_stderr) };
 }
 
 /// NativeBridge `getSignalHandler` under this engine: [`fault`] for SIGSEGV and SIGBUS, whose guest faults the engine owns; none for any other signal.

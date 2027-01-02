@@ -2134,13 +2134,21 @@ fn priority_why(line: Option<&str>, tiers: atl_broker::NiceTiers) -> Option<Stri
     None
 }
 
-/// The native bridge's report of a fault handed to a guest handler (engine/fault_report.rs): identity reports it in signal.rs guest_handler, a foreign guest's QEMU engine through `atl_host.fault_report` (qemu/mod.rs `host_fault_report`); bridge1's sigsegvRecover must produce one (SIGSEGV = 11).
-fn guest_fault_report(foreign: bool) -> &'static str {
+/// The native bridge's report of atl_jni_test.c sigsegvRecover, which faults twice at one pc (SIGSEGV = 11, SEGV_MAPERR, address 16): a foreign guest's QEMU engine reports the first in full and writes one short line for the second (engine/fault_report.rs `report_once`); identity reports through signal.rs guest_handler, in full each time.
+fn sigsegv_report_failure(foreign: bool, app: &str) -> Option<String> {
+    let count = |want: &str| app.lines().filter(|l| l.contains(want)).count();
     if foreign {
-        "atl-native-bridge: fatal-signal report: guest fault handed to QEMU: sig 11 "
-    } else {
-        "atl-native-bridge: fatal-signal report: fault handed to the guest's handler: sig 11 "
+        let full = count(
+            "atl-native-bridge: fatal-signal report: guest fault handed to QEMU: sig 11 code 1 addr 0x10 ",
+        );
+        let short = count("atl-native-bridge: guest fault (short): sig 11 code 1 addr 0x10 ");
+        return ((full, short) != (1, 1)).then(|| {
+            format!("bridge1: sigsegvRecover's two faults left {full} full reports and {short} short lines, want 1 and 1")
+        });
     }
+    let want =
+        "atl-native-bridge: fatal-signal report: fault handed to the guest's handler: sig 11 ";
+    (count(want) == 0).then(|| format!("bridge1: sigsegvRecover left no {want:?} line"))
 }
 /// Main.mediaPlayerService's line: "returned" when the view answered the lookup and setDataSource(fd) returned, "no answer" when nothing did. A return means an answer (getMediaPlayerService waits for media.player, IMediaDeathNotifier.cpp:41); a native setDataSource error is logged and dropped by MediaPlayer.java:1305, so a return does not prove setDataSource ran: MEDIA_WAV is that check.
 const MEDIA_PLAYER_SERVICE: &str = "AtlTest: media.player: ";
@@ -5916,10 +5924,11 @@ fn judge(j: &AppJudge) -> Result<ExitCode> {
         for row in bridge1_call_failures(&app, deferred, foreign, &facts) {
             route(row, &mut whys, &mut absent, &mut late);
         }
-        // sigsegvRecover's fault reaches the fixture's own handler through the bridge, which reports it first: the report's only gate in a real app process
-        let report = guest_fault_report(foreign);
-        if !deferred.contains(&"sigsegvRecover") && !app.lines().any(|l| l.contains(report)) {
-            whys.push(format!("bridge1: sigsegvRecover left no {report:?} line"));
+        // sigsegvRecover's faults reach the fixture's own handler through the bridge, which reports them first: the report's only gate in a real app process
+        if !deferred.contains(&"sigsegvRecover")
+            && let Some(why) = sigsegv_report_failure(foreign, &app)
+        {
+            whys.push(why);
         }
         if !deferred.contains(&"es1Pixels") {
             match es1_pixels(&app, scene) {
@@ -6143,10 +6152,10 @@ fn remote_verdict(
                     &HostFacts::of_remote(&run.scratch),
                 );
                 whys.extend(rows.iter().map(|r| r.why().to_owned()));
-                let report = guest_fault_report(foreign);
-                if !deferred.contains(&"sigsegvRecover") && !app.lines().any(|l| l.contains(report))
+                if !deferred.contains(&"sigsegvRecover")
+                    && let Some(why) = sigsegv_report_failure(foreign, &app)
                 {
-                    whys.push(format!("bridge1: sigsegvRecover left no {report:?} line"));
+                    whys.push(why);
                 }
                 if !deferred.contains(&"es1Pixels")
                     && let Err(why) = es1_pixels(&app, scene)
