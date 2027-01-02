@@ -29,7 +29,7 @@ use atl_parcelables::codecs::android::content::pm::PackageInfo::{
 use atl_parcelables::codecs::android::content::pm::ResolveInfo::{ResolveInfo, Resolved};
 use atl_services_types::installer_output::Kind;
 
-use crate::activity::{filter_of, intent_key};
+use crate::activity::intent_key;
 use crate::broadcast::{
     self, FLAG_RECEIVER_REGISTERED_ONLY, FLAG_RECEIVER_REGISTERED_ONLY_BEFORE_BOOT,
 };
@@ -365,8 +365,7 @@ pub(crate) fn query_intent(
             continue;
         }
         for class in kind.classes(p) {
-            for ii in p.intents(kind.kind(), class) {
-                let Some(f) = &ii.intent_filter else { continue };
+            for (ii, f, form) in p.matching(kind.kind(), class) {
                 if default_only
                     && !f
                         .categories
@@ -377,7 +376,7 @@ pub(crate) fn query_intent(
                 {
                     continue;
                 }
-                let Some(m) = broadcast::match_value(&filter_of(f), &key) else {
+                let Some(m) = broadcast::match_value(form, &key) else {
                     continue;
                 };
                 let Some(info) = kind.info(caller, p, packages, class, flags) else {
@@ -2499,11 +2498,7 @@ mod tests {
             if let Some(f) = f.intent_filter.as_mut() {
                 f.priority = priority;
             }
-            crate::installed::ComponentIntents {
-                kind: Kind::ServiceIntents,
-                name: class.to_owned(),
-                intents: vec![f],
-            }
+            crate::installed::ComponentIntents::new(Kind::ServiceIntents, class.to_owned(), vec![f])
         };
         let mut a = record("a");
         a.info.services = Some(vec![
@@ -2586,11 +2581,7 @@ mod tests {
             if let Some(f) = f.intent_filter.as_mut() {
                 f.priority = priority;
             }
-            crate::installed::ComponentIntents {
-                kind: Kind::ServiceIntents,
-                name: class.to_owned(),
-                intents: vec![f],
-            }
+            crate::installed::ComponentIntents::new(Kind::ServiceIntents, class.to_owned(), vec![f])
         };
         let mut a = record("a");
         a.info.services = Some(vec![
@@ -2651,10 +2642,12 @@ mod tests {
                 })
             };
             r.info.services = Some(vec![service("v.Billing"), service("v.Other")]);
-            let intents = |class: &str, action: &str| crate::installed::ComponentIntents {
-                kind: Kind::ServiceIntents,
-                name: class.to_owned(),
-                intents: vec![filter(&[action], &[])],
+            let intents = |class: &str, action: &str| {
+                crate::installed::ComponentIntents::new(
+                    Kind::ServiceIntents,
+                    class.to_owned(),
+                    vec![filter(&[action], &[])],
+                )
             };
             r.intents = vec![intents("v.Billing", BIND), intents("v.Other", "v.SYNC")];
             r
@@ -2722,11 +2715,11 @@ mod tests {
             if let Some(f) = f.intent_filter.as_mut() {
                 f.priority = priority;
             }
-            crate::installed::ComponentIntents {
-                kind: Kind::ActivityIntents,
-                name: class.to_owned(),
-                intents: vec![f],
-            }
+            crate::installed::ComponentIntents::new(
+                Kind::ActivityIntents,
+                class.to_owned(),
+                vec![f],
+            )
         };
         a.intents = vec![intents("a.Low", 0), intents("a.High", 5)];
         let mut packages = Packages::new(vec![a.clone()], BTreeMap::new());

@@ -41,6 +41,8 @@ pub mod install_source;
 pub mod memory_levels;
 pub mod night;
 pub mod observer_rules;
+#[cfg(feature = "converter")]
+mod package_list;
 pub mod package_settings;
 pub mod package_state;
 pub mod pattern_matcher;
